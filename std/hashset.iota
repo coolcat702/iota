@@ -13,6 +13,7 @@ module HashSet |=
 
 import std/hashmap.iota
 
+export HashSet
 type HashSet a = HS (HashMap a Unit)
 ;
 
