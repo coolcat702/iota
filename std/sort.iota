@@ -98,3 +98,21 @@ let sort_unique (a : Orderable, Eqable)
     : List a -> List a
     = dedup ~ sort
 ;
+
+export counts
+let counts (a : Eqable)
+    : List a -> List (a * Int)
+    = @
+        ? [] -> []
+        ? List:Cons (x * xs) ->
+            foldl
+                (@
+                    ? [], y -> [(y * 1)]
+                    ? List:Cons ((y * n) * ys) ->
+                        cond (eq x y)
+                            (List:Cons ((y * succ n) * ys))
+                            (List:Cons ((x * 1) * List:Cons ((y * n) * ys)))
+                )
+                []
+                xs
+;

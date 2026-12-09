@@ -342,6 +342,7 @@ let foldr a b
     ;
 ;
 
+export scan
 let scan a b
     : (b -> a -> b) -> b -> List a -> List b
     = @
@@ -448,6 +449,7 @@ let head a
     ;
 ;
 
+export tail
 let tail a
     : List a -> Maybe (List a)
     = @
