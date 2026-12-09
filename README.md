@@ -8,7 +8,7 @@ In Iota:
 
 - There are no infix value‑level operators; everything is defined as a function.
 - The type system is algebraic and explicit, using `+` and `*` for sums and products, and `->` for functions.
-- Control flow and effects are modeled via church pattern matching and monadic types
+- Control flow and effects are modeled via monadic types
   like Maybe and Either rather than imperative statements.
 
 Iota is well‑suited for:
