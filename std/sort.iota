@@ -114,5 +114,5 @@ let counts (a : Eqable)
                             (List:Cons ((x * 1) * List:Cons ((y * n) * ys)))
                 )
                 []
-                xs
+                xs;
 ;
