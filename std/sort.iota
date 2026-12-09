@@ -111,7 +111,7 @@ let counts (a : Eqable)
                     ? List:Cons ((y * n) * ys) ->
                         cond (eq x y)
                             (List:Cons ((y * succ n) * ys))
-                            (List:Cons ((x * 1) * List:Cons ((y * n) * ys)))
+                            (List:Cons ((x * 1) * List:Cons ((y * n) * ys)));
                 )
                 []
                 xs;
