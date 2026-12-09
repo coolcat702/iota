@@ -1,10 +1,10 @@
-module Str is
+module Str |=
 
 # String utilities. A `String` is a `List Char`, so every list function works on strings too;
 # this module adds the text-specific ones. Case conversion and the character classes are
 # ASCII only. Import it with:
 #
-#     import file std/str.iota
+#     import std/str.iota
 #
 # and call things as `Str:split`, or `import Str:split as split`.
 #
@@ -12,305 +12,330 @@ module Str is
 
 # ---- characters ----
 
+export is_digit
 let is_digit
     : Char -> Bool
-    = fn c -> and (gre c '0') (lse c '9') end
-end
+    = @ c -> and (gre c '0') (lse c '9') ;
+;
 
+export is_upper
 let is_upper
     : Char -> Bool
-    = fn c -> and (gre c 'A') (lse c 'Z') end
-end
+    = @ c -> and (gre c 'A') (lse c 'Z') ;
+;
 
+export is_lower
 let is_lower
     : Char -> Bool
-    = fn c -> and (gre c 'a') (lse c 'z') end
-end
+    = @ c -> and (gre c 'a') (lse c 'z') ;
+;
 
+export is_alpha
 let is_alpha
     : Char -> Bool
-    = fn c -> or (is_upper c) (is_lower c) end
-end
+    = @ c -> or (is_upper c) (is_lower c) ;
+;
 
+export is_alnum
 let is_alnum
     : Char -> Bool
-    = fn c -> or (is_alpha c) (is_digit c) end
-end
+    = @ c -> or (is_alpha c) (is_digit c) ;
+;
 
+export is_space
 let is_space
     : Char -> Bool
-    = fn c -> or (or (eq c ' ') (eq c '\t')) (or (eq c '\n') (eq c '\r')) end
-end
+    = @ c -> or (or (eq c ' ') (eq c '\t')) (or (eq c '\n') (eq c '\r')) ;
+;
 
+export char_to_upper
 let char_to_upper
     : Char -> Char
-    = fn c -> cond (is_lower c) (chr (sub (ord c) 32)) c end
-end
+    = @ c -> cond (is_lower c) (chr (sub (ord c) 32)) c ;
+;
 
+export char_to_lower
 let char_to_lower
     : Char -> Char
-    = fn c -> cond (is_upper c) (chr (add (ord c) 32)) c end
-end
+    = @ c -> cond (is_upper c) (chr (add (ord c) 32)) c ;
+;
 
 # ---- basics ----
 
+export is_empty
 let is_empty
     : String -> Bool
     = is_default
-end
+;
 
 # True if the string is empty or only white space.
+export is_blank
 let is_blank
     : String -> Bool
-    = fn s -> is_empty (drop_while is_space s) end
-end
+    = @ s -> is_empty (drop_while is_space s) ;
+;
 
+export from_char
 let from_char
     : Char -> String
-    = fn c -> [c] end
-end
+    = @ c -> [c] ;
+;
 
 
 # `join ", " ["a", "b"]` is "a, b"
+export join
 let join
     : String -> List String -> String
-    = match
-        _, []                   -> [] end
-        _, List:Cons (x * [])   -> x end
-        sep, List:Cons (x * xs) -> append x (append sep (join sep xs)) end
-    end
-end
+    = @
+        ? _, []                   -> []
+        ? _, List:Cons (x * [])   -> x
+        ? sep, List:Cons (x * xs) -> append x (append sep (join sep xs))
+    ;
+;
 
 # `substring start count s`
+export substring
 let substring
     : Int -> Int -> String -> String
-    = fn start, n, s -> take n (drop start s) end
-end
+    = @ start, n, s -> take n (drop start s) ;
+;
 
+export drop_while
 let drop_while
     : (Char -> Bool) -> String -> String
-    = match
-        _, [] -> [] end
-        p, List:Cons (c * cs) -> cond (p c) (drop_while p cs) (List:Cons (c * cs)) end
-    end
-end
+    = @
+        ? _, [] -> []
+        ? p, List:Cons (c * cs) -> cond (p c) (drop_while p cs) (List:Cons (c * cs))
+    ;
+;
 
 # ---- case ----
 
+export to_upper
 let to_upper
     : String -> String
     = map char_to_upper
-end
+;
 
+export to_lower
 let to_lower
     : String -> String
     = map char_to_lower
-end
+;
 
 # first letter upper case, the rest unchanged
+export capitalize
 let capitalize
     : String -> String
-    = match
-        []                 -> [] end
-        List:Cons (c * cs) -> List:Cons (char_to_upper c * cs) end
-    end
-end
+    = @
+        ? []                 -> []
+        ? List:Cons (c * cs) -> List:Cons (char_to_upper c * cs)
+    ;
+;
 
 # ---- searching ----
 
 # `starts_with prefix s`
+export starts_with
 let starts_with
     : String -> String -> Bool
-    = match
-        [], _ -> Bool:True end
-        _, [] -> Bool:False end
-        List:Cons (p * ps), List:Cons (c * cs) -> and (eq p c) (starts_with ps cs) end
-    end
-end
+    = @
+        ? [], _ -> Bool:True
+        ? _, [] -> Bool:False
+        ? List:Cons (p * ps), List:Cons (c * cs) -> and (eq p c) (starts_with ps cs)
+    ;
+;
 
 # `ends_with suffix s`
+export ends_with
 let ends_with
     : String -> String -> Bool
     = over starts_with reverse
-end
+;
 
 # the position of the first occurrence in the string
+export find
 let find
     : String -> String -> Maybe Int
     = flip (flip ~ find_from) 0
-end
+;
 
 let find_from
     : String -> String -> Int -> Maybe Int
-    = match
-        needle, s, i ->
+    = @
+        ? needle, s, i ->
             cond (starts_with needle s)
                 (Maybe:Val i)
                 (find_tail needle s i)
-        end
-    end
-end
+
+    ;
+;
 
 let find_tail
     : String -> String -> Int -> Maybe Int
-    = match
-        _, [], _                      -> Maybe:Nil end
-        needle, List:Cons (_ * cs), i -> find_from needle cs (succ i) end
-    end
-end
+    = @
+        ? _, [], _                      -> Maybe:Nil
+        ? needle, List:Cons (_ * cs), i -> find_from needle cs (succ i)
+    ;
+;
 
+export contains
 let contains
     : String -> String -> Bool
     = comp2 (neq Maybe:Nil) find
-end
+;
 
+export contains_char
 let contains_char
     : Char -> String -> Bool
     = comp2 (neq Maybe:Nil) (flip index_of)
-end
+;
 
 # `strip_prefix "ab" "abc"` is `Val "c"`; `Nil` if the prefix does not match
+export strip_prefix
 let strip_prefix
     : String -> String -> Maybe String
-    = fn p, s -> cond (starts_with p s) (Maybe:Val (drop (len p) s)) Maybe:Nil end
-end
+    = @ p, s -> cond (starts_with p s) (Maybe:Val (drop (len p) s)) Maybe:Nil ;
+;
 
+export strip_suffix
 let strip_suffix
     : String -> String -> Maybe String
-    = fn p, s -> cond (ends_with p s) (Maybe:Val (take (over sub len s p) s)) Maybe:Nil end
-end
+    = @ p, s -> cond (ends_with p s) (Maybe:Val (take (over sub len s p) s)) Maybe:Nil ;
+;
 
 # ---- trimming ----
-
+export trim_start
 let trim_start
     : String -> String
     = drop_while is_space
-end
+;
 
+export trim_end
 let trim_end
     : String -> String
     = reverse ~ trim_start ~ reverse
-end
+;
 
+export trim
 let trim
     : String -> String
     = trim_end ~ trim_start
-end
+;
 
 # ---- splitting ----
 
 # Splits at every character satisfying the predicate: "a,b,,c" gives ["a", "b", "", "c"].
+export split_by
 let split_by
     : (Char -> Bool) -> String -> List String
-    = fn p, s -> split_by_step p (take_while (not ~ p) s) (drop_until p s) end
-end
+    = @ p, s -> split_by_step p (take_while (not ~ p) s) (drop_until p s) ;
+;
 
 let split_by_step
     : (Char -> Bool) -> String -> String -> List String
-    = match
-        _, before, []                   -> [before] end
-        p, before, List:Cons (_ * rest) -> List:Cons (before * split_by p rest) end
-    end
-end
+    = @
+        ? _, before, []                   -> [before]
+        ? p, before, List:Cons (_ * rest) -> List:Cons (before * split_by p rest)
+    ;
+;
 
+export drop_until
 let drop_until
     : (Char -> Bool) -> String -> String
     = drop_while ~ (not ~)
-end
+;
 
+export split
 let split
     : Char -> String -> List String
-    = fn sep -> split_by (eq sep) end
-end
+    = @ sep -> split_by (eq sep) ;
+;
 
 # Splits at every occurrence of the separator string. An empty separator splits into
 # single characters.
+export split_str
 let split_str
     : String -> String -> List String
-    = fn sep, s ->
+    = @ sep, s ->
         cond (is_empty sep) (map from_char s) (split_str_go sep (len sep) [] s)
-    end
-end
+    ;
+;
 
 let split_str_go
     : String -> Int -> String -> String -> List String
-    = match
-        _, _, acc, [] -> [reverse acc] end
-        sep, n, acc, List:Cons (c * cs) ->
+    = @
+        ? _, _, acc, [] -> [reverse acc]
+        ? sep, n, acc, List:Cons (c * cs) ->
             cond (starts_with sep (List:Cons (c * cs)))
                 (List:Cons (reverse acc * split_str_go sep n [] (drop n (List:Cons (c * cs)))))
                 (split_str_go sep n (List:Cons (c * acc)) cs)
-        end
-    end
-end
+
+    ;
+;
 
 # Lines, with "\n" or "\r\n" endings; a final line break does not add an empty line.
+export lines
 let lines
     : String -> List String
     = map strip_cr ~ drop_last_empty ~ split '\n'
-end
+;
 
 let strip_cr
     : String -> String
-    = fn s -> cond (ends_with "\r" s) (take (pred < len s) s) s end
-end
+    = @ s -> cond (ends_with "\r" s) (take (pred < len s) s) s ;
+;
 
 let drop_last_empty
     : List String -> List String
-    = match
-        []                  -> [] end
-        List:Cons ([] * []) -> [] end
-        List:Cons (x * xs)  -> List:Cons (x * drop_last_empty xs) end
-    end
-end
+    = @
+        ? []                  -> []
+        ? List:Cons ([] * []) -> []
+        ? List:Cons (x * xs)  -> List:Cons (x * drop_last_empty xs)
+    ;
+;
 
+export unlines
 let unlines
     : List String -> String
     = flatten ~ (map < flip append "\n")
-end
+;
 
 # Splits on runs of white space.
+export words
 let words
     : String -> List String
     = (filter < not ~ is_empty) ~ split_by is_space
-end
+;
 
+export unwords
 let unwords
     : List String -> String
     = join " "
-end
+;
 
 # ---- replacing ----
 
 # `replace "a" "b" s` swaps every "a" for "b". An empty pattern leaves the string alone.
+export replace
 let replace
     : String -> String -> String -> String
-    = fn from, to, s ->
+    = @ from, to, s ->
         cond (is_empty from) s (join to < split_str from s)
-    end
-end
+    ;
+;
 
 # ---- padding ----
 
 # `pad_left 5 '0' "42"` is "00042"; longer strings are unchanged.
+export pad_left
 let pad_left
     : Int -> Char -> String -> String
-    = fn width, c, s -> append (repeat (sub width < len s) [c]) s end
-end
+    = @ width, c, s -> append (repeat (sub width < len s) [c]) s ;
+;
 
+export pad_right
 let pad_right
     : Int -> Char -> String -> String
-    = fn width, c, s -> append s (repeat (sub width < len s) [c]) end
-end
-
-# ---- numbers ----
-
-let parse_int
-    : String -> Maybe Int
-    = parse
-end
-
-let parse_float
-    : String -> Maybe Float
-    = parse
-end
+    = @ width, c, s -> append s (repeat (sub width < len s) [c]) ;
+;

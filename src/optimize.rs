@@ -1,4 +1,4 @@
-// Optimization + partial evaluation of ANF IR
+//! Optimization + partial evaluation of ANF IR
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -444,6 +444,11 @@ fn fold_intrinsic(op: Intrinsic, args: &[Atom], lang: &Lang) -> Option<Folded> {
 		(ISub, [Literal::Int(a), Literal::Int(c)]) => {
 			Some(Folded::Lit(Literal::Int(crate::arith::isub(*a, *c))))
 		}
+		(NSub, [Literal::Int(a), Literal::Int(c)]) => Some(Folded::Lit(Literal::Int(if a < c {
+			0
+		} else {
+			crate::arith::isub(*a, *c)
+		}))),
 		(IMul, [Literal::Int(a), Literal::Int(c)]) => {
 			Some(Folded::Lit(Literal::Int(crate::arith::imul(*a, *c))))
 		}
@@ -1526,9 +1531,7 @@ pub fn check_entry(program: &IrProgram, entry: &str, lang: &Lang) -> Result<(), 
 			.collect();
 		let d = Diagnostic::error(format!("no top-level binding named `{}`", entry), None);
 		return Err(if known.is_empty() {
-			d.with_help(
-				"define `let main : IO Unit = ... end` in your entry module, or pass --entry",
-			)
+			d.with_help("define `let main : IO Unit = ... ;` in your entry module, or pass --entry")
 		} else {
 			d.with_help(format!(
 				"did you mean one of: {}? (use --entry)",

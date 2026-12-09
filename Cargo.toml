@@ -2,7 +2,7 @@
 name = "iota"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"           # inkwell 0.10 requires it
+rust-version = "1.88"
 
 [dependencies]
 # --- front end -------------------------------------------------------------
@@ -15,9 +15,15 @@ clap = { version = "4", features = ["derive", "env"] }
 # --- LLVM backend ------------------------------------------------------------
 # inkwell 0.10 (2026-08) with LLVM 22.1. Needs an LLVM 22.1 install that
 # `llvm-config` can find (or set LLVM_SYS_221_PREFIX=/path/to/llvm-22).
-inkwell = { version = "0.10", features = ["llvm22-1"] }
+inkwell = { version = "0.10", features = ["llvm22-1"], optional = true }
 im = "15.1.0"
 itertools = "0.15.0"
+num-bigint = "0.4"              # Nat is arbitrary precision at compile time
+num-traits = "0.2"
+
+[features]
+default = ["llvm"]
+llvm = ["dep:inkwell"]   # without it only the front end (through --emit mir) builds
 
 [profile.release]
 opt-level = 3

@@ -18,6 +18,7 @@ sum.right  = Right
 [intrinsics]
 Int:add   = iadd
 Int:sub   = isub
+Nat:sub   = nsub
 Int:mul   = imul
 Int:div   = idiv
 Prelude:mod = imod

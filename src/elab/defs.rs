@@ -1,0 +1,1644 @@
+//! Definitions, `type` declarations and the module driver.
+//!
+//! * A definition is elaborated with itself bound as a variable (monomorphic recursion), that
+//!   variable is then replaced by the global applied to the type parameters.
+//! * Type parameters become implicit binders of quantity 0, their kinds inferred by closed
+//!   kind metavariables (defaulted to `Type l`).
+//! * A `type` declaration is a *data type* when its body is a sum of constructors, and an
+//!   *alias* when it resolves to existing names. Header positions are classified as
+//!   parameters or indices by uniformity over the constructor results. Free names in a
+//!   constructor are bound as erased implicit fields, and a constructor has one explicit field.
+//! * To finish an item: replace solved metavariables (beta-reducing), run the kernel once
+//!   with the level variables open so that the constraints the elaborator could not know
+//!   (implicit arguments carry no types) are generated, solve the levels, generalize the
+//!   levels left free in the signature into level parameters, and re-check strictly.
+//! * Module items that fail are retried until no progress, so forward references and
+//!   instances are order-independent.
+
+use super::expr::S;
+use super::termutil::{levels_of, map_children, map_levels, subst};
+use super::{Binder, ER, Elab, ElabError, GEntry, eerr};
+use crate::dtt::GlobalDef;
+use crate::dtt::check::Ctx;
+use crate::dtt::level::{Level, solve_open};
+use crate::dtt::nbe::{Head, V, Value};
+use crate::dtt::term::{Name, Qty, T, Term};
+use crate::parser::{
+	Binding, Constraint, Expr, KindAst, Program, Quantity, Span, Spanned, TopLevel, Type,
+	TypeHeader,
+};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub(super) struct BinderInfo {
+	pub name: String,
+	pub q: Qty,
+	pub dom_t: T,
+	pub kind: Binder,
+}
+
+pub(super) fn pi_chain(infos: &[BinderInfo], inner: T) -> T {
+	infos.iter().rev().fold(inner, |acc, b| {
+		Rc::new(Term::Pi(b.q, b.name.as_str().into(), b.dom_t.clone(), acc))
+	})
+}
+
+pub(super) fn lam_chain(infos: &[BinderInfo], inner: T) -> T {
+	infos.iter().rev().fold(inner, |acc, b| {
+		Rc::new(Term::Lam(b.q, b.name.as_str().into(), acc))
+	})
+}
+
+fn spine_t(t: &T) -> (T, Vec<T>) {
+	let mut args = Vec::new();
+	let mut h = t.clone();
+	while let Term::App(f, a) = &*h.clone() {
+		args.push(a.clone());
+		h = f.clone();
+	}
+	args.reverse();
+	(h, args)
+}
+
+pub(super) fn count_lams(t: &T) -> usize {
+	let mut n = 0;
+	let mut b = t;
+	while let Term::Lam(_, _, inner) = &**b {
+		n += 1;
+		b = inner;
+	}
+	n
+}
+
+pub(super) fn arity_fn(ar: &HashMap<Name, Vec<usize>>) -> impl Fn(&Name, usize) -> usize + '_ {
+	move |d: &Name, c: usize| {
+		if d.is_empty() {
+			2
+		} else {
+			ar.get(d).and_then(|v| v.get(c)).copied().unwrap_or(0)
+		}
+	}
+}
+
+/// replace `Global(name, [])` / `Data(name, [])` (an in-progress reference) by one that
+/// carries the level parameters
+pub(super) fn fix_self(
+	t: &T,
+	name: &Name,
+	params: &[Level],
+	fc: &dyn Fn(&Name, usize) -> usize,
+) -> T {
+	match &**t {
+		Term::Global(n, lv) if n == name && lv.is_empty() => {
+			Rc::new(Term::Global(n.clone(), params.to_vec()))
+		}
+		Term::Data(n, lv) if n == name && lv.is_empty() => {
+			Rc::new(Term::Data(n.clone(), params.to_vec()))
+		}
+		Term::Con(n, i, lv) if n == name && lv.is_empty() => {
+			Rc::new(Term::Con(n.clone(), *i, params.to_vec()))
+		}
+		_ => map_children(t, 0, fc, &mut |c, _| fix_self(c, name, params, fc)),
+	}
+}
+
+fn qty_of(q: Quantity) -> Qty {
+	match q {
+		Quantity::Zero => Qty::Zero,
+		Quantity::One => Qty::One,
+		Quantity::Omega => Qty::Many,
+	}
+}
+
+fn kind_is_type_like(k: &KindAst) -> bool {
+	match k {
+		KindAst::Type => true,
+		KindAst::Data(_) => false,
+		KindAst::Arrow(_, b) => kind_is_type_like(b),
+	}
+}
+
+fn spine_syn(t: &Spanned<Type>) -> (&Spanned<Type>, Vec<&Spanned<Type>>) {
+	let mut args = Vec::new();
+	let mut h = t;
+	while let Type::App(f, a) = &h.item {
+		args.push(&**a);
+		h = f;
+	}
+	args.reverse();
+	(h, args)
+}
+
+fn sum_arms<'a>(t: &'a Spanned<Type>, out: &mut Vec<&'a Spanned<Type>>) {
+	match &t.item {
+		Type::Sum(a, b) => {
+			sum_arms(a, out);
+			sum_arms(b, out);
+		}
+		_ => out.push(t),
+	}
+}
+
+pub(super) fn free_names_ty(t: &Spanned<Type>, bound: &mut Vec<String>, out: &mut Vec<String>) {
+	match &t.item {
+		Type::Var(n) => {
+			if !n.contains(':') && !bound.contains(n) && !out.contains(n) {
+				out.push(n.clone());
+			}
+		}
+		Type::Fn(a, b)
+		| Type::Sum(a, b)
+		| Type::Product(a, b)
+		| Type::App(a, b)
+		| Type::Annot(a, b) => {
+			free_names_ty(a, bound, out);
+			free_names_ty(b, bound, out);
+		}
+		Type::Pi(_, x, a, b) | Type::Sigma(_, x, a, b) => {
+			free_names_ty(a, bound, out);
+			bound.push(x.clone());
+			free_names_ty(b, bound, out);
+			bound.pop();
+		}
+		Type::Term(e) => free_names_expr(e, bound, out),
+		_ => {}
+	}
+}
+
+fn free_names_expr(e: &Spanned<Expr>, bound: &mut Vec<String>, out: &mut Vec<String>) {
+	match &e.item {
+		Expr::Qualified(q) => {
+			if let [n] = q.0.as_slice() {
+				if !bound.contains(n) && !out.contains(n) {
+					out.push(n.clone());
+				}
+			}
+		}
+		Expr::App(a, b) | Expr::Product(a, b) => {
+			free_names_expr(a, bound, out);
+			free_names_expr(b, bound, out);
+		}
+		Expr::Fn(x, b) => {
+			bound.push(x.item.clone());
+			free_names_expr(b, bound, out);
+			bound.pop();
+		}
+		Expr::Type(t) => free_names_ty(t, bound, out),
+		_ => {}
+	}
+}
+
+/// the names a binding's value mentions (shadowing by lambdas and pattern variables is
+/// respected), including those inside its own `&` definitions
+fn binding_refs(b: &Binding, out: &mut Vec<String>) {
+	if let Some(v) = &b.value {
+		expr_refs(v, &mut Vec::new(), out);
+	}
+	for w in &b.with_clauses {
+		binding_refs(&w.item, out);
+	}
+}
+
+fn pattern_vars(p: &Spanned<crate::parser::Pattern>, out: &mut Vec<String>) {
+	use crate::parser::Pattern;
+	match &p.item {
+		Pattern::Variable(n) => out.push(n.clone()),
+		Pattern::Constructor(_, s) | Pattern::Left(s) | Pattern::Right(s) => pattern_vars(s, out),
+		Pattern::Product(a, b) => {
+			pattern_vars(a, out);
+			pattern_vars(b, out);
+		}
+		Pattern::Hole | Pattern::Literal(_) => {}
+	}
+}
+
+fn expr_refs(e: &Spanned<Expr>, bound: &mut Vec<String>, out: &mut Vec<String>) {
+	match &e.item {
+		Expr::Qualified(q) => {
+			if let [n] = q.0.as_slice() {
+				if !bound.contains(n) {
+					out.push(n.clone());
+				}
+			} else if q.0.len() > 1 {
+				out.push(q.0.join(":"));
+			}
+		}
+		Expr::App(a, b) | Expr::Product(a, b) => {
+			expr_refs(a, bound, out);
+			expr_refs(b, bound, out);
+		}
+		Expr::Fn(x, b) => {
+			bound.push(x.item.clone());
+			expr_refs(b, bound, out);
+			bound.pop();
+		}
+		Expr::Match(clauses) => {
+			for (pats, rhs) in clauses {
+				let mark = bound.len();
+				for p in pats {
+					pattern_vars(p, bound);
+				}
+				expr_refs(rhs, bound, out);
+				bound.truncate(mark);
+			}
+		}
+		Expr::Type(_) | Expr::Hole | Expr::Literal(_) => {}
+	}
+}
+
+pub(super) struct FinData {
+	pub sig: T,
+	pub ctors: Vec<(Name, T)>,
+	pub extra: Vec<T>,
+	pub np: u32,
+	pub levels: Vec<Level>,
+}
+
+struct Arm<'a> {
+	name: String,
+	field: Option<&'a Spanned<Type>>,
+	result: Option<&'a Spanned<Type>>,
+	span: Span,
+}
+
+impl Elab {
+	// why did they call this zonking lmfao
+
+	pub fn arity_table(&self) -> HashMap<Name, Vec<usize>> {
+		self.k
+			.datas
+			.iter()
+			.map(|(n, d)| (n.clone(), d.ctors.iter().map(|c| c.nfields).collect()))
+			.collect()
+	}
+
+	fn unsolved(&self, m: usize) -> ElabError {
+		let mut e = ElabError::new("cannot infer this: a metavariable is left unsolved")
+			.help("add a type annotation, or an explicit argument");
+		e.span = self.meta_spans.get(m).copied().flatten();
+		e
+	}
+
+	/// Replace solved metavariables by their solutions, beta-reducing the application of a
+	/// solution to its arguments. Fails on a metavariable that is still unsolved.
+	pub fn zonk(&mut self, t: &T) -> ER<T> {
+		let ar = self.arity_table();
+		self.zonk_rec(t, &ar, 0)
+	}
+
+	fn zonk_rec(&mut self, t: &T, ar: &HashMap<Name, Vec<usize>>, depth: u32) -> ER<T> {
+		let fc = arity_fn(ar);
+		let (head, args) = spine_t(t);
+		if let Term::Meta(m) = &*head {
+			return match self.k.metas[*m].sol.clone() {
+				Some(sol) => {
+					if depth > 500 {
+						return Err(ElabError::new("a metavariable solution refers to itself"));
+					}
+					let st = self.k.quote(0, &sol)?;
+					let st = self.zonk_rec(&st, ar, depth + 1)?;
+					let mut zargs = Vec::new();
+					for a in &args {
+						zargs.push(self.zonk_rec(a, ar, depth)?);
+					}
+					Ok(beta(&st, &zargs, &fc))
+				}
+				None if self.type_metas.contains(m) => {
+					// unconstrained: the unit type, abstracted over the metavariable's spine
+					let mut u: T = Term::data("Unit", vec![]);
+					for _ in 0..args.len() {
+						u = Rc::new(Term::Lam(Qty::Many, "_".into(), u));
+					}
+					let uv = self.k.eval(&crate::dtt::nbe::Env::new(vec![]), &u)?;
+					self.set_solution(*m, uv);
+					self.zonk_rec(t, ar, depth + 1)
+				}
+				None => Err(self.unsolved(*m)),
+			};
+		}
+		let mut error: Option<ElabError> = None;
+		let r = map_children(t, 0, &fc, &mut |c, _| {
+			if error.is_some() {
+				return c.clone();
+			}
+			match self.zonk_rec(c, ar, depth) {
+				Ok(x) => x,
+				Err(e) => {
+					error = Some(e);
+					c.clone()
+				}
+			}
+		});
+		match error {
+			Some(e) => Err(e),
+			None => Ok(r),
+		}
+	}
+
+	/// a closed kind metavariable (for the positions of a data type)
+	pub(super) fn fresh_kind(&mut self, kinds: &mut Vec<V>) -> (T, V) {
+		let (t, v) = self.fresh_meta(&Ctx::new(vec![]));
+		kinds.push(v.clone());
+		(t, v)
+	}
+
+	/// a kind metavariable for a binder: it may depend on the binders before it (`x : a`)
+	pub(super) fn fresh_kind_in(&mut self, cx: &Ctx, kinds: &mut Vec<V>) -> (T, V) {
+		let (t, v) = self.fresh_meta(cx);
+		kinds.push(v.clone());
+		(t, v)
+	}
+
+	/// a kind written out: its term, and the value that is the binder's type
+	fn kind_type(&mut self, k: &KindAst, span: Span) -> ER<(T, V)> {
+		match k {
+			KindAst::Type => {
+				let l = self.fresh_level();
+				let t = Rc::new(Term::Type(l));
+				let v = self.eval_closed(&t)?;
+				Ok((t, v))
+			}
+			KindAst::Data(n) => self.data_kind(n, span),
+			KindAst::Arrow(a, b) => {
+				let (ta, _) = self.kind_type(a, span)?;
+				let (tb, _) = self.kind_type(b, span)?;
+				let t = Rc::new(Term::Pi(Qty::Many, "_".into(), ta, tb));
+				let v = self.eval_closed(&t)?;
+				Ok((t, v))
+			}
+		}
+	}
+
+	/// `(n : Nat)`: the kind is the data type `Nat`
+	fn data_kind(&mut self, n: &str, span: Span) -> ER<(T, V)> {
+		match self.lookup(n) {
+			Some(e @ (GEntry::Data { .. } | GEntry::Def { .. } | GEntry::Pending { .. })) => {
+				let cx = Ctx::new(vec![]);
+				let (t, _) = self.infer_global_entry(&cx, e)?;
+				let v = self.eval_closed(&t)?;
+				Ok((t, v))
+			}
+			Some(_) => eerr(
+				span,
+				format!("`{n}` is not a type, so it cannot be the kind of a variable"),
+			),
+			None => Err(ElabError::new(format!("`{n}` is not a type or a class"))
+				.at(span)
+				.help("declare it as a `class`, or give a type as the kind")),
+		}
+	}
+
+	pub(super) fn default_kinds(&mut self, kinds: &[V]) -> ER<()> {
+		for k in kinds {
+			let f = self.k.force(k)?;
+			if let Value::Neutral(Head::Meta(_), sp) = &*f {
+				// created in a context of `sp.len()` variables
+				let l = self.fresh_level();
+				self.unify(sp.len(), &f, &Rc::new(Value::Type(l)))?;
+			}
+		}
+		Ok(())
+	}
+
+	pub(super) fn no_postponed(&mut self, span: Span) -> ER<()> {
+		// solving a dictionary can decide a type, and the other way round
+		for _ in 0..4 {
+			self.retry_postponed().map_err(|e| e.at(span))?;
+			self.solve_goals(false).map_err(|e| e.at(span))?;
+		}
+		self.retry_postponed().map_err(|e| e.at(span))?;
+		if let Some(p) = self.postponed.first() {
+			let (a, b) = (
+				self.k.show(p.depth, &p.a, &[]),
+				self.k.show(p.depth, &p.b, &[]),
+			);
+			return eerr(
+				span,
+				format!("cannot decide whether `{a}` and `{b}` are equal: add a type annotation"),
+			);
+		}
+		self.solve_goals(true).map_err(|e| e.at(span))?;
+		Ok(())
+	}
+
+	pub(super) fn elab_binders(
+		&mut self,
+		cs: &[Spanned<Constraint>],
+		kinds: &mut Vec<V>,
+	) -> ER<(Ctx, Vec<BinderInfo>)> {
+		self.elab_binders_from(&Ctx::new(vec![]), cs, kinds, &[])
+	}
+
+	/// Binders after the context `cx0`. A binder `(a : C, D)` is a type variable followed by
+	/// one dictionary binder per class; `extra` lists constraints that were inferred for
+	/// variables of this definition (variable, class) and are added the same way.
+	pub(super) fn elab_binders_from(
+		&mut self,
+		cx0: &Ctx,
+		cs: &[Spanned<Constraint>],
+		kinds: &mut Vec<V>,
+		extra: &[(String, Name)],
+	) -> ER<(Ctx, Vec<BinderInfo>)> {
+		let mut cx = cx0.clone();
+		let mut infos = Vec::new();
+		for c in cs {
+			let c = &c.item;
+			let span = c.type_var.span;
+			let var = &c.type_var.item;
+			let mut classes: Vec<Name> = Vec::new();
+			let mut data_kind: Option<&Spanned<String>> = None;
+			for cn in &c.class_names {
+				match self.lookup(&cn.item) {
+					Some(GEntry::Class { kname }) => classes.push(kname),
+					_ => {
+						if data_kind.is_some() {
+							return eerr(
+								span,
+								"a variable has one kind: several non-class names after `:`",
+							);
+						}
+						data_kind = Some(cn);
+					}
+				}
+			}
+			if data_kind.is_some() && !classes.is_empty() {
+				return eerr(
+					span,
+					"a variable cannot have both a kind and class constraints",
+				);
+			}
+			let (dom_t, dom_v, q) = if let Some(k) = &c.kind {
+				let (t, v) = self.kind_type(k, span)?;
+				(
+					t,
+					v,
+					if kind_is_type_like(k) {
+						Qty::Zero
+					} else {
+						qty_of(c.quantity)
+					},
+				)
+			} else if let Some(first) = data_kind {
+				let (t, v) = self.data_kind(&first.item, first.span)?;
+				(t, v, qty_of(c.quantity))
+			} else {
+				// an unannotated type parameter, or one with class constraints: erased, with an
+				// inferred kind
+				let (t, v) = self.fresh_kind_in(&cx, kinds);
+				(t, v, Qty::Zero)
+			};
+			let var_level = cx.depth();
+			cx = cx.bind(var, dom_v, q);
+			infos.push(BinderInfo {
+				name: var.clone(),
+				q,
+				dom_t,
+				kind: Binder::Implicit,
+			});
+			for (_, k) in extra.iter().filter(|(v, _)| v == var) {
+				if !classes.contains(k) {
+					classes.push(k.clone());
+				}
+			}
+			for class in classes {
+				let (dt, dv) = self.dict_binder(&cx, var_level, &class, span)?;
+				let short = class.rsplit(':').next().unwrap_or(&class).to_string();
+				cx = cx.bind(&format!("§dict_{short}_{var}"), dv, Qty::Many);
+				infos.push(BinderInfo {
+					name: format!("§dict_{short}_{var}"),
+					q: Qty::Many,
+					dom_t: dt,
+					kind: Binder::Instance,
+				});
+			}
+		}
+		Ok((cx, infos))
+	}
+
+	pub fn def_key(&self, name: &str) -> String {
+		if self.module.is_empty() || self.module == "Prelude" {
+			name.to_string()
+		} else {
+			format!("{}:{}", self.module, name)
+		}
+	}
+
+	/// A definition is elaborated; if a dictionary it needs cannot be found for one of its own
+	/// type variables, that constraint is inferred and the definition is elaborated again with
+	/// it in its header (`flat_map` and `is_default` in the old Prelude rely on this).
+	fn elab_binding(&mut self, b: &Binding, span: Span) -> ER<()> {
+		let key = self.def_key(&b.name.item);
+		self.elab_binding_keyed(b, key, span)
+	}
+
+	/// the definitions registered since `mark` are dropped (the item failed, or is retried)
+	fn discard_created(&mut self, mark: usize) {
+		for key in self.created.drain(mark..).collect::<Vec<_>>() {
+			self.globals.remove(&key);
+			self.k.globals.remove(key.as_str());
+		}
+	}
+
+	fn elab_binding_keyed(&mut self, b: &Binding, key: String, span: Span) -> ER<()> {
+		self.elab_binding_extra(b, key, span, Vec::new())
+			.map(|_| ())
+	}
+
+	/// As `elab_binding_keyed`, starting from the constraints already known for the definition;
+	/// returns the full list of inferred constraints it ended up with.
+	fn elab_binding_extra(
+		&mut self,
+		b: &Binding,
+		key: String,
+		span: Span,
+		init: Vec<(String, Name)>,
+	) -> ER<Vec<(String, Name)>> {
+		let mut extra: Vec<(String, Name)> = init;
+		let cmark = self.created.len();
+		let lmark = self.local_defs.len();
+		for _ in 0..8 {
+			let r = self.elab_binding_with(b, &key, span, &extra);
+			self.local_defs.truncate(lmark);
+			match r {
+				Err(e) if !e.needs.is_empty() => {
+					let mut added = false;
+					for n in &e.needs {
+						if !extra.contains(n) {
+							extra.push(n.clone());
+							added = true;
+						}
+					}
+					self.discard_created(cmark);
+					if !added {
+						return Err(e);
+					}
+					self.reset_transient();
+				}
+				Err(e) => {
+					self.discard_created(cmark);
+					return Err(e);
+				}
+				Ok(()) => return Ok(extra),
+			}
+		}
+		self.discard_created(cmark);
+		eerr(span, "too many inferred constraints")
+	}
+
+	/// The `&` definitions of a binding are closed: siblings of each other and of the value,
+	/// capturing no variable (the parent's parameters are bound inside its value). So each is
+	/// lifted to a global named `parent&clause`, elaborated before the things that use it, in
+	/// dependency order, and visible by its own name in the parent's value, its siblings, and
+	/// whatever they contain.
+	fn elab_with_clauses(&mut self, b: &Binding, key: &str, span: Span) -> ER<()> {
+		let cs = &b.with_clauses;
+		if cs.is_empty() {
+			return Ok(());
+		}
+		let names: Vec<&str> = cs.iter().map(|c| c.item.name.item.as_str()).collect();
+		for (i, n) in names.iter().enumerate() {
+			if names[..i].contains(n) {
+				return eerr(
+					cs[i].item.name.span,
+					format!("the local definition `{n}` is defined twice"),
+				);
+			}
+		}
+		let deps: Vec<Vec<usize>> = cs
+			.iter()
+			.enumerate()
+			.map(|(i, c)| {
+				let mut refs = Vec::new();
+				binding_refs(&c.item, &mut refs);
+				names
+					.iter()
+					.enumerate()
+					.filter(|(j, n)| *j != i && refs.iter().any(|r| r == **n))
+					.map(|(j, _)| j)
+					.collect()
+			})
+			.collect();
+		// depth-first topological order; a back edge is mutual recursion
+		let mut state = vec![0u8; cs.len()];
+		let mut order = Vec::new();
+		fn visit(
+			i: usize,
+			deps: &[Vec<usize>],
+			state: &mut [u8],
+			order: &mut Vec<usize>,
+		) -> Result<(), usize> {
+			match state[i] {
+				2 => return Ok(()),
+				1 => return Err(i),
+				_ => {}
+			}
+			state[i] = 1;
+			for &j in &deps[i] {
+				visit(j, deps, state, order)?;
+			}
+			state[i] = 2;
+			order.push(i);
+			Ok(())
+		}
+		for i in 0..cs.len() {
+			if let Err(at) = visit(i, &deps, &mut state, &mut order) {
+				return eerr(
+					cs[at].span,
+					format!(
+						"the local definitions starting at `{}` are mutually recursive; mutual recursion between `&` definitions is not supported yet (make one of them a top-level definition)",
+						names[at]
+					),
+				);
+			}
+		}
+		for i in order {
+			let c = &cs[i];
+			let ckey = format!("{key}&{}", names[i]);
+			self.elab_binding_keyed(&c.item, ckey.clone(), c.span)?;
+			self.local_defs.push((names[i].to_string(), ckey));
+		}
+		let _ = span;
+		Ok(())
+	}
+
+	fn elab_binding_with(
+		&mut self,
+		b: &Binding,
+		key: &str,
+		span: Span,
+		extra: &[(String, Name)],
+	) -> ER<()> {
+		let key = key.to_string();
+		if self.globals.contains_key(&key) {
+			return eerr(b.name.span, format!("`{}` is already defined", b.name.item));
+		}
+		self.elab_with_clauses(b, &key, span)?;
+		let mut kinds = Vec::new();
+		let (cx, infos) =
+			self.elab_binders_from(&Ctx::new(vec![]), &b.constraints, &mut kinds, extra)?;
+		let (sig_inner, _) = self.infer_sort(&cx, S::T(&b.typ))?;
+		let _n = infos.len();
+		let binder_kinds: Vec<Binder> = infos.iter().map(|i| i.kind).collect();
+
+		let body = match &b.value {
+			None => None,
+			Some(e) => {
+				// The definition is a variable while its body is elaborated, bound *outside*
+				// its type parameters with its full signature: a recursive reference inserts
+				// fresh implicit arguments (so `append xs ys` may be at another index) while the
+				// universe levels stay monomorphic. It is then replaced by the global.
+				let sig_full = pi_chain(&infos, sig_inner.clone());
+				let sig_full_v = self.eval_closed(&sig_full)?;
+				let mut cx2 = Ctx::new(vec![]).bind(&b.name.item, sig_full_v, Qty::Many);
+				for info in &infos {
+					let dv = self.k.eval(&cx2.env, &info.dom_t)?;
+					cx2 = cx2.bind(&info.name, dv, info.q);
+				}
+				let sig_val2 = self.k.eval(&cx2.env, &sig_inner)?;
+				self.self_refs.push((0, binder_kinds.clone()));
+				let bt = self.check(&cx2, S::E(e), &sig_val2);
+				self.self_refs.pop();
+				let bt = self.eta_expand(&cx2, &bt?, &sig_val2)?;
+				let lam = lam_chain(&infos, bt);
+				let ar = self.arity_table();
+				Some(subst(&lam, 0, &Term::global(&key, vec![]), &arity_fn(&ar)))
+			}
+		};
+		self.default_kinds(&kinds)?;
+		self.no_postponed(span)?;
+		let sig = pi_chain(&infos, sig_inner);
+		self.finish_def(&key, sig, body, binder_kinds, false, span)
+	}
+
+	/// Solve the universe levels, generalize the ones left free in the signature, and add
+	/// the definition to the kernel (which re-checks it strictly).
+	pub(super) fn finish_def(
+		&mut self,
+		key: &str,
+		sig: T,
+		body: Option<T>,
+		binders: Vec<Binder>,
+		dict: bool,
+		span: Span,
+	) -> ER<()> {
+		let sig = self.zonk(&sig)?;
+		let body = match body {
+			Some(b) => Some(self.zonk(&b)?),
+			None => None,
+		};
+		let kname: Name = key.into();
+		let at = |e: ElabError| e.at(span);
+
+		// the kernel, once, with the levels open
+		self.k.globals.insert(
+			kname.clone(),
+			GlobalDef {
+				nlevels: 0,
+				ty: sig.clone(),
+				body: None,
+				arity: body.as_ref().map_or(0, count_lams),
+				opaque: false,
+				dict: false,
+			},
+		);
+		self.k.refuel();
+		let ctx0 = Ctx::new(vec![]);
+		let mut pre = self.k.infer_sort(&ctx0, &sig).map(|_| ());
+		if pre.is_ok() {
+			if let Some(b) = &body {
+				pre = self
+					.k
+					.eval(&ctx0.env, &sig)
+					.and_then(|tv| self.k.check(&ctx0, b, &tv));
+			}
+		}
+		self.k.globals.remove(&kname);
+		pre.map_err(|e| at(ElabError::new(format!("{e}"))))?;
+
+		let cs = std::mem::take(&mut self.k.constraints);
+		let sol = solve_open(&cs).map_err(|m| at(ElabError::new(m)))?;
+
+		let ar = self.arity_table();
+		let fc = arity_fn(&ar);
+		let params = if self.mono_levels {
+			HashMap::new()
+		} else {
+			self.free_levels(&sol, std::iter::once(&sig), &fc)
+		};
+		let np = params.len();
+		let ident: Vec<Level> = (0..np as u32).map(Level::param).collect();
+		let mut fin = |l: &Level| l.subst_solved(&sol).subst_metas(&params);
+		let sig_f = map_levels(&sig, &fc, &mut fin);
+		let body_f = body
+			.as_ref()
+			.map(|b| fix_self(&map_levels(b, &fc, &mut fin), &kname, &ident, &fc));
+
+		self.k.open_levels = false;
+		let r = match body_f {
+			Some(b) => self.k.add_def_with(key, np as u32, sig_f, b, dict),
+			None => self.k.add_axiom(key, np as u32, sig_f, false),
+		};
+		r.map_err(|e| {
+			at(ElabError::new(format!(
+				"the kernel rejected the elaborated definition: {e}"
+			)))
+		})?;
+		self.globals
+			.insert(key.to_string(), GEntry::Def { kname, binders });
+		self.created.push(key.to_string());
+		Ok(())
+	}
+
+	/// the level inference variables left free in these terms, numbered as parameters
+	fn free_levels<'a>(
+		&self,
+		sol: &HashMap<u32, Level>,
+		terms: impl Iterator<Item = &'a T>,
+		fc: &dyn Fn(&Name, usize) -> usize,
+	) -> HashMap<u32, Level> {
+		let mut free: Vec<u32> = Vec::new();
+		for t in terms {
+			for l in levels_of(t, fc) {
+				for m in l.subst_solved(sol).metas() {
+					if !free.contains(&m) {
+						free.push(m);
+					}
+				}
+			}
+		}
+		free.iter()
+			.enumerate()
+			.map(|(i, m)| (*m, Level::param(i as u32)))
+			.collect()
+	}
+
+	fn resolves_as_type(&self, n: &str, params: &[String]) -> bool {
+		params.iter().any(|p| p == n)
+			|| n == "Type"
+			|| matches!(
+				self.lookup(n),
+				Some(GEntry::Data { .. } | GEntry::Def { .. } | GEntry::Pending { .. })
+			)
+	}
+
+	fn elab_typedef(
+		&mut self,
+		name: &Spanned<crate::parser::Qualified>,
+		params: &[Spanned<String>],
+		body: &Spanned<Type>,
+		header: &TypeHeader,
+		span: Span,
+	) -> ER<()> {
+		let tname = name.item.0.join(":");
+		// the Prelude still declares `Nat` and `Bool` for the pipeline that predates the kernel
+		// to the elaborator they are the kernel's built-ins
+		if (self.module.is_empty() || self.module == "Prelude")
+			&& matches!(tname.as_str(), "Nat" | "Bool")
+			&& self.k.datas.contains_key(tname.as_str())
+		{
+			return Ok(());
+		}
+		let names: Vec<String> = params.iter().map(|p| p.item.clone()).collect();
+		if let Type::Match(clauses) = &body.item {
+			return self.elab_type_function(name, params, clauses, header, span);
+		}
+		let mut arms_syn = Vec::new();
+		sum_arms(body, &mut arms_syn);
+		let ctor_like = |this: &Elab, a: &Spanned<Type>| -> bool {
+			if matches!(a.item, Type::Annot(..)) {
+				return true;
+			}
+			match &spine_syn(a).0.item {
+				Type::Var(n) => *n == tname || !this.resolves_as_type(n, &names),
+				_ => false,
+			}
+		};
+		let kinds_of: Vec<bool> = arms_syn.iter().map(|a| ctor_like(self, a)).collect();
+		if kinds_of.iter().all(|k| !*k) {
+			return self.elab_alias(name, params, body, header, span);
+		}
+		if kinds_of.iter().any(|k| !*k) {
+			return eerr(
+				span,
+				"a `type` declaration mixes constructors and existing types: either every arm is a constructor, or none is",
+			);
+		}
+		self.elab_data(&tname, &names, &arms_syn, header, span)
+	}
+
+	fn elab_alias(
+		&mut self,
+		name: &Spanned<crate::parser::Qualified>,
+		params: &[Spanned<String>],
+		body: &Spanned<Type>,
+		header: &TypeHeader,
+		span: Span,
+	) -> ER<()> {
+		let tname = name.item.0.join(":");
+		let key = self.def_key(&tname);
+		if self.globals.contains_key(&key) {
+			return eerr(name.span, format!("`{tname}` is already defined"));
+		}
+		let mut kinds = Vec::new();
+		let mut cx = Ctx::new(vec![]);
+		let mut infos = Vec::new();
+		for (i, p) in params.iter().enumerate() {
+			let (dt, dv) = match header.param_kinds.get(i).cloned().flatten() {
+				Some(k) => self.kind_type(&k, p.span)?,
+				None => self.fresh_kind_in(&cx, &mut kinds),
+			};
+			cx = cx.bind(&p.item, dv, Qty::Many);
+			infos.push(BinderInfo {
+				name: p.item.clone(),
+				q: Qty::Many,
+				dom_t: dt,
+				kind: Binder::Explicit,
+			});
+		}
+		let (bt, bty) = self.infer(&cx, S::T(body))?;
+		let bty_f = self.k.force(&bty)?;
+		if !matches!(&*bty_f, Value::Type(_) | Value::Neutral(Head::Meta(_), _)) {
+			let shown = self.show_in(&cx, &bty_f);
+			return eerr(
+				body.span,
+				format!("a `type` alias must be a type, but this has type `{shown}`"),
+			);
+		}
+		let bty_t = self.k.quote(cx.depth(), &bty)?;
+		self.default_kinds(&kinds)?;
+		self.no_postponed(span)?;
+		let sig = pi_chain(&infos, bty_t);
+		let value = lam_chain(&infos, bt);
+		self.finish_def(&key, sig, Some(value), vec![], false, span)?;
+		if tname != key {
+			if let Some(e) = self.globals.get(&key).cloned() {
+				self.globals.insert(tname, e);
+			}
+		}
+		Ok(())
+	}
+
+	/// `type T (n : Nat) a = @ ? ... ;` : a function from its parameters to types, by matching
+	/// on them. It may call itself (monomorphic recursion, as for any definition).
+	fn elab_type_function(
+		&mut self,
+		name: &Spanned<crate::parser::Qualified>,
+		params: &[Spanned<String>],
+		clauses: &[(Vec<Spanned<Type>>, Spanned<Type>)],
+		header: &TypeHeader,
+		span: Span,
+	) -> ER<()> {
+		let tname = name.item.0.join(":");
+		let key = self.def_key(&tname);
+		if self.globals.contains_key(&key) {
+			return eerr(name.span, format!("`{tname}` is already defined"));
+		}
+		let mut kinds = Vec::new();
+		let mut infos = Vec::new();
+		let mut cx0 = Ctx::new(vec![]);
+		for (i, p) in params.iter().enumerate() {
+			let (dt, dv) = match header.param_kinds.get(i).cloned().flatten() {
+				Some(k) => self.kind_type(&k, p.span)?,
+				None => self.fresh_kind_in(&cx0, &mut kinds),
+			};
+			cx0 = cx0.bind(&p.item, dv, Qty::Many);
+			infos.push(BinderInfo {
+				name: p.item.clone(),
+				q: Qty::Many,
+				dom_t: dt,
+				kind: Binder::Explicit,
+			});
+		}
+		let level = self.fresh_level();
+		let sig = pi_chain(&infos, Rc::new(Term::Type(level.clone())));
+		let sig_v = self.eval_closed(&sig)?;
+		// the function itself comes first, then its parameters, which are the match columns
+		let mut cx = Ctx::new(vec![]).bind(&tname, sig_v, Qty::Many);
+		let mut cols = Vec::new();
+		for info in &infos {
+			cols.push(cx.depth());
+			let dv = self.k.eval(&cx.env, &info.dom_t)?;
+			cx = cx.bind(&info.name, dv, Qty::Many);
+		}
+		let ret = Rc::new(Value::Type(level));
+		let tree =
+			self.compile_match_cols(&cx, cols, super::matching::MatchSrc::T(clauses), &ret, span)?;
+		self.default_kinds(&kinds)?;
+		self.no_postponed(span)?;
+		let body = lam_chain(&infos, tree);
+		let ar = self.arity_table();
+		let body = subst(&body, 0, &Term::global(&key, vec![]), &arity_fn(&ar));
+		self.finish_def(&key, sig, Some(body), vec![], false, span)?;
+		if tname != key {
+			if let Some(e) = self.globals.get(&key).cloned() {
+				self.globals.insert(tname, e);
+			}
+		}
+		Ok(())
+	}
+
+	fn parse_arm<'a>(&self, arm: &'a Spanned<Type>) -> ER<Arm<'a>> {
+		let (inner, res) = match &arm.item {
+			Type::Annot(i, r) => (&**i, Some(&**r)),
+			_ => (arm, None),
+		};
+		let (head, args) = spine_syn(inner);
+		let Type::Var(n) = &head.item else {
+			return eerr(arm.span, "a constructor must start with its name");
+		};
+		if args.len() > 1 {
+			return eerr(
+				arm.span,
+				format!("constructor `{n}` takes one field: write several as a product, `a * b`"),
+			);
+		}
+		Ok(Arm {
+			name: n.clone(),
+			field: args.first().copied(),
+			result: res,
+			span: arm.span,
+		})
+	}
+
+	#[allow(clippy::too_many_lines)]
+	fn elab_data(
+		&mut self,
+		tname: &str,
+		names: &[String],
+		arms_syn: &[&Spanned<Type>],
+		header: &TypeHeader,
+		span: Span,
+	) -> ER<()> {
+		let key = self.def_key(tname);
+		if self.globals.contains_key(&key) {
+			return eerr(span, format!("`{tname}` is already defined"));
+		}
+		let m = names.len();
+		let mut arms = Vec::new();
+		for a in arms_syn {
+			arms.push(self.parse_arm(a)?);
+		}
+
+		// parameters and indices: a position is a parameter if every constructor result
+		// passes the header variable there unchanged
+		let mut is_param = vec![true; m];
+		for arm in &arms {
+			if let Some(r) = arm.result {
+				let (h, args) = spine_syn(r);
+				if !matches!(&h.item, Type::Var(n) if n == tname) || args.len() != m {
+					return eerr(
+						r.span,
+						format!(
+							"the result of constructor `{}` must be `{tname}` applied to {m} argument(s)",
+							arm.name
+						),
+					);
+				}
+				for i in 0..m {
+					if !matches!(&args[i].item, Type::Var(n) if *n == names[i]) {
+						is_param[i] = false;
+					}
+				}
+			}
+		}
+
+		// the signature, with closed kind metavariables
+		let mut kinds = Vec::new();
+		let mut kind_t = Vec::new();
+		let mut kind_v = Vec::new();
+		for i in 0..m {
+			let (t, v) = match header.param_kinds.get(i).cloned().flatten() {
+				Some(k) => self.kind_type(&k, span)?,
+				None => self.fresh_kind(&mut kinds),
+			};
+			kind_t.push(t);
+			kind_v.push(v);
+		}
+		let level = self.fresh_level();
+		let sig_infos: Vec<BinderInfo> = (0..m)
+			.map(|i| BinderInfo {
+				name: names[i].clone(),
+				q: Qty::Many,
+				dom_t: kind_t[i].clone(),
+				kind: Binder::Explicit,
+			})
+			.collect();
+		let sig_t = pi_chain(&sig_infos, Rc::new(Term::Type(level)));
+		let sig_v = self.eval_closed(&sig_t)?;
+
+		let kname: Name = key.as_str().into();
+		let keys = [format!("{}:{tname}", self.module), tname.to_string()];
+		for k in &keys {
+			self.globals.insert(
+				k.clone(),
+				GEntry::Pending {
+					kname: kname.clone(),
+					sig: sig_v.clone(),
+				},
+			);
+		}
+		let result = self.elab_data_ctors(
+			tname, names, &arms, &is_param, &kind_t, &kind_v, &mut kinds, &sig_t, &kname, span,
+		);
+		for k in &keys {
+			if matches!(self.globals.get(k), Some(GEntry::Pending { .. })) {
+				self.globals.remove(k);
+			}
+		}
+		let (ctor_entries, binders) = result?;
+		for k in &keys {
+			self.globals.insert(
+				k.clone(),
+				GEntry::Data {
+					kname: kname.clone(),
+				},
+			);
+		}
+		for (i, (cname, _)) in ctor_entries.iter().enumerate() {
+			let e = GEntry::Ctor {
+				data: kname.clone(),
+				idx: i,
+				binders: binders[i].clone(),
+			};
+			self.ctor_fields.insert(
+				(kname.clone(), i),
+				binders[i].last() == Some(&Binder::Explicit),
+			);
+			self.globals.insert(format!("{tname}:{cname}"), e.clone());
+			self.globals.entry(cname.to_string()).or_insert(e);
+		}
+		Ok(())
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn elab_data_ctors(
+		&mut self,
+		tname: &str,
+		names: &[String],
+		arms: &[Arm],
+		is_param: &[bool],
+		kind_t: &[T],
+		kind_v: &[V],
+		kinds: &mut Vec<V>,
+		sig_t: &T,
+		kname: &Name,
+		span: Span,
+	) -> ER<(Vec<(Name, T)>, Vec<Vec<Binder>>)> {
+		let m = names.len();
+		let mut ctors: Vec<(Name, T)> = Vec::new();
+		let mut binders: Vec<Vec<Binder>> = Vec::new();
+		for arm in arms {
+			let mut cx = Ctx::new(vec![]);
+			let mut infos: Vec<BinderInfo> = Vec::new();
+			let mut bs: Vec<Binder> = Vec::new();
+			for i in 0..m {
+				if is_param[i] {
+					cx = cx.bind(&names[i], kind_v[i].clone(), Qty::Zero);
+					infos.push(BinderInfo {
+						name: names[i].clone(),
+						q: Qty::Zero,
+						dom_t: kind_t[i].clone(),
+						kind: Binder::Implicit,
+					});
+					bs.push(Binder::Implicit);
+				}
+			}
+			// the result: as written, or the family applied to its header variables
+			let default_result;
+			let result: &Spanned<Type> = match arm.result {
+				Some(r) => r,
+				None => {
+					let mk = |t: Type| Spanned {
+						item: t,
+						span: arm.span,
+					};
+					let mut t = mk(Type::Var(tname.to_string()));
+					for n in names {
+						t = mk(Type::App(Box::new(t), Box::new(mk(Type::Var(n.clone())))));
+					}
+					default_result = t;
+					&default_result
+				}
+			};
+			// free names are bound as erased implicit fields
+			let mut free = Vec::new();
+			if let Some(f) = arm.field {
+				free_names_ty(f, &mut Vec::new(), &mut free);
+			}
+			free_names_ty(result, &mut Vec::new(), &mut free);
+			for f in free {
+				let bound_param = (0..m).any(|i| is_param[i] && names[i] == f);
+				let auto = f
+					.chars()
+					.next()
+					.is_some_and(|c| c.is_lowercase() || c == '_')
+					&& !bound_param
+					&& f != tname
+					&& self.lookup(&f).is_none();
+				if !auto {
+					continue;
+				}
+				let (kt, kv) = self.fresh_kind(kinds);
+				cx = cx.bind(&f, kv, Qty::Zero);
+				infos.push(BinderInfo {
+					name: f,
+					q: Qty::Zero,
+					dom_t: kt,
+					kind: Binder::Implicit,
+				});
+				bs.push(Binder::Implicit);
+			}
+			if let Some(ft) = arm.field {
+				let (t, _) = self.infer_sort(&cx, S::T(ft))?;
+				let tv = self.k.eval(&cx.env, &t)?;
+				infos.push(BinderInfo {
+					name: "_".into(),
+					q: Qty::Many,
+					dom_t: t,
+					kind: Binder::Explicit,
+				});
+				cx = cx.bind("_", tv, Qty::Many);
+				bs.push(Binder::Explicit);
+			}
+			let (rt, _) = self.infer_sort(&cx, S::T(result))?;
+			ctors.push((arm.name.as_str().into(), pi_chain(&infos, rt)));
+			binders.push(bs);
+		}
+		self.default_kinds(kinds)?;
+		self.no_postponed(span)?;
+
+		self.finish_data(tname, kname, sig_t, &ctors, is_param.to_vec(), &[], span)?;
+		Ok((ctors, binders))
+	}
+
+	/// Zonk a data declaration, run the kernel once with the levels open, solve and
+	/// generalize them, and add it strictly. `extra` terms are mapped the same way (the
+	/// class declaration passes its method types) and returned with the new level count.
+	pub(super) fn finish_data(
+		&mut self,
+		tname: &str,
+		kname: &Name,
+		sig_t: &T,
+		ctors: &[(Name, T)],
+		mask: Vec<bool>,
+		extra: &[T],
+		span: Span,
+	) -> ER<FinData> {
+		let sig = self.zonk(sig_t)?;
+		let mut zctors = Vec::new();
+		for (n, t) in ctors {
+			zctors.push((n.clone(), self.zonk(t)?));
+		}
+		let mut zextra = Vec::new();
+		for t in extra {
+			zextra.push(self.zonk(t)?);
+		}
+
+		// the kernel, once, with the levels open
+		self.k.open_levels = true;
+		self.k.refuel();
+		let pre = self
+			.k
+			.add_data(kname, 0, sig.clone(), mask.clone(), zctors.clone());
+		self.k.open_levels = false;
+		self.k.datas.remove(kname);
+		pre.map_err(|e| ElabError::new(format!("{e}")).at(span))?;
+
+		let cs = std::mem::take(&mut self.k.constraints);
+		let sol = solve_open(&cs).map_err(|msg| ElabError::new(msg).at(span))?;
+		let ar = self.arity_table();
+		let fc = arity_fn(&ar);
+		let params = self.free_levels(
+			&sol,
+			std::iter::once(&sig)
+				.chain(zctors.iter().map(|(_, t)| t))
+				.chain(zextra.iter()),
+			&fc,
+		);
+		let np = params.len();
+		let ident: Vec<Level> = (0..np as u32).map(Level::param).collect();
+		let mut fin = |l: &Level| l.subst_solved(&sol).subst_metas(&params);
+		let sig_f = map_levels(&sig, &fc, &mut fin);
+		let ctors_f: Vec<(Name, T)> = zctors
+			.iter()
+			.map(|(n, t)| {
+				(
+					n.clone(),
+					fix_self(&map_levels(t, &fc, &mut fin), kname, &ident, &fc),
+				)
+			})
+			.collect();
+		let extra_f: Vec<T> = zextra
+			.iter()
+			.map(|t| fix_self(&map_levels(t, &fc, &mut fin), kname, &ident, &fc))
+			.collect();
+		self.k
+			.add_data(kname, np as u32, sig_f.clone(), mask, ctors_f.clone())
+			.map_err(|e| {
+				ElabError::new(format!(
+					"the kernel rejected the declaration of `{tname}`: {e}"
+				))
+				.at(span)
+			})?;
+		Ok(FinData {
+			sig: sig_f,
+			ctors: ctors_f,
+			extra: extra_f,
+			np: np as u32,
+			levels: ident,
+		})
+	}
+
+	fn reset_transient(&mut self) {
+		self.trail.clear();
+		self.postponed.clear();
+		self.k.constraints.clear();
+		self.k.open_levels = false;
+		self.k.refinements.clear();
+		self.k.hints.clear();
+		self.goals.clear();
+		self.cur_inst = None;
+		self.self_refs.clear();
+		self.aliases.clear();
+	}
+
+	fn elab_item(&mut self, item: &Spanned<TopLevel>) -> ER<()> {
+		let span = item.span;
+		let r = match &item.item {
+			TopLevel::Binding(b) => self.elab_binding(b, span),
+			TopLevel::TypeDef(name, params, body, header) => {
+				self.elab_typedef(name, params, body, header, span)
+			}
+			TopLevel::ClassDef(name, params, bindings) => {
+				self.elab_class(name, params, bindings, span)
+			}
+			TopLevel::Instance(class, args, bindings) => {
+				self.elab_instance(class, args, bindings, span)
+			}
+			_ => Ok(()),
+		};
+		self.reset_transient();
+		self.local_defs.clear();
+		if r.is_ok() {
+			let c = std::mem::take(&mut self.created);
+			self.all_created.extend(c);
+		}
+		r
+	}
+
+	/// Elaborate every module item. An item that fails is retried after the others, until
+	/// no further item succeeds; what is left over is reported.
+	/// the narrow totality rule (src/dtt/total.rs) over everything created so far
+	fn check_totality_of_created(&mut self) {
+		let names = std::mem::take(&mut self.all_created);
+		for n in &names {
+			if let Err(m) = self.k.check_quantities(n) {
+				self.errors.push(ElabError::new(m));
+			}
+		}
+		for (_, msg) in self.k.check_totality(&names) {
+			self.errors.push(ElabError::new(msg));
+		}
+	}
+
+	/// Elaborate only the signature of a definition and register it as an axiom: a forward
+	/// declaration, so the members of a mutually recursive group can refer to each other.
+	fn declare_signature(
+		&mut self,
+		b: &Binding,
+		key: &str,
+		span: Span,
+		extra: &[(String, Name)],
+	) -> ER<()> {
+		let mut kinds = Vec::new();
+		let (cx, infos) =
+			self.elab_binders_from(&Ctx::new(vec![]), &b.constraints, &mut kinds, extra)?;
+		let (sig_inner, _) = self.infer_sort(&cx, S::T(&b.typ))?;
+		let binder_kinds: Vec<Binder> = infos.iter().map(|i| i.kind).collect();
+		self.default_kinds(&kinds)?;
+		self.no_postponed(span)?;
+		let sig = pi_chain(&infos, sig_inner);
+		self.finish_def(key, sig, None, binder_kinds, false, span)
+	}
+
+	/// Mutually recursive definitions: declare every signature first (levels monomorphic, so
+	/// the references between members need no level arguments), then define each body.
+	fn elab_group(&mut self, members: &[(String, &Binding, Span)]) -> ER<()> {
+		let cmark = self.created.len();
+		let saved = self.module.clone();
+		self.mono_levels = false;
+		let mut keys: Vec<String> = Vec::new();
+		let mut extras: Vec<Vec<(String, Name)>> = vec![Vec::new(); members.len()];
+		let mut r: ER<()> = Ok(());
+		// Constraints a member needs but does not declare are inferred while its body is
+		// elaborated, and a call from another member must then pass the dictionary. So declare
+		// every signature with what is known, elaborate each body as a trial against those
+		// signatures, and when a member learned a constraint, declare again and repeat; the
+		// last round keeps the definitions.
+		for round in 0..6 {
+			let last_try = round == 5;
+			let before = self.created.len();
+			keys.clear();
+			for (module, b, span) in members {
+				self.module = module.clone();
+				self.k.refuel();
+				let key = self.def_key(&b.name.item);
+				if let Err(e) = self.declare_signature(b, &key, *span, &extras[keys.len()]) {
+					r = Err(e);
+					break;
+				}
+				self.reset_transient();
+				keys.push(key);
+			}
+			if r.is_err() {
+				break;
+			}
+			let mut changed = false;
+			for (i, ((module, b, span), key)) in members.iter().zip(&keys).enumerate() {
+				self.module = module.clone();
+				self.k.refuel();
+				// the placeholder gives way to the definition
+				self.globals.remove(key);
+				self.k.globals.remove(key.as_str());
+				match self.elab_binding_extra(b, key.clone(), *span, extras[i].clone()) {
+					Ok(ex) => {
+						if ex.len() > extras[i].len() {
+							extras[i] = ex;
+							changed = true;
+						}
+					}
+					Err(e) => {
+						r = Err(e);
+						break;
+					}
+				}
+				self.reset_transient();
+				self.local_defs.clear();
+			}
+			if r.is_err() || !changed || last_try {
+				if changed && last_try && r.is_ok() {
+					r = eerr(
+						members[0].2,
+						"too many inferred constraints in a group of mutually recursive definitions",
+					);
+				}
+				break;
+			}
+			self.discard_created(before);
+			self.reset_transient();
+		}
+		self.mono_levels = false;
+		self.module = saved;
+		if r.is_err() {
+			self.discard_created(cmark);
+			self.reset_transient();
+			self.local_defs.clear();
+		}
+		r
+	}
+
+	/// Find the cycles among the pending bindings and elaborate each as a group. True when
+	/// at least one group was elaborated.
+	fn try_groups(&mut self, pending: &[(String, &Spanned<TopLevel>)]) -> bool {
+		let binds: Vec<(usize, &String, &Binding, Span)> = pending
+			.iter()
+			.enumerate()
+			.filter_map(|(i, (m, it))| match &it.item {
+				TopLevel::Binding(b) if b.value.is_some() => Some((i, m, b, it.span)),
+				_ => None,
+			})
+			.collect();
+		let n = binds.len();
+		let edges: Vec<Vec<usize>> = binds
+			.iter()
+			.map(|(_, m, b, _)| {
+				let mut refs = Vec::new();
+				binding_refs(b, &mut refs);
+				(0..n)
+					.filter(|j| {
+						binds[*j].1 == *m
+							&& refs.iter().any(|r| {
+								*r == binds[*j].2.name.item
+									|| *r == format!("{}:{}", binds[*j].1, binds[*j].2.name.item)
+							})
+					})
+					.collect()
+			})
+			.collect();
+		// strongly connected components (Tarjan)
+		struct St<'e> {
+			edges: &'e [Vec<usize>],
+			index: Vec<Option<usize>>,
+			low: Vec<usize>,
+			on: Vec<bool>,
+			stack: Vec<usize>,
+			next: usize,
+			out: Vec<Vec<usize>>,
+		}
+		fn strong(v: usize, st: &mut St) {
+			st.index[v] = Some(st.next);
+			st.low[v] = st.next;
+			st.next += 1;
+			st.stack.push(v);
+			st.on[v] = true;
+			for &w in &st.edges[v] {
+				match st.index[w] {
+					None => {
+						strong(w, st);
+						st.low[v] = st.low[v].min(st.low[w]);
+					}
+					Some(iw) if st.on[w] => st.low[v] = st.low[v].min(iw),
+					_ => {}
+				}
+			}
+			if Some(st.low[v]) == st.index[v] {
+				let mut comp = Vec::new();
+				while let Some(w) = st.stack.pop() {
+					st.on[w] = false;
+					comp.push(w);
+					if w == v {
+						break;
+					}
+				}
+				st.out.push(comp);
+			}
+		}
+		let mut st = St {
+			edges: &edges,
+			index: vec![None; n],
+			low: vec![0; n],
+			on: vec![false; n],
+			stack: vec![],
+			next: 0,
+			out: vec![],
+		};
+		for v in 0..n {
+			if st.index[v].is_none() {
+				strong(v, &mut st);
+			}
+		}
+		let comps = st.out;
+		let mut any = false;
+		let mut failed = Vec::new();
+		for mut comp in comps {
+			if comp.len() < 2 {
+				continue;
+			}
+			comp.sort();
+			let members: Vec<(String, &Binding, Span)> = comp
+				.iter()
+				.map(|&i| (binds[i].1.clone(), binds[i].2, binds[i].3))
+				.collect();
+			match self.elab_group(&members) {
+				Ok(()) => {
+					// the singletons that were waiting for it get their turn first
+					any = true;
+					break;
+				}
+				Err(e) => failed.push(e),
+			}
+		}
+		if !any {
+			self.errors.extend(failed);
+		}
+		any
+	}
+
+	pub fn elab_program(&mut self, program: &Program) {
+		fn walk<'a>(
+			items: &'a [Spanned<TopLevel>],
+			module: &str,
+			out: &mut (
+				Vec<(String, &'a Spanned<TopLevel>)>,
+				HashMap<String, String>,
+			),
+		) {
+			for it in items {
+				match &it.item {
+					TopLevel::Module(n, body) => walk(body, &n.item, out),
+					TopLevel::ImportAlias(path, alias) => {
+						let local = alias.item.0.join(":");
+						let key = if module.is_empty() {
+							local
+						} else {
+							format!("{module}:{local}")
+						};
+						out.1.insert(key, path.item.0.join(":"));
+					}
+					TopLevel::ImportFile(_)
+					| TopLevel::ImportUnqualified(_)
+					| TopLevel::Import(_)
+					| TopLevel::Export(_) => {}
+					_ => out.0.push((module.to_string(), it)),
+				}
+			}
+		}
+		let mut collected = (Vec::new(), HashMap::new());
+		walk(&program.0, "", &mut collected);
+		let (mut pending, aliases) = collected;
+		self.import_aliases.extend(aliases);
+		loop {
+			let mut next = Vec::new();
+			let mut errs = Vec::new();
+			let mut progress = false;
+			for (module, item) in pending {
+				self.module = module.clone();
+				match self.elab_item(item) {
+					Ok(()) => progress = true,
+					Err(e) => {
+						errs.push(e);
+						next.push((module, item));
+					}
+				}
+			}
+			if next.is_empty() {
+				self.check_totality_of_created();
+				return;
+			}
+			if !progress {
+				// definitions that refer to each other: elaborate each cycle as a group
+				if self.try_groups(&next) {
+					pending = next
+						.into_iter()
+						.filter(|(m, it)| match &it.item {
+							TopLevel::Binding(b) => !self.globals.contains_key(&{
+								let saved = std::mem::replace(&mut self.module, m.clone());
+								let k = self.def_key(&b.name.item);
+								self.module = saved;
+								k
+							}),
+							_ => true,
+						})
+						.collect();
+					if pending.is_empty() {
+						self.check_totality_of_created();
+						return;
+					}
+					continue;
+				}
+				self.errors.extend(errs);
+				self.check_totality_of_created();
+				return;
+			}
+			pending = next;
+		}
+	}
+}
+
+/// apply a closed term to arguments, beta-reducing as far as it has lambdas
+fn beta(f: &T, args: &[T], fc: &dyn Fn(&Name, usize) -> usize) -> T {
+	let mut f = f.clone();
+	let mut i = 0;
+	while i < args.len() {
+		let body = match &*f {
+			Term::Lam(_, _, b) => b.clone(),
+			_ => break,
+		};
+		f = subst(&body, 0, &args[i], fc);
+		i += 1;
+	}
+	for a in &args[i..] {
+		f = Rc::new(Term::App(f, a.clone()));
+	}
+	f
+}

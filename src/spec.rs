@@ -1,4 +1,4 @@
-// instance resolution and monomorphization
+//! instance resolution and monomorphization
 
 use std::collections::{HashMap, VecDeque};
 
@@ -176,7 +176,7 @@ impl<'a> Spec<'a> {
 		self.span = e.span;
 		if e.intrinsic.is_none() {
 			self.err(format!(
-					"`{}` is declared as an extern (`= undefined`) but the lang manifest does not say which intrinsic implements it",
+					"`{}` is declared as an extern (`= _`) but the lang manifest does not say which intrinsic implements it",
 					e.name
 				));
 		}
@@ -402,7 +402,8 @@ impl<'a> Spec<'a> {
 				Ty::App(f, a) => {
 					!crate::typechecker::is_arith(t)
 						&& !crate::tyfun::is_fn_app(t)
-						&& simple(f) && simple(a)
+						&& simple(f)
+						&& simple(a)
 				}
 				_ => false,
 			}

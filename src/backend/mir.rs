@@ -1,9 +1,9 @@
-// monomorphic, typed, mid-level IR
-// it has two dialects:
-// - core: produced by `lower.rs`. types are just iota types, everything is lazy
-// - final: produced by `lazy.rs`. susps are explicit
-//
-// representation in `codegen.rs`
+//! monomorphic, typed, mid-level IR
+//! it has two dialects:
+//! - core: produced by `lower.rs`. types are just iota types, everything is lazy
+//! - final: produced by `lazy.rs`. susps are explicit
+//!
+//! representation in `codegen.rs`
 
 use std::collections::BTreeSet;
 

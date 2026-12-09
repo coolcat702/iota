@@ -1,4 +1,4 @@
-// HM typechecker (Algorithm W)
+//! HM typechecker (Algorithm W)
 
 use crate::{
 	diag::Diagnostic,
@@ -286,7 +286,7 @@ impl Subst {
 		self.1.push(var);
 	}
 
-	/// A position in the binding history, for `bound_since` / `retract` (given equalities are local to a `match` branch).
+	/// A position in the binding history, for `bound_since` / `retract` (given equalities are local to a `@ ?` branch).
 	pub fn mark(&self) -> usize {
 		self.1.len()
 	}
@@ -884,7 +884,7 @@ impl<'r> Checker<'r> {
 		te
 	}
 
-	/// `match` against a known type `A1 -> .. -> Ak -> R`. Matching a constructor whose
+	/// `@ ?` against a known type `A1 -> .. -> Ak -> R`. Matching a constructor whose
 	/// result type refines a variable of the expected type (`n ~ Succ k`) gives an equality
 	/// that holds in that branch only: the binding stays in the substitution while the
 	/// branch body is checked and is retracted afterwards.
@@ -1149,7 +1149,7 @@ impl<'r> Checker<'r> {
 				free_vars_into(&self.subst.apply(&Ty::Var(*r)), &mut fv);
 			}
 			if vars.iter().any(|w| fv.contains(w)) {
-				bad = Some("an existential index escapes the `match` that opened it");
+				bad = Some("an existential index escapes the `@ ?` that opened it");
 			}
 			// ... or into a variable of the enclosing scope (a lambda parameter, say)
 			if bad.is_none() {
@@ -1366,6 +1366,13 @@ impl<'r> Checker<'r> {
 	) -> Ty {
 		let Spanned { item: ast, span } = spanned_ast;
 		match ast {
+			AstType::Term(_) => {
+				self.error(
+					"a lambda, `@ ?`, literal or list inside a type is not supported by the current type checker",
+					*span,
+				);
+				self.fresh()
+			}
 			AstType::Unit => Ty::Unit,
 			AstType::Int => Ty::Int,
 			AstType::Float => Ty::Float,
@@ -1474,7 +1481,7 @@ impl<'r> Checker<'r> {
 			}
 			AstType::Match(..) => {
 				self.error(
-					"a type-level `match` is only allowed as the body of a `type` declaration",
+					"a type-level `@ ?` is only allowed as the body of a `type` declaration",
 					*span,
 				);
 				self.fresh()
@@ -1604,6 +1611,22 @@ impl<'r> Checker<'r> {
 	pub fn annotate(&mut self, spanned_expr: &Spanned<Expr>, env: &TypeEnv) -> TypedExpr {
 		let Spanned { item: expr, span } = spanned_expr;
 		match expr {
+			Expr::Hole => {
+				self.error_with_help(
+					"`_` cannot be used as an expression here",
+					"`_` is only accepted as a whole definition (`= _`, an undefined extern) or inside a pattern",
+					*span,
+				);
+				TypedExpr::Undefined(self.fresh())
+			}
+			Expr::Type(_) => {
+				self.error_with_help(
+					"a type cannot be used as a value here",
+					"`+` and `->` build types, and there are no value-level infix operators: use `add`, `sub`, ... for arithmetic",
+					*span,
+				);
+				TypedExpr::Undefined(self.fresh())
+			}
 			Expr::Literal(lit) => {
 				let ty = self.infer_literal(
 					&Spanned {
@@ -2730,6 +2753,7 @@ fn collect_expr_refs_binding(
 
 fn collect_expr_refs(e: &Expr, bound: &HashSet<String>, out: &mut HashSet<String>) {
 	match e {
+		Expr::Hole | Expr::Type(_) => {}
 		Expr::Qualified(q) => {
 			if q.0.len() == 1 && !bound.contains(&q.0[0]) {
 				out.insert(q.0[0].clone());

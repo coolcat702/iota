@@ -1,4 +1,4 @@
-// Progress output. Everything on stderr so stdout is clean for piping
+//! Progress output. Everything on stderr so stdout is clean for piping
 
 use std::io::IsTerminal;
 use std::path::Path;

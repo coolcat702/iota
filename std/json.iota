@@ -1,8 +1,8 @@
-module Json is
+module Json |=
 
 # JSON parsing and serialization (RFC 8259).
 #
-#     import file std/json.iota
+#     import std/json.iota
 #
 #     Json:parse "{\"a\": [1, 2.5, null]}"      # Right (JObj [("a", JArr [...])])
 #     Json:stringify value                       # compact text
@@ -20,629 +20,658 @@ module Json is
 # Build values with the helpers (`Json:obj [("n", Json:int 3)]`), look into them with `get`,
 # `at` and `path`, and pull out plain values with `as_string`, `as_float`, ...
 
-import file std/str.iota
+import std/str.iota
 
+export Json
 type Json = JNull + JBool Bool + JNum Float + JStr String + JArr (List Json) + JObj (List (String * Json))
-end
+;
 
 # the result of parsing a value: an error (message, characters left unread) or the value and
 # the text after it
+export Parsed
 type Parsed = Either (String * Int) (Json * String)
-end
+;
 
+export StrParsed
 type StrParsed = Either (String * Int) (String * String)
-end
+;
 
 # ---- building ----
 
+export null
 let null
     : Json
     = Json:JNull
-end
+;
 
+export bool
 let bool
     : Bool -> Json
     = Json:JBool
-end
+;
 
+export num
 let num
     : Float -> Json
     = Json:JNum
-end
+;
 
+export int
 let int
     : Int -> Json
-    = fn n -> Json:JNum (int_to_float n) end
-end
+    = @ n -> Json:JNum (int_to_float n) ;
+;
 
+export string
 let string
     : String -> Json
     = Json:JStr
-end
+;
 
+export array
 let array
     : List Json -> Json
     = Json:JArr
-end
+;
 
 # `obj [("name", Json:string "x"), ("n", Json:int 1)]`
+export obj
 let obj
     : List (String * Json) -> Json
     = Json:JObj
-end
+;
 
 # ---- looking inside ----
 
+export is_null
 let is_null
     : Json -> Bool
-    = match
-        Json:JNull -> Bool:True end
-        _          -> Bool:False end
-    end
-end
+    = @
+        ? Json:JNull -> Bool:True
+        ? _          -> Bool:False
+    ;
+;
 
 # the value of an object member (the first one with that name)
+export get
 let get
     : String -> Json -> Maybe Json
-    = match
-        key, Json:JObj members -> lookup key members end
-        _, _                   -> Maybe:Nil end
-    end
-end
+    = @
+        ? key, Json:JObj members -> lookup key members
+        ? _, _                   -> Maybe:Nil
+    ;
+;
 
 let lookup
     : String -> List (String * Json) -> Maybe Json
-    = match
-        _, []                         -> Maybe:Nil end
-        key, List:Cons ((k * v) * rest) -> cond (eq key k) (Maybe:Val v) (lookup key rest) end
-    end
-end
+    = @
+        ? _, []                         -> Maybe:Nil
+        ? key, List:Cons ((k * v) * rest) -> cond (eq key k) (Maybe:Val v) (lookup key rest)
+    ;
+;
 
 # the element of an array at a position (from 0)
+export at
 let at
     : Int -> Json -> Maybe Json
-    = match
-        i, Json:JArr xs -> cond (ls i 0) Maybe:Nil (first (drop i xs)) end
-        _, _            -> Maybe:Nil end
-    end
-end
+    = @
+        ? i, Json:JArr xs -> cond (ls i 0) Maybe:Nil (first (drop i xs))
+        ? _, _            -> Maybe:Nil
+    ;
+;
 
 let first a
     : List a -> Maybe a
-    = match
-        []                -> Maybe:Nil end
-        List:Cons (x * _) -> Maybe:Val x end
-    end
-end
+    = @
+        ? []                -> Maybe:Nil
+        ? List:Cons (x * _) -> Maybe:Val x
+    ;
+;
 
 # Follows object keys: `path ["user", "name"] doc`.
+export path
 let path
     : List String -> Json -> Maybe Json
-    = match
-        [], j                    -> Maybe:Val j end
-        List:Cons (k * ks), j    -> path_next ks (get k j) end
-    end
-end
+    = @
+        ? [], j                    -> Maybe:Val j
+        ? List:Cons (k * ks), j    -> path_next ks (get k j)
+    ;
+;
 
 let path_next
     : List String -> Maybe Json -> Maybe Json
-    = match
-        _, Maybe:Nil    -> Maybe:Nil end
-        ks, Maybe:Val j -> path ks j end
-    end
-end
+    = @
+        ? _, Maybe:Nil    -> Maybe:Nil
+        ? ks, Maybe:Val j -> path ks j
+    ;
+;
 
+export as_string
 let as_string
     : Json -> Maybe String
-    = match
-        Json:JStr s -> Maybe:Val s end
-        _           -> Maybe:Nil end
-    end
-end
+    = @
+        ? Json:JStr s -> Maybe:Val s
+        ? _           -> Maybe:Nil
+    ;
+;
 
+export as_float
 let as_float
     : Json -> Maybe Float
-    = match
-        Json:JNum f -> Maybe:Val f end
-        _           -> Maybe:Nil end
-    end
-end
+    = @
+        ? Json:JNum f -> Maybe:Val f
+        ? _           -> Maybe:Nil
+    ;
+;
 
 # a number that is a whole number within the Int range
+export as_int
 let as_int
     : Json -> Maybe Int
-    = match
-        Json:JNum f -> cond (eq f (int_to_float (float_to_int f))) (Maybe:Val (float_to_int f)) Maybe:Nil end
-        _           -> Maybe:Nil end
-    end
-end
+    = @
+        ? Json:JNum f -> cond (eq f (int_to_float (float_to_int f))) (Maybe:Val (float_to_int f)) Maybe:Nil
+        ? _           -> Maybe:Nil
+    ;
+;
 
+export as_bool
 let as_bool
     : Json -> Maybe Bool
-    = match
-        Json:JBool b -> Maybe:Val b end
-        _            -> Maybe:Nil end
-    end
-end
+    = @
+        ? Json:JBool b -> Maybe:Val b
+        ? _            -> Maybe:Nil
+    ;
+;
 
+export as_list
 let as_list
     : Json -> Maybe (List Json)
-    = match
-        Json:JArr xs -> Maybe:Val xs end
-        _            -> Maybe:Nil end
-    end
-end
+    = @
+        ? Json:JArr xs -> Maybe:Val xs
+        ? _            -> Maybe:Nil
+    ;
+;
 
+export as_object
 let as_object
     : Json -> Maybe (List (String * Json))
-    = match
-        Json:JObj ms -> Maybe:Val ms end
-        _            -> Maybe:Nil end
-    end
-end
+    = @
+        ? Json:JObj ms -> Maybe:Val ms
+        ? _            -> Maybe:Nil
+    ;
+;
 
 # ---- parsing ----
 
 # Reads one JSON document (surrounding white space is fine, anything else after it is not).
+export parse
 let parse
     : String -> Either String Json
-    = fn s -> finish (len s) (parse_value (skip_ws s)) end
-end
+    = @ s -> finish (len s) (parse_value (skip_ws s)) ;
+;
 
 let finish
     : Int -> Parsed -> Either String Json
-    = fn total -> match
-        Either:Left (msg * left)  -> Either:Left (error_text msg (sub total left)) end
-        Either:Right (v * rest)   -> trailing total v (skip_ws rest) end
-    end end
-end
+    = @ total -> @
+        ? Either:Left (msg * left)  -> Either:Left (error_text msg (sub total left))
+        ? Either:Right (v * rest)   -> trailing total v (skip_ws rest)
+    ; ;
+;
 
 let trailing
     : Int -> Json -> String -> Either String Json
-    = match
-        _, v, []   -> Either:Right v end
-        total, _, rest -> Either:Left (error_text "unexpected characters after the value" (sub total (len rest))) end
-    end
-end
+    = @
+        ? _, v, []   -> Either:Right v
+        ? total, _, rest -> Either:Left (error_text "unexpected characters after the value" (sub total (len rest)))
+    ;
+;
 
 let error_text
     : String -> Int -> String
-    = fn msg, offset -> concat msg (concat " at offset " (show offset)) end
-end
+    = @ msg, offset -> concat msg (concat " at offset " (show offset)) ;
+;
 
 let is_ws
     : Char -> Bool
-    = fn c -> or (or (eq c ' ') (eq c '\t')) (or (eq c '\n') (eq c '\r')) end
-end
+    = @ c -> or (or (eq c ' ') (eq c '\t')) (or (eq c '\n') (eq c '\r')) ;
+;
 
 let skip_ws
     : String -> String
     = Str:drop_while is_ws
-end
+;
 
 let err a
     : String -> String -> Either (String * Int) a
-    = fn msg, at -> Either:Left (msg * len at) end
-end
+    = @ msg, at -> Either:Left (msg * len at) ;
+;
 
 let parse_value
     : String -> Parsed
-    = match
-        []                 -> err "unexpected end of input" [] end
-        List:Cons (c * cs) -> value_at c cs (List:Cons (c * cs)) end
-    end
-end
+    = @
+        ? []                 -> err "unexpected end of input" []
+        ? List:Cons (c * cs) -> value_at c cs (List:Cons (c * cs))
+    ;
+;
 
 let value_at
     : Char -> String -> String -> Parsed
-    = match
-        '{', rest, _ -> parse_object (skip_ws rest) end
-        '[', rest, _ -> parse_array (skip_ws rest) end
-        '"', rest, _ -> string_value (parse_string rest) end
-        't', _, whole -> literal "true" (Json:JBool Bool:True) whole end
-        'f', _, whole -> literal "false" (Json:JBool Bool:False) whole end
-        'n', _, whole -> literal "null" Json:JNull whole end
-        c, _, whole   -> cond (or (eq c '-') (Str:is_digit c)) (parse_number whole) (err "unexpected character" whole) end
-    end
-end
+    = @
+        ? '{', rest, _ -> parse_object (skip_ws rest)
+        ? '[', rest, _ -> parse_array (skip_ws rest)
+        ? '"', rest, _ -> string_value (parse_string rest)
+        ? 't', _, whole -> literal "true" (Json:JBool Bool:True) whole
+        ? 'f', _, whole -> literal "false" (Json:JBool Bool:False) whole
+        ? 'n', _, whole -> literal "null" Json:JNull whole
+        ? c, _, whole   -> cond (or (eq c '-') (Str:is_digit c)) (parse_number whole) (err "unexpected character" whole)
+    ;
+;
 
 let string_value
     : StrParsed -> Parsed
-    = match
-        Either:Left e          -> Either:Left e end
-        Either:Right (s * rest) -> Either:Right (Json:JStr s * rest) end
-    end
-end
+    = @
+        ? Either:Left e          -> Either:Left e
+        ? Either:Right (s * rest) -> Either:Right (Json:JStr s * rest)
+    ;
+;
 
 let literal
     : String -> Json -> String -> Parsed
-    = fn word, value, whole ->
+    = @ word, value, whole ->
         cond (Str:starts_with word whole)
             (Either:Right (value * drop (len word) whole))
             (err "invalid literal" whole)
-    end
-end
+    ;
+;
 
 # -- arrays (after the "[" and white space)
-
 let parse_array
     : String -> Parsed
-    = match
-        List:Cons (']' * r) -> Either:Right (Json:JArr [] * r) end
-        s                   -> array_items [] s end
-    end
-end
+    = @
+        ? List:Cons (']' * r) -> Either:Right (Json:JArr [] * r)
+        ? s                   -> array_items [] s
+    ;
+;
 
 let array_items
     : List Json -> String -> Parsed
     = flip < flip after_item ~ parse_value
-end
+;
 
 let after_item
     : List Json -> Parsed -> Parsed
-    = fn acc -> match
-        Either:Left e           -> Either:Left e end
-        Either:Right (v * rest) -> array_sep (List:Cons (v * acc)) (skip_ws rest) end
-    end end
-end
+    = @ acc -> @
+        ? Either:Left e           -> Either:Left e
+        ? Either:Right (v * rest) -> array_sep (List:Cons (v * acc)) (skip_ws rest)
+    ; ;
+;
 
 let array_sep
     : List Json -> String -> Parsed
-    = match
-        acc, List:Cons (',' * r) -> array_items acc (skip_ws r) end
-        acc, List:Cons (']' * r) -> Either:Right (Json:JArr (reverse acc) * r) end
-        _, s                     -> err "expected ',' or ']'" s end
-    end
-end
+    = @
+        ? acc, List:Cons (',' * r) -> array_items acc (skip_ws r)
+        ? acc, List:Cons (']' * r) -> Either:Right (Json:JArr (reverse acc) * r)
+        ? _, s                     -> err "expected ',' or ']'" s
+    ;
+;
 
 # -- objects (after the "{" and white space)
 
 let parse_object
     : String -> Parsed
-    = match
-        List:Cons ('}' * r) -> Either:Right (Json:JObj [] * r) end
-        s                   -> object_members [] s end
-    end
-end
+    = @
+        ? List:Cons ('}' * r) -> Either:Right (Json:JObj [] * r)
+        ? s                   -> object_members [] s
+    ;
+;
 
 let object_members
     : List (String * Json) -> String -> Parsed
-    = match
-        acc, List:Cons ('"' * r) -> after_key acc (parse_string r) end
-        _, s                     -> err "expected a string as the member name" s end
-    end
-end
+    = @
+        ? acc, List:Cons ('"' * r) -> after_key acc (parse_string r)
+        ? _, s                     -> err "expected a string as the member name" s
+    ;
+;
 
 let after_key
     : List (String * Json) -> StrParsed -> Parsed
-    = fn acc -> match
-        Either:Left e            -> Either:Left e end
-        Either:Right (k * rest)  -> colon acc k < skip_ws rest end
-    end end
-end
+    = @ acc -> @
+        ? Either:Left e            -> Either:Left e
+        ? Either:Right (k * rest)  -> colon acc k < skip_ws rest
+    ; ;
+;
 
 let colon
     : List (String * Json) -> String -> String -> Parsed
-    = match
-        acc, k, List:Cons (':' * r) -> after_member acc k (parse_value < skip_ws r) end
-        _, _, s                     -> err "expected ':'" s end
-    end
-end
+    = @
+        ? acc, k, List:Cons (':' * r) -> after_member acc k (parse_value < skip_ws r)
+        ? _, _, s                     -> err "expected ':'" s
+    ;
+;
 
 let after_member
     : List (String * Json) -> String -> Parsed -> Parsed
-    = fn acc, k -> match
-        Either:Left e           -> Either:Left e end
-        Either:Right (v * rest) -> object_sep (List:Cons ((k * v) * acc)) (skip_ws rest) end
-      end
-    end
-end
+    = @ acc, k -> @
+        ? Either:Left e           -> Either:Left e
+        ? Either:Right (v * rest) -> object_sep (List:Cons ((k * v) * acc)) (skip_ws rest)
+      ;
+    ;
+;
 
 let object_sep
     : List (String * Json) -> String -> Parsed
-    = match
-        acc, List:Cons (',' * r) -> object_members acc < skip_ws r end
-        acc, List:Cons ('}' * r) -> Either:Right (Json:JObj (reverse acc) * r) end
-        _, s                     -> err "expected ',' or '}'" s end
-    end
-end
+    = @
+        ? acc, List:Cons (',' * r) -> object_members acc < skip_ws r
+        ? acc, List:Cons ('}' * r) -> Either:Right (Json:JObj (reverse acc) * r)
+        ? _, s                     -> err "expected ',' or '}'" s
+    ;
+;
 
 # -- strings (after the opening quote)
 
 let parse_string
     : String -> StrParsed
-    = string_loop [] end
-end
+    = string_loop []
+;
 
 # `acc` holds the characters read so far, last one first
+export string_loop
 let string_loop
     : String -> String -> StrParsed
-    = match
-        _, []                     -> err "unterminated string" [] end
-        acc, List:Cons ('"' * r)  -> Either:Right (reverse acc * r) end
-        acc, List:Cons ('\\' * r) -> string_escape acc r end
-        acc, List:Cons (c * r)    ->
+    = @
+        ? _, []                     -> err "unterminated string" []
+        ? acc, List:Cons ('"' * r)  -> Either:Right (reverse acc * r)
+        ? acc, List:Cons ('\\' * r) -> string_escape acc r
+        ? acc, List:Cons (c * r)    ->
             cond (ls (ord c) 32)
                 (err "control character in string" (List:Cons (c * r)))
                 (string_loop (List:Cons (c * acc)) r)
-        end
-    end
-end
+
+    ;
+;
 
 let string_escape
     : String -> String -> StrParsed
-    = match
-        _, []                    -> err "unterminated string" [] end
-        acc, List:Cons ('"' * r) -> string_loop (List:Cons ('"' * acc)) r end
-        acc, List:Cons ('\\' * r) -> string_loop (List:Cons ('\\' * acc)) r end
-        acc, List:Cons ('/' * r) -> string_loop (List:Cons ('/' * acc)) r end
-        acc, List:Cons ('b' * r) -> string_loop (List:Cons (chr 8 * acc)) r end
-        acc, List:Cons ('f' * r) -> string_loop (List:Cons (chr 12 * acc)) r end
-        acc, List:Cons ('n' * r) -> string_loop (List:Cons ('\n' * acc)) r end
-        acc, List:Cons ('r' * r) -> string_loop (List:Cons ('\r' * acc)) r end
-        acc, List:Cons ('t' * r) -> string_loop (List:Cons ('\t' * acc)) r end
-        acc, List:Cons ('u' * r) -> unicode_escape acc r end
-        _, s                     -> err "invalid escape sequence" s end
-    end
-end
+    = @
+        ? _, []                    -> err "unterminated string" []
+        ? acc, List:Cons ('"' * r) -> string_loop (List:Cons ('"' * acc)) r
+        ? acc, List:Cons ('\\' * r) -> string_loop (List:Cons ('\\' * acc)) r
+        ? acc, List:Cons ('/' * r) -> string_loop (List:Cons ('/' * acc)) r
+        ? acc, List:Cons ('b' * r) -> string_loop (List:Cons (chr 8 * acc)) r
+        ? acc, List:Cons ('f' * r) -> string_loop (List:Cons (chr 12 * acc)) r
+        ? acc, List:Cons ('n' * r) -> string_loop (List:Cons ('\n' * acc)) r
+        ? acc, List:Cons ('r' * r) -> string_loop (List:Cons ('\r' * acc)) r
+        ? acc, List:Cons ('t' * r) -> string_loop (List:Cons ('\t' * acc)) r
+        ? acc, List:Cons ('u' * r) -> unicode_escape acc r
+        ? _, s                     -> err "invalid escape sequence" s
+    ;
+;
 
 # the value of four hex digits, or -1
+export hex4
 let hex4
     : String -> Int
-    = fn s ->
+    = @ s ->
         cond (and (eq (len < take 4 s) 4) (all_hex < take 4 s))
-            (foldl (fork2 add (mul 16) hex_digit c) 0 (take 4 s))
+            (foldl (@ acc, c -> add (mul 16 acc) (hex_digit c) ;) 0 (take 4 s))
             -1
-    end
-end
+    ;
+;
 
 let all_hex
     : String -> Bool
-    = match
-        []                 -> Bool:True end
-        List:Cons (c * cs) -> and (gre (hex_digit c) 0) (all_hex cs) end
-    end
-end
+    = @
+        ? []                 -> Bool:True
+        ? List:Cons (c * cs) -> and (gre (hex_digit c) 0) (all_hex cs)
+    ;
+;
 
 # 0-15, or -1 for a character that is not a hex digit (and 0 stands for "0" itself)
+export hex_digit
 let hex_digit
     : Char -> Int
-    = fn c ->
+    = @ c ->
         cond (Str:is_digit c) (sub (ord c) 48)
         (cond (and (gre c 'a') (lse c 'f')) (add (sub (ord c) 97) 10)
         (cond (and (gre c 'A') (lse c 'F')) (add (sub (ord c) 65) 10)
         -1))
-      end
-end
+      ;
+;
 
 let unicode_escape
     : String -> String -> StrParsed
-    = fn acc, s -> unicode_unit acc (hex4 s) (drop 4 s) s end
-end
+    = @ acc, s -> unicode_unit acc (hex4 s) (drop 4 s) s ;
+;
 
 # a high surrogate must be followed by \uXXXX holding the low one
+export unicode_unit
 let unicode_unit
     : String -> Int -> String -> String -> StrParsed
-    = fn acc, hi, rest, whole ->
+    = @ acc, hi, rest, whole ->
         cond (ls hi 0) (err "invalid \\u escape" whole)
       < cond (and (gre hi 55296) (lse hi 56319)) (surrogate_pair acc hi rest)
       < cond (and (gre hi 56320) (lse hi 57343))
             (string_loop (List:Cons (chr 65533 * acc)) rest)
             (string_loop (List:Cons (chr hi * acc)) rest)
-      end
-end
+      ;
+;
 
 let surrogate_pair
     : String -> Int -> String -> StrParsed
-    = match
-        acc, hi, List:Cons ('\\' * List:Cons ('u' * r)) -> combine acc hi (hex4 r) (drop 4 r) end
-        acc, _, rest -> string_loop (List:Cons (chr 65533 * acc)) rest end
-    end
-end
+    = @
+        ? acc, hi, List:Cons ('\\' * List:Cons ('u' * r)) -> combine acc hi (hex4 r) (drop 4 r)
+        ? acc, _, rest -> string_loop (List:Cons (chr 65533 * acc)) rest
+    ;
+;
 
 let combine
     : String -> Int -> Int -> String -> StrParsed
-    = fn acc, hi, lo, rest ->
+    = @ acc, hi, lo, rest ->
         cond (and (gre lo 56320) (lse lo 57343))
             (string_loop (List:Cons (chr (add 65536 (add (mul (sub hi 55296) 1024) (sub lo 56320))) * acc)) rest)
             (string_loop (List:Cons (chr 65533 * acc)) rest)
-    end
-end
+    ;
+;
 
 # -- numbers: -? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?
 
 let parse_number
     : String -> Parsed
-    = fn s ->
+    = @ s ->
         cond (Str:starts_with "-" s) (number_ints Bool:True < drop 1 s) (number_ints Bool:False s)
-    end
-end
+    ;
+;
 
 let number_ints
     : Bool -> String -> Parsed
-    = fn negative, s ->
+    = @ negative, s ->
         number_check_ints negative (take_while Str:is_digit s) (Str:drop_while Str:is_digit s) s
-    end
-end
+    ;
+;
 
 let number_check_ints
     : Bool -> String -> String -> String -> Parsed
-    = fn neg, ints, rest, whole ->
+    = @ neg, ints, rest, whole ->
         cond (Str:is_empty ints) (err "invalid number" whole)
       < cond (and (gr (len ints) 1) (eq (take 1 ints) "0"))
             (err "numbers cannot have leading zeros" whole)
             (number_frac neg ints rest)
-    end
-end
+    ;
+;
 
 let number_frac
     : Bool -> String -> String -> Parsed
-    = match
-        neg, ints, List:Cons ('.' * r) ->
+    = @
+        ? neg, ints, List:Cons ('.' * r) ->
             number_frac_digits neg ints (take_while Str:is_digit r) (Str:drop_while Str:is_digit r) r
-        end
-        neg, ints, rest -> number_exp neg ints [] rest end
-    end
-end
+
+        ? neg, ints, rest -> number_exp neg ints [] rest
+    ;
+;
 
 let number_frac_digits
     : Bool -> String -> String -> String -> String -> Parsed
-    = fn neg, ints, fs, rest, whole ->
+    = @ neg, ints, fs, rest, whole ->
         cond (Str:is_empty fs) (err "expected digits after the decimal point" whole) (number_exp neg ints fs rest)
-    end
-end
+    ;
+;
 
 let number_exp
     : Bool -> String -> String -> String -> Parsed
-    = match
-        neg, ints, fs, List:Cons (c * r) ->
+    = @
+        ? neg, ints, fs, List:Cons (c * r) ->
             cond (or (eq c 'e') (eq c 'E'))
                 (exp_sign neg ints fs r)
                 (number_done neg ints fs 0 < List:Cons (c * r))
-        end
-        neg, ints, fs, [] -> number_done neg ints fs 0 [] end
-    end
-end
+
+        ? neg, ints, fs, [] -> number_done neg ints fs 0 []
+    ;
+;
 
 let exp_sign
     : Bool -> String -> String -> String -> Parsed
-    = match
-        neg, ints, fs, List:Cons ('-' * r) -> exp_digits neg ints fs Bool:True r end
-        neg, ints, fs, List:Cons ('+' * r) -> exp_digits neg ints fs Bool:False r end
-        neg, ints, fs, r                   -> exp_digits neg ints fs Bool:False r end
-    end
-end
+    = @
+        ? neg, ints, fs, List:Cons ('-' * r) -> exp_digits neg ints fs Bool:True r
+        ? neg, ints, fs, List:Cons ('+' * r) -> exp_digits neg ints fs Bool:False r
+        ? neg, ints, fs, r                   -> exp_digits neg ints fs Bool:False r
+    ;
+;
 
 let exp_digits
     : Bool -> String -> String -> Bool -> String -> Parsed
-    = fn neg, ints, fs, eneg, r ->
+    = @ neg, ints, fs, eneg, r ->
         cond (Str:is_empty (take_while Str:is_digit r))
             (err "expected digits in the exponent" r)
           < number_done neg ints fs
                 (signed eneg < digits_value < take_while Str:is_digit r)
                 (Str:drop_while Str:is_digit r)
-      end
-end
+      ;
+;
 
 let signed
     : Bool -> Int -> Int
-    = fn negative -> cond negative neg id end
-end
+    = @ negative -> cond negative neg id ;
+;
 
 # an enormous exponent is clamped (the result is then 0 or infinity anyway)
+export digits_value
 let digits_value
     : String -> Int
-    = fn ds -> cond (gr (len ds) 4) 9999 (foldl (fn a, c -> add (mul a 10) (sub (ord c) 48) end) 0 ds) end
-end
+    = @ ds -> cond (gr (len ds) 4) 9999 (foldl (@ a, c -> add (mul a 10) (sub (ord c) 48) ;) 0 ds) ;
+;
 
 let number_done
     : Bool -> String -> String -> Int -> String -> Parsed
-    = fn neg, ints, fs, e, rest ->
+    = @ neg, ints, fs, e, rest ->
         Either:Right (Json:JNum (make_float neg (append ints fs) (sub e < len fs)) * rest)
-    end
-end
+    ;
+;
 
 # digits (as one whole number) times 10^scale
+export make_float
 let make_float
     : Bool -> String -> Int -> Float
-    = fn neg, digits, scale ->
-        negate_if neg (scale_by (foldl (fn a, c -> add (mul a 10.0) (int_to_float (sub (ord c) 48)) end) 0.0 digits) scale)
-    end
-end
+    = @ neg, digits, scale ->
+        negate_if neg (scale_by (foldl (@ a, c -> add (mul a 10.0) (int_to_float (sub (ord c) 48)) ;) 0.0 digits) scale)
+    ;
+;
 
 let scale_by
     : Float -> Int -> Float
-    = fn m, k -> cond (gre k 0) (mul m < pow10 < min k 400) (div m < pow10 < min_int (neg k) 400) end
-end
+    = @ m, k -> cond (gre k 0) (mul m < pow10 < min k 400) (div m < pow10 < min (neg k) 400) ;
+;
 
 let pow10
     : Int -> Float
-    = fn n -> cond (lse n 0) 1.0 (mul 10.0 (pow10 (sub n 1))) end
-end
+    = @ n -> cond (lse n 0) 1.0 (mul 10.0 (pow10 (sub n 1))) ;
+;
 
 let negate_if
     : Bool -> Float -> Float
-    = fn negative -> cond negative neg id end
-end
+    = @ negative -> cond negative neg id ;
+;
 
 # ---- writing ----
 
 # Compact text, no white space.
+export stringify
 let stringify
     : Json -> String
-    = match
-        Json:JNull    -> "null" end
-        Json:JBool b  -> cond b "true" "false" end
-        Json:JNum f   -> number_text f end
-        Json:JStr s   -> quote s end
-        Json:JArr xs  -> append "[" < append (Str:join "," < map stringify xs) "]" end
-        Json:JObj ms  -> append "{" < append (Str:join "," < map member ms) "}" end
-    end
-end
+    = @
+        ? Json:JNull    -> "null"
+        ? Json:JBool b  -> cond b "true" "false"
+        ? Json:JNum f   -> number_text f
+        ? Json:JStr s   -> quote s
+        ? Json:JArr xs  -> append "[" < append (Str:join "," < map stringify xs) "]"
+        ? Json:JObj ms  -> append "{" < append (Str:join "," < map member ms) "}"
+    ;
+;
 
 let member
     : (String * Json) -> String
-    = fn kv -> append (quote < fst kv) < append ":" < stringify < rst kv end
-end
+    = @ kv -> append (quote < fst kv) < append ":" < stringify < rst kv ;
+;
 
 # Indented text: two spaces per level, one array element or member per line.
+export pretty
 let pretty
     : Json -> String
     = pretty_at 0
-end
+;
 
 let pretty_at
     : Int -> Json -> String
-    = match
-        n, Json:JArr xs -> cond (is_default xs) "[]" (pretty_array n xs) end
-        n, Json:JObj ms -> cond (is_default ms) "{}" (pretty_object n ms) end
-        _, j            -> stringify j end
-    end
-end
+    = @
+        ? n, Json:JArr xs -> cond (is_default xs) "[]" (pretty_array n xs)
+        ? n, Json:JObj ms -> cond (is_default ms) "{}" (pretty_object n ms)
+        ? _, j            -> stringify j
+    ;
+;
 
 let indent
     : Int -> String
     = flip Str:repeat "  "
-end
+;
 
 let pretty_array
     : Int -> List Json -> String
-    = fn n, xs ->
+    = @ n, xs ->
         join3 "[\n" (Str:join ",\n" (map ((append < indent < succ n) ~ (pretty_at < succ n)) xs)) (append "\n" (append (indent n) "]"))
-    end
-end
+    ;
+;
 
 let pretty_object
     : Int -> List (String * Json) -> String
-    = fn n, ms ->
-        join3 "{\n" (Str:join ",\n" (map (fn kv -> append (indent < succ n) (append (quote < fst kv) (append ": " (pretty_at (succ n) (rst kv)))) end) ms)) (append "\n" (append (indent n) "}"))
-    end
-end
+    = @ n, ms ->
+        join3 "{\n" (Str:join ",\n" (map (@ kv -> append (indent < succ n) (append (quote < fst kv) (append ": " (pretty_at (succ n) (rst kv)))) ;) ms)) (append "\n" (append (indent n) "}"))
+    ;
+;
 
 let join3
     : String -> String -> String -> String
-    = fn a, b, c -> append a (append b c) end
-end
+    = @ a, b, c -> append a (append b c) ;
+;
 
 # JSON has no NaN or infinity; they are written as null
+export number_text
 let number_text
     : Float -> String
     = number_text_of ~ float_repr
-end
+;
 
 let number_text_of
     : String -> String
-    = fn r -> cond (or (eq r "nan") (or (eq r "inf") (eq r "-inf"))) "null" r end
-end
+    = @ r -> cond (or (eq r "nan") (or (eq r "inf") (eq r "-inf"))) "null" r ;
+;
 
 let quote
     : String -> String
-    = fn s -> append "\"" (append (flatten (map quote_char s)) "\"") end
-end
+    = @ s -> append "\"" (append (flatten (map quote_char s)) "\"") ;
+;
 
 let quote_char
     : Char -> String
-    = fn c ->
+    = @ c ->
         cond (eq c '"') "\\\""
       < cond (eq c '\\') "\\\\"
       < cond (eq c '\n') "\\n"
@@ -651,71 +680,72 @@ let quote_char
       < cond (eq (ord c) 8) "\\b"
       < cond (eq (ord c) 12) "\\f"
       < cond (ls (ord c) 32) (append "\\u" < Str:pad_left 4 '0' < hex_text < ord c) [c]
-    end
-end
+    ;
+;
 
 let hex_text
     : Int -> String
-    = fn n ->
+    = @ n ->
         cond (ls n 16)
             [hex_char n]
             (append (hex_text (div n 16)) [hex_char (mod n 16)])
-    end
-end
+    ;
+;
 
 let hex_char
     : Int -> Char
-    = fn d -> cond (ls d 10) (chr (add 48 d)) (chr (add 87 d)) end
-end
+    = @ d -> cond (ls d 10) (chr (add 48 d)) (chr (add 87 d)) ;
+;
 
 # ---- comparing and showing ----
 
 # Structural equality (member order matters).
+export equal
 let equal
     : Json -> Json -> Bool
-    = match
-        Json:JNull, Json:JNull       -> Bool:True end
-        Json:JBool a, Json:JBool b   -> eq a b end
-        Json:JNum a, Json:JNum b     -> eq a b end
-        Json:JStr a, Json:JStr b     -> eq a b end
-        Json:JArr a, Json:JArr b     -> equal_all a b end
-        Json:JObj a, Json:JObj b     -> equal_members a b end
-        _, _                         -> Bool:False end
-    end
-end
+    = @
+        ? Json:JNull, Json:JNull       -> Bool:True
+        ? Json:JBool a, Json:JBool b   -> eq a b
+        ? Json:JNum a, Json:JNum b     -> eq a b
+        ? Json:JStr a, Json:JStr b     -> eq a b
+        ? Json:JArr a, Json:JArr b     -> equal_all a b
+        ? Json:JObj a, Json:JObj b     -> equal_members a b
+        ? _, _                         -> Bool:False
+    ;
+;
 
 let equal_all
     : List Json -> List Json -> Bool
-    = match
-        [], []                                  -> Bool:True end
-        List:Cons (x * xs), List:Cons (y * ys)  -> and (Json:equal x y) (equal_all xs ys) end
-        _, _                                    -> Bool:False end
-    end
-end
+    = @
+        ? [], []                                  -> Bool:True
+        ? List:Cons (x * xs), List:Cons (y * ys)  -> and (Json:equal x y) (equal_all xs ys)
+        ? _, _                                    -> Bool:False
+    ;
+;
 
 let equal_members
     : List (String * Json) -> List (String * Json) -> Bool
-    = match
-        [], []                                  -> Bool:True end
-        List:Cons (x * xs), List:Cons (y * ys)  -> and (and (eq (fst x) (fst y)) (Json:equal (rst x) (rst y))) (equal_members xs ys) end
-        _, _                                    -> Bool:False end
-    end
-end
+    = @
+        ? [], []                                  -> Bool:True
+        ? List:Cons (x * xs), List:Cons (y * ys)  -> and (and (eq (fst x) (fst y)) (Json:equal (rst x) (rst y))) (equal_members xs ys)
+        ? _, _                                    -> Bool:False
+    ;
+;
 
-instance Eqable Json is
+instance Eqable Json |=
     let eq
         : Json -> Json -> Bool
         = Json:equal
-    end
+    ;
     let neq
         : Json -> Json -> Bool
-        = not ~ Json:equal end
-    end
-end
+        = @ a, b -> not (Json:equal a b) ;
+    ;
+;
 
-instance Showable Json is
+instance Showable Json |=
     let show
         : Json -> String
         = Json:stringify
-    end
-end
+    ;
+;

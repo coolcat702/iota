@@ -6,6 +6,7 @@
 
 pub mod abi;
 pub mod check;
+#[cfg(feature = "llvm")]
 pub mod codegen;
 pub mod lazy;
 pub mod lower;

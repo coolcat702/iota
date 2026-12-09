@@ -1,15 +1,16 @@
-module Levels is
+module Levels |=
 
 # level is: name, hint, par (the fewest turns, found by solve.iota), the map, and a
 # (period, turns until the first shot) for each turret in reading order.
 
-import file engine.iota
+import engine.iota
 
 let level
     : String -> String -> Int -> List String -> List (Int * Int) -> CwDef
-    = fn name, hint, par, rows, turrets -> (name * (hint * (par * (rows * turrets)))) end
-end
+    = @ name, hint, par, rows, turrets -> (name * (hint * (par * (rows * turrets)))) ;
+;
 
+export all
 let all
     : List CwDef
     = [ level "First Steps" "Reach the exit. Walls block you; waiting passes a turn." 8
@@ -101,4 +102,4 @@ let all
               "#.#.#########.###.###.#.#.###.###.#.###.#",
               "#...#...........#.......#......^..#.....#",
               "#########################################" ] [(4 * 1)] ]
-end
+;

@@ -1,4 +1,4 @@
-module Prelude is
+module Prelude |=
 
 # ============================================================
 
@@ -24,37 +24,30 @@ module Prelude is
 
 # ============================================================
 
+export List
 type List a = Nil + Cons (a * List a)
-end
+;
 
+export String
 type String = List Char
-end
+;
 
+export Maybe
 type Maybe a = Val a + Nil
-end
+;
 
+export Either
 type Either a b = Left a + Right b
-end
+;
 
+export Bool
 type Bool = False + True
-end
+;
 
 # TODO actually do something with this
+export Nat
 type Nat = Zero + Succ Nat
-end
-
-# The singleton of a type-level number: exactly one value for each `n`, so a function that
-# takes one learns `n` (this is what `(n : Nat) -> ...` stands for)
-type SNat (n : Nat) =
-    SZ              : SNat 0
-  + SS (SNat n)     : SNat (Nat:Succ n)
-end
-
-# the singleton of a type-level Bool, for `(b : Bool) -> ...` / `(b : Bool) * ...`
-type SBool (b : Bool) =
-    STrue           : SBool Bool:True
-  + SFalse          : SBool Bool:False
-end
+;
 
 # ============================================================
 
@@ -62,10 +55,11 @@ end
 
 # ============================================================
 
+export mod
 let mod
     : Int -> Int -> Int
-    = undefined
-end
+    = _
+;
 
 # ============================================================
 
@@ -73,125 +67,149 @@ end
 
 # ============================================================
 
+export I
 let I a
     : a -> a
-    = fn x -> x end
-end
+    = @ x -> x ;
+;
 
+export id
 let id a
     : a -> a
     = I
-end
+;
 
+export K
 let K a b
     : a -> b -> a
-    = fn x, y -> x end
-end
+    = @ x, y -> x ;
+;
 
+export const
 let const a b
     : a -> b -> a
     = K
-end
+;
 
+export S
 let S a b c
     : (a -> b -> c) -> (a -> b) -> a -> c
-    = fn f, g, x -> f x (g x) end
-end
+    = @ f, g, x -> f x (g x) ;
+;
 
+export ap
 let ap a b c
     : (a -> b -> c) -> (a -> b) -> a -> c
     = S
-end
+;
 
+export C
 let C a b c
     : (a -> b -> c) -> b -> a -> c
-    = fn f, x, y -> f y x end
-end
+    = @ f, x, y -> f y x ;
+;
 
+export flip
 let flip a b c
     : (a -> b -> c) -> b -> a -> c
     = C
-end
+;
 
+export Phi
 let Phi a b c d
     : (b -> c -> d) -> (a -> b) -> (a -> c) -> a -> d
-    = fn f, g, h, x -> f (g x) (h x) end
-end
+    = @ f, g, h, x -> f (g x) (h x) ;
+;
 
+export fork
 let fork a b c d
     : (b -> c -> d) -> (a -> b) -> (a -> c) -> a -> d
     = Phi
-end
+;
 
+export D2
 let D2 a b c d e
     : (b -> c -> d) -> (a -> b) -> (e -> c) -> a -> e -> d
-    = fn f, g, h, x, y -> f (g x) (h y) end
-end
+    = @ f, g, h, x, y -> f (g x) (h y) ;
+;
 
+export fork2
 let fork2 a b c d e
     : (b -> c -> d) -> (a -> b) -> (e -> c) -> a -> e -> d
     = D2
-end
+;
 
+export Psi
 let Psi a b c
     : (b -> b -> c) -> (a -> b) -> a -> a -> c
-    = fn f, g, x, y -> f (g x) (g y) end
-end
+    = @ f, g, x, y -> f (g x) (g y) ;
+;
 
+export over
 let over a b c
     : (b -> b -> c) -> (a -> b) -> a -> a -> c
     = Psi
-end
+;
 
+export B
 let B a b c
     : (b -> c) -> (a -> b) -> a -> c
-    = fn f, g, x -> f (g x) end
-end
+    = @ f, g, x -> f (g x) ;
+;
 
+export comp
 let comp a b c
     : (b -> c) -> (a -> b) -> a -> c
     = B
-end
+;
 
+export B1
 let B1 a b c d
     : (c -> d) -> (a -> b -> c) -> a -> b -> d
-    = fn f, g, x, y -> f (g x y) end
-end
+    = @ f, g, x, y -> f (g x y) ;
+;
 
+export comp2
 let comp2 a b c d
     : (c -> d) -> (a -> b -> c) -> a -> b -> d
     = B1
-end
+;
 
+export B2
 let B2 a b c d e
     : (d -> e) -> (a -> b -> c -> d) -> a -> b -> c -> e
-    = fn f, g, x, y, z -> f (g x y z) end
-end
+    = @ f, g, x, y, z -> f (g x y z) ;
+;
 
+export comp3
 let comp3 a b c d e
     : (d -> e) -> (a -> b -> c -> d) -> a -> b -> c -> e
     = B2
-end
+;
 
+export T
 let T a b
     : a -> (a -> b) -> b
-    = fn x, f -> f x end
-end
+    = @ x, f -> f x ;
+;
 
+export thrust
 let thrust a b
     : a -> (a -> b) -> b
     = T
-end
+;
 
+export W
 let W a b
     : (a -> a -> b) -> a -> b
-    = fn f, x -> f x x end
-end
+    = @ f, x -> f x x ;
+;
 
+export join
 let join a b
     : (a -> a -> b) -> a -> b
     = W
-end
+;
 
 # ============================================================
 
@@ -199,24 +217,27 @@ end
 
 # ============================================================
 
+export pair
 let pair a b
     : a -> b -> (a * b)
-    = fn a, b -> a * b end
-end
+    = @ a, b -> a * b ;
+;
 
+export fst
 let fst a b
     : (a * b) -> a
-    = match
-        (x * y) -> x end
-    end
-end
+    = @
+        ? (x * y) -> x
+    ;
+;
 
+export rst
 let rst a b
     : (a * b) -> b
-    = match
-        (x * y) -> y end
-    end
-end
+    = @
+        ? (x * y) -> y
+    ;
+;
 
 # ============================================================
 
@@ -224,57 +245,63 @@ end
 
 # ============================================================
 
+export not
 let not
     : Bool -> Bool
-    = match
-        Bool:True  -> Bool:False end
-        Bool:False -> Bool:True  end
-    end
-end
+    = @
+        ? Bool:True  -> Bool:False
+        ? Bool:False -> Bool:True
+    ;
+;
 
+export and
 let and
     : Bool -> Bool -> Bool
-    = match
-        Bool:True, Bool:True -> Bool:True  end
-        _, _                 -> Bool:False end
-    end
-end
+    = @
+        ? Bool:True, Bool:True -> Bool:True
+        ? _, _                 -> Bool:False
+    ;
+;
 
+export or
 let or
     : Bool -> Bool -> Bool
-    = match
-        Bool:False, Bool:False -> Bool:False end
-        _, _                   -> Bool:True  end
-    end
-end
+    = @
+        ? Bool:False, Bool:False -> Bool:False
+        ? _, _                   -> Bool:True
+    ;
+;
 
+export nor
 let nor
     : Bool -> Bool -> Bool
     = comp2 not or
-end
+;
 
 let nand
     : Bool -> Bool -> Bool
     = comp2 not and
-end
+;
 
+export xor
 let xor
     : Bool -> Bool -> Bool
     = fork (fork nor) and nor
-end
+;
 
 let xnor
     : Bool -> Bool -> Bool
     = comp2 not xor
-end
+;
 
+export cond
 let cond a
     : Bool -> a -> a -> a
-    = match
-        Bool:True -> const       end
-        Bool:False -> flip const end
-    end
-end
+    = @
+        ? Bool:True -> const
+        ? Bool:False -> flip const
+    ;
+;
 
 # ============================================================
 
@@ -282,166 +309,182 @@ end
 
 # ============================================================
 
+export filter
 let filter a
     : (a -> Bool) -> List a -> List a
-    = match
-        _, [] -> [] end
-        p, List:Cons (x * xs) ->
+    = @
+        ? _, [] -> []
+        ? p, List:Cons (x * xs) ->
             cond (p x)
                 (List:Cons (x * filter p xs))
                 (filter p xs)
-        end
-    end
-end
 
+    ;
+;
+
+export foldl
 let foldl a b
     : (b -> a -> b) -> b -> List a -> b
-    = match
-        _, c, [] -> c end
-        f, c, List:Cons (x * xs) ->
+    = @
+        ? _, c, [] -> c
+        ? f, c, List:Cons (x * xs) ->
             foldl f (f c x) xs
-        end
-    end
-end
 
+    ;
+;
+
+export foldr
 let foldr a b
     : (a -> b -> b) -> b -> List a -> b
-    = match
-        f, z, [] -> z end
-        f, z, List:Cons (x * xs) -> f x (foldr f z xs) end
-    end
-end
+    = @
+        ? f, z, [] -> z
+        ? f, z, List:Cons (x * xs) -> f x (foldr f z xs)
+    ;
+;
 
 let scan a b
     : (b -> a -> b) -> b -> List a -> List b
-    = match
-        _, c, [] -> [c] end
-        f, c, List:Cons (x * xs) ->
+    = @
+        ? _, c, [] -> [c]
+        ? f, c, List:Cons (x * xs) ->
             List:Cons
                 (c * scan f (f c x) xs)
-        end
-    end
-end
 
+    ;
+;
+
+export append
 let append a
     : List a -> List a -> List a
-    = match
-        [], ys -> ys end
-        List:Cons (x * xs), ys ->
+    = @
+        ? [], ys -> ys
+        ? List:Cons (x * xs), ys ->
             List:Cons (x * append xs ys)
-        end
-    end
-end
 
+    ;
+;
+
+export concat
 let concat
     : String -> String -> String
     = append
-end
+;
 
+export len
 let len a
     : List a -> Int
     = foldl add 0 ~ map (const 1)
-end
+;
 
+export reverse
 let reverse a
     : List a -> List a
     = foldl (flip < comp2 List:Cons pair) []
-end
+;
 
+export take
 let take a
     : Int -> List a -> List a
-    = match
-        _, []           -> [] end
-        n, List:Cons (x * xs) ->
+    = @
+        ? _, []           -> []
+        ? n, List:Cons (x * xs) ->
             cond (lse n 0)
                 []
                 (List:Cons (x * take (pred n) xs))
-        end
-    end
-end
 
+    ;
+;
+
+export drop
 let drop a
     : Int -> List a -> List a
-    = match
-        _, []                 -> [] end
-        n, List:Cons (x * xs) ->
+    = @
+        ? _, []                 -> []
+        ? n, List:Cons (x * xs) ->
             cond (lse n 0)
                 (List:Cons (x * xs))
                 (drop (pred n) xs)
-        end
-    end
-end
 
+    ;
+;
+
+export take_while
 let take_while a
     : (a -> Bool) -> List a -> List a
-    = match
-        _, []           -> [] end
-        p, List:Cons (x * xs) ->
+    = @
+        ? _, []           -> []
+        ? p, List:Cons (x * xs) ->
             cond (p x)
                (List:Cons (x * take_while p xs))
                []
-        end
-    end
-end
 
+    ;
+;
+
+export zip
 let zip a b
     : List a -> List b -> List (a * b)
     = zip_with pair
-end
+;
 
+export zip_with
 let zip_with a b c
     : (a -> b -> c) -> List a -> List b -> List c
-    = match
-        _, [], _ -> [] end
-        _, _, [] -> [] end
-        f, List:Cons (x * xs), List:Cons (y * ys) ->
+    = @
+        ? _, [], _ -> []
+        ? _, _, [] -> []
+        ? f, List:Cons (x * xs), List:Cons (y * ys) ->
             List:Cons (f x y * zip_with f xs ys)
-        end
-    end
-end
 
+    ;
+;
+
+export head
 let head a
     : List a -> Maybe a
-    = match
-        [] -> Maybe:Nil end
-        List:Cons (x * _) -> Maybe:Val x end
-    end
-end
+    = @
+        ? [] -> Maybe:Nil
+        ? List:Cons (x * _) -> Maybe:Val x
+    ;
+;
 
 let tail a
     : List a -> Maybe (List a)
-    = match
-        [] -> Maybe:Nil end
-        List:Cons (_ * xs) -> Maybe:Val xs end
-    end
-end
+    = @
+        ? [] -> Maybe:Nil
+        ? List:Cons (_ * xs) -> Maybe:Val xs
+    ;
+;
 
+export index_of
 let index_of (a : Eqable)
     : List a -> a -> Maybe Int
     = flip (flip ~ index_of_from) 0
-end
+;
 
 let index_of_from (a : Eqable)
     : List a -> a -> Int -> Maybe Int
-    = match
-        [], _, _ -> Maybe:Nil end
-        List:Cons (y * ys), x, i ->
+    = @
+        ? [], _, _ -> Maybe:Nil
+        ? List:Cons (y * ys), x, i ->
             cond (eq y x)
                 (Maybe:Val i)
                 (index_of_from ys x < succ i)
-        end
-    end
-end
 
+    ;
+;
+
+export repeat
 let repeat a
     : Int -> List a -> List a
-    = fn n, s -> cond (lse n 0) [] (append s (repeat (pred n) s)) end
-end
+    = @ n, s -> cond (lse n 0) [] (append s (repeat (pred n) s)) ;
+;
 
+export flatten
 let flatten a
     : List (List a) -> List a
     = foldr append []
-end
+;
 
 # ============================================================
 
@@ -449,29 +492,32 @@ end
 
 # ============================================================
 
+export get_right
 let get_right a b
     : Either a b -> Maybe b
-    = match
-        Either:Right x -> Maybe:Val x end
-        Either:Left _  -> Maybe:Nil end
-    end
-end
+    = @
+        ? Either:Right x -> Maybe:Val x
+        ? Either:Left _  -> Maybe:Nil
+    ;
+;
 
+export map_nil
 let map_nil a b
     : a -> Maybe b -> Either a b
-    = match
-        _, Maybe:Val x -> Either:Right x end
-        d, Maybe:Nil -> Either:Left d end
-    end
-end
+    = @
+        ? _, Maybe:Val x -> Either:Right x
+        ? d, Maybe:Nil -> Either:Left d
+    ;
+;
 
+export or_else
 let or_else a
     : a -> Maybe a -> a
-    = match
-        _, Maybe:Val x -> x end
-        d, Maybe:Nil -> d end
-    end
-end
+    = @
+        ? _, Maybe:Val x -> x
+        ? d, Maybe:Nil -> d
+    ;
+;
 
 # ============================================================
 
@@ -479,30 +525,35 @@ end
 
 # ============================================================
 
+export range
 let range (a : Successable, Orderable)
     : a -> a -> List a
     = to ~ from
-end
+;
 
+export range_inc
 let range_inc (a : Successable, Orderable)
     : a -> a -> List a
     = to_inc ~ from
-end
+;
 
+export from
 let from (a : Successable)
     : a -> List a
     = List:Cons ~ (ap pair < from ~ succ)
-end
+;
 
+export to
 let to (a : Orderable)
     : List a -> a -> List a
     = flip < take_while ~ gr
-end
+;
 
+export to_inc
 let to_inc (a : Orderable)
     : List a -> a -> List a
     = flip < take_while ~ gre
-end
+;
 
 # ============================================================
 
@@ -512,35 +563,40 @@ end
 
 # Standard output. The standard error counterparts (`eputstr`, `eputstrln`, `eprint`,
 # `eprintln`) are defined with the other process functions below.
+export putstr
 let putstr
     : String -> IO Unit
-    = undefined
-end
+    = _
+;
 
+export putstrln
 let putstrln
     : String -> IO Unit
-    = undefined
-end
+    = _
+;
 
+export getln
 let getln
     : IO String
-    = undefined
-end
+    = _
+;
 
+export print
 let print (a : Showable)
     : a -> IO Unit
     = putstr ~ show
-end
+;
 
+export println
 let println (a : Showable)
     : a -> IO Unit
     = putstrln ~ show
-end
+;
 
 let input (a : Parseable)
     : IO (Maybe a)
     = map parse getln
-end
+;
 
 # ============================================================
 
@@ -548,147 +604,167 @@ end
 
 # ============================================================
 
-class Addable a is
+export Addable
+class Addable a |=
     let add
         : a -> a -> a
-    end
-end
+    ;
+;
 
-class Subable a is
+export Subable
+class Subable a |=
     let sub
         : a -> a -> a
-    end
-end
+    ;
+;
 
-class Mulable a is
+export Mulable
+class Mulable a |=
     let mul
         : a -> a -> a
-    end
-end
+    ;
+;
 
-class Divable a is
+export Divable
+class Divable a |=
     let div
         : a -> a -> a
-    end
-end
+    ;
+;
 
-class Successable a is
+export Successable
+class Successable a |=
     let succ
         : a -> a
-    end
+    ;
 
     let pred
         : a -> a
-    end
-end
+    ;
+;
 
-class Orderable a is
+export Orderable
+class Orderable a |=
     let gr
         : a -> a -> Bool
-    end
+    ;
 
     let gre
         : a -> a -> Bool
-    end
+    ;
 
     let ls
         : a -> a -> Bool
-    end
+    ;
 
     let lse
         : a -> a -> Bool
-    end
-end
+    ;
+;
 
 let pick a
     : (a -> a -> Bool) -> a -> a -> a
-    = fn f, x, y -> cond (f x y) x y end
-end
+    = @ f, x, y -> cond (f x y) x y ;
+;
 
+export max
 let max (a : Orderable)
     : a -> a -> a
     = pick gr
-end
+;
 
+export min
 let min (a : Orderable)
     : a -> a -> a
     = pick ls
-end
+;
 
+export clamp
 let clamp (a : Orderable)
     : a -> a -> a -> a
-    = fn lo, hi -> max lo ~ min hi end
-end
+    = @ lo, hi -> max lo ~ min hi ;
+;
 
+export abs
 let abs (a : Orderable, Addable, Subable, Default)
     : a -> a
     = join < fork cond (gr default) neg
-end
+;
 
+export neg
 let neg (a : Subable, Default)
     : a -> a
     = sub default
-end
+;
 
-class Eqable a is
+export Eqable
+class Eqable a |=
     let eq
         : a -> a -> Bool
-    end
+    ;
 
     let neq
         : a -> a -> Bool
-    end
-end
+    ;
+;
 
-class Showable a is
+export Showable
+class Showable a |=
     let show
         : a -> String
-    end
-end
+    ;
+;
 
-class Parseable a is
+export Parseable
+class Parseable a |=
     let parse
         : String -> Maybe a
-    end
-end
+    ;
+;
 
-class Functor f is
+export Functor
+class Functor f |=
     let map a b
         : (a -> b) -> f a -> f b
-    end
-end
+    ;
+;
 
-class Monad m is
+export Monad
+class Monad m |=
     let return a
         : a -> m a
-    end
+    ;
 
     let bind a b
         : (a -> m b) -> m a -> m b
-    end
-end
+    ;
+;
 
 # `a > then b` runs `a`, then `b` (pipe order): `then b a`.
+export then
 let then (m : Monad) a b
     : m b -> m a -> m b
     = fork2 bind const id
-end
+;
 
+export flat_map
 let flat_map m a b
     : (a -> m b) -> m a -> m b
     = bind
-end
+;
 
-class Default a is
+export Default
+class Default a |=
     let default
         : a
-    end
-end
+    ;
+;
 
+export is_default
 let is_default (a : Default)
     : a -> Bool
     = eq default
-end
+;
 
 # ============================================================
 
@@ -696,332 +772,334 @@ end
 
 # ============================================================
 
-instance Addable Int is
+instance Addable Int |=
     let add
         : Int -> Int -> Int
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Subable Int is
+instance Subable Int |=
     let sub
         : Int -> Int -> Int
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Mulable Int is
+instance Mulable Int |=
     let mul
         : Int -> Int -> Int
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Divable Int is
+instance Divable Int |=
     let div
         : Int -> Int -> Int
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Eqable Int is
+instance Eqable Int |=
     let eq
         : Int -> Int -> Bool
-        = undefined
-    end
+        = _
+    ;
 
     let neq
         : Int -> Int -> Bool
-        = undefined
-    end
+        = _
+    ;
 
-end
+;
 
-instance Orderable Int is
+instance Orderable Int |=
     let gr
         : Int -> Int -> Bool
-        = undefined
-    end
+        = _
+    ;
 
     let gre
         : Int -> Int -> Bool
-        = undefined
-    end
+        = _
+    ;
 
     let ls
         : Int -> Int -> Bool
-        = undefined
-    end
+        = _
+    ;
 
     let lse
         : Int -> Int -> Bool
-        = undefined
-    end
+        = _
+    ;
 
-end
+;
 
-instance Successable Int is
+instance Successable Int |=
     let succ
         : Int -> Int
         = add 1
-    end
+    ;
 
     let pred
         : Int -> Int
         = flip sub 1
-    end
-end
+    ;
+;
 
-instance Showable Int is
+instance Showable Int |=
     let show
         : Int -> String
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Showable Float is
+instance Showable Float |=
     let show
         : Float -> String
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Showable String is
+instance Showable String |=
     let show
         : String -> String
         = id
-    end
-end
+    ;
+;
 
 let parse_digit
     : Char -> Maybe Int
-    = match
-        '0' -> Maybe:Val 0 end
-        '1' -> Maybe:Val 1 end
-        '2' -> Maybe:Val 2 end
-        '3' -> Maybe:Val 3 end
-        '4' -> Maybe:Val 4 end
-        '5' -> Maybe:Val 5 end
-        '6' -> Maybe:Val 6 end
-        '7' -> Maybe:Val 7 end
-        '8' -> Maybe:Val 8 end
-        '9' -> Maybe:Val 9 end
-        _   -> Maybe:Nil end
-    end
-end
+    = @
+        ? '0' -> Maybe:Val 0
+        ? '1' -> Maybe:Val 1
+        ? '2' -> Maybe:Val 2
+        ? '3' -> Maybe:Val 3
+        ? '4' -> Maybe:Val 4
+        ? '5' -> Maybe:Val 5
+        ? '6' -> Maybe:Val 6
+        ? '7' -> Maybe:Val 7
+        ? '8' -> Maybe:Val 8
+        ? '9' -> Maybe:Val 9
+        ? _   -> Maybe:Nil
+    ;
+;
 
 let parse_digits
     : Int -> String -> Maybe Int
-    = match
-        acc, [] -> Maybe:Val acc end
-        acc, List:Cons (c * cs) ->
-            bind (fn d -> parse_digits (add (mul acc 10) d) cs end) (parse_digit c)
-        end
-    end
-end
+    = @
+        ? acc, [] -> Maybe:Val acc
+        ? acc, List:Cons (c * cs) ->
+            bind (@ d -> parse_digits (add (mul acc 10) d) cs ;) (parse_digit c)
+
+    ;
+;
 
 let parse_nat
     : String -> Maybe Int
-    = match
-        [] -> Maybe:Nil end
-        s  -> parse_digits 0 s end
-    end
-end
+    = @
+        ? [] -> Maybe:Nil
+        ? s  -> parse_digits 0 s
+    ;
+;
 
-instance Parseable Int is
+instance Parseable Int |=
     let parse
         : String -> Maybe Int
-        = match
-            List:Cons ('-' * ds) -> map neg (parse_nat ds) end
-            List:Cons ('+' * ds) -> parse_nat ds end
-            s                    -> parse_nat s end
-        end
-    end
-end
+        = @
+            ? List:Cons ('-' * ds) -> map neg (parse_nat ds)
+            ? List:Cons ('+' * ds) -> parse_nat ds
+            ? s                    -> parse_nat s
+        ;
+    ;
+;
 
-instance Functor List is
+instance Functor List |=
     let map a b
         : (a -> b) -> List a -> List b
-        = match
-            _, []                 -> []                         end
-            f, List:Cons (x * xs) -> List:Cons (f x * map f xs) end
-        end
-    end
-end
+        = @
+            ? _, []                 -> []
+            ? f, List:Cons (x * xs) -> List:Cons (f x * map f xs)
+        ;
+    ;
+;
 
-instance Functor Maybe is
+instance Functor Maybe |=
     let map a b
         : (a -> b) -> Maybe a -> Maybe b
-        = match
-            _, Maybe:Nil -> Maybe:Nil end
-            f, Maybe:Val x -> Maybe:Val (f x) end
-        end
-    end
-end
+        = @
+            ? _, Maybe:Nil -> Maybe:Nil
+            ? f, Maybe:Val x -> Maybe:Val (f x)
+        ;
+    ;
+;
 
-instance Monad Maybe is
+instance Monad Maybe |=
     let return a
         : a -> Maybe a
         = Maybe:Val
-    end
+    ;
 
     let bind a b
         : (a -> Maybe b) -> Maybe a -> Maybe b
-        = match
-            _, Maybe:Nil -> Maybe:Nil end
-            f, Maybe:Val x -> f x end
-        end
-    end
-end
+        = @
+            ? _, Maybe:Nil -> Maybe:Nil
+            ? f, Maybe:Val x -> f x
+        ;
+    ;
+;
 
-instance Monad IO is
+instance Monad IO |=
     let return a
         : a -> IO a
-        = undefined
-    end
+        = _
+    ;
 
     let bind a b
         : (a -> IO b) -> IO a -> IO b
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
 # ---- linear IO: sequencing an action whose result must be used exactly once ----
 # The continuation's parameter is linear, so a lambda passed to `lbind` is checked for
 # exactly-once use of its argument (linear.rs), and `lreturn` is a legal consumer of one.
 
+export lreturn
 let lreturn a
     : (1 x : a) -> IO a
     = return
-end
+;
 
+export lbind
 let lbind a b
     : ((1 x : a) -> IO b) -> IO a -> IO b
     = bind
-end
+;
 
-instance Default Int is let default : Int = 0 end end
+instance Default Int |= let default : Int = 0 ; ;
 
-instance Default Float is let default : Float = 0.0 end end
+instance Default Float |= let default : Float = 0.0 ; ;
 
-instance Default Bool is let default : Bool = Bool:False end end
+instance Default Bool |= let default : Bool = Bool:False ; ;
 
-instance Default String is let default : String = "" end end
+instance Default String |= let default : String = "" ; ;
 
-instance Default (List a) is let default : List a = [] end end
+instance Default (List a) |= let default : List a = [] ; ;
 
-instance Default (Maybe a) is let default : Maybe a = Maybe:Nil end end
+instance Default (Maybe a) |= let default : Maybe a = Maybe:Nil ; ;
 
 # ============================================================
 # Float and Char instances
 # ============================================================
 
-instance Addable Float is
+instance Addable Float |=
     let add
         : Float -> Float -> Float
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Subable Float is
+instance Subable Float |=
     let sub
         : Float -> Float -> Float
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Mulable Float is
+instance Mulable Float |=
     let mul
         : Float -> Float -> Float
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Divable Float is
+instance Divable Float |=
     let div
         : Float -> Float -> Float
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Eqable Float is
+instance Eqable Float |=
     let eq
         : Float -> Float -> Bool
-        = undefined
-    end
+        = _
+    ;
     let neq
         : Float -> Float -> Bool
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Orderable Float is
+instance Orderable Float |=
     let gr
         : Float -> Float -> Bool
-        = undefined
-    end
+        = _
+    ;
     let gre
         : Float -> Float -> Bool
-        = undefined
-    end
+        = _
+    ;
     let ls
         : Float -> Float -> Bool
-        = undefined
-    end
+        = _
+    ;
     let lse
         : Float -> Float -> Bool
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Eqable Char is
+instance Eqable Char |=
     let eq
         : Char -> Char -> Bool
-        = undefined
-    end
+        = _
+    ;
     let neq
         : Char -> Char -> Bool
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Orderable Char is
+instance Orderable Char |=
     let gr
         : Char -> Char -> Bool
-        = undefined
-    end
+        = _
+    ;
     let gre
         : Char -> Char -> Bool
-        = undefined
-    end
+        = _
+    ;
     let ls
         : Char -> Char -> Bool
-        = undefined
-    end
+        = _
+    ;
     let lse
         : Char -> Char -> Bool
-        = undefined
-    end
-end
+        = _
+    ;
+;
 
-instance Eqable Bool is
+instance Eqable Bool |=
     let eq
         : Bool -> Bool -> Bool
-        = match
-            Bool:True, Bool:True -> Bool:True end
-            Bool:False, Bool:False -> Bool:True end
-            _, _ -> Bool:False end
-        end
-    end
+        = @
+            ? Bool:True, Bool:True -> Bool:True
+            ? Bool:False, Bool:False -> Bool:True
+            ? _, _ -> Bool:False
+        ;
+    ;
     let neq
         : Bool -> Bool -> Bool
-        = match
-            Bool:True, Bool:True -> Bool:False end
-            Bool:False, Bool:False -> Bool:False end
-            _, _ -> Bool:True end
-        end
-    end
-end
+        = @
+            ? Bool:True, Bool:True -> Bool:False
+            ? Bool:False, Bool:False -> Bool:False
+            ? _, _ -> Bool:True
+        ;
+    ;
+;
 
 # ============================================================
 # More instances
@@ -1038,609 +1116,588 @@ end
 
 let nat_to_int
     : Nat -> Int
-    = match
-        Nat:Zero   -> 0 end
-        Nat:Succ n -> succ (nat_to_int n) end
-    end
-end
-
-# ---- SNat helpers: computed dependent arguments (`f (snat_succ n)`) ----
-
-let snat_succ n
-    : SNat n -> SNat (Nat:Succ n)
-    = SNat:SS
-end
-
-let snat_add a b
-    : SNat a -> SNat b -> SNat (Add a b)
-    = match
-        SNat:SZ, m   -> m end
-        SNat:SS k, m -> SNat:SS (snat_add k m) end
-    end
-end
-
-let snat_to_int n
-    : SNat n -> Int
-    = match
-        SNat:SZ   -> 0 end
-        SNat:SS k -> succ (snat_to_int k) end
-    end
-end
+    = @
+        ? Nat:Zero   -> 0
+        ? Nat:Succ n -> succ (nat_to_int n)
+    ;
+;
 
 let int_to_nat
     : Int -> Nat
-    = fn n -> cond (lse n 0) Nat:Zero (Nat:Succ (int_to_nat (pred n))) end
-end
+    = @ n -> cond (lse n 0) Nat:Zero (Nat:Succ (int_to_nat (pred n))) ;
+;
 
 let float_digit
     : Int -> Float
-    = fn n -> cond (lse n 0) 0.0 (succ (float_digit (pred n))) end
-end
+    = @ n -> cond (lse n 0) 0.0 (succ (float_digit (pred n))) ;
+;
 
 # ---- Addable / Subable / Mulable / Divable ----
 
-instance Addable (List a) is
+instance Addable (List a) |=
     let add a
         : List a -> List a -> List a
         = append
-    end
-end
+    ;
+;
 
-instance Addable Nat is
+instance Addable Nat |=
     let add
         : Nat -> Nat -> Nat
-        = match
-            Nat:Zero, m   -> m end
-            Nat:Succ n, m -> Nat:Succ (add n m) end
-        end
-    end
-end
+        = @
+            ? Nat:Zero, m   -> m
+            ? Nat:Succ n, m -> Nat:Succ (add n m)
+        ;
+    ;
+;
 
-instance Subable Nat is
+instance Subable Nat |=
     let sub
         : Nat -> Nat -> Nat
-        = match
-            n, Nat:Zero                -> n end
-            Nat:Zero, _                -> Nat:Zero end
-            Nat:Succ n, Nat:Succ m     -> sub n m end
-        end
-    end
-end
+        = @
+            ? n, Nat:Zero                -> n
+            ? Nat:Zero, _                -> Nat:Zero
+            ? Nat:Succ n, Nat:Succ m     -> sub n m
+        ;
+    ;
+;
 
-instance Mulable Nat is
+instance Mulable Nat |=
     let mul
         : Nat -> Nat -> Nat
-        = match
-            Nat:Zero, _   -> Nat:Zero end
-            Nat:Succ n, m -> add m (mul n m) end
-        end
-    end
-end
+        = @
+            ? Nat:Zero, _   -> Nat:Zero
+            ? Nat:Succ n, m -> add m (mul n m)
+        ;
+    ;
+;
 
 # ---- Successable ----
 
-instance Successable Float is
+instance Successable Float |=
     let succ
         : Float -> Float
         = add 1.0
-    end
+    ;
     let pred
         : Float -> Float
         = flip sub 1.0
-    end
-end
+    ;
+;
 
-instance Successable Nat is
+instance Successable Nat |=
     let succ
         : Nat -> Nat
         = Nat:Succ
-    end
+    ;
     let pred
         : Nat -> Nat
-        = match
-            Nat:Zero   -> Nat:Zero end
-            Nat:Succ n -> n end
-        end
-    end
-end
+        = @
+            ? Nat:Zero   -> Nat:Zero
+            ? Nat:Succ n -> n
+        ;
+    ;
+;
 
-instance Successable Bool is
+instance Successable Bool |=
     let succ
         : Bool -> Bool
         = const Bool:True
-    end
+    ;
     let pred
         : Bool -> Bool
         = const Bool:False
-    end
-end
+    ;
+;
 
 # ---- Eqable ----
 
-instance Eqable Unit is
+instance Eqable Unit |=
     let eq
         : Unit -> Unit -> Bool
         = const (const Bool:True)
-    end
+    ;
     let neq
         : Unit -> Unit -> Bool
         = const (const Bool:False)
-    end
-end
+    ;
+;
 
 
-instance Eqable Nat is
+instance Eqable Nat |=
     let eq
         : Nat -> Nat -> Bool
-        = match
-            Nat:Zero, Nat:Zero         -> Bool:True end
-            Nat:Succ n, Nat:Succ m     -> eq n m end
-            _, _                       -> Bool:False end
-        end
-    end
+        = @
+            ? Nat:Zero, Nat:Zero         -> Bool:True
+            ? Nat:Succ n, Nat:Succ m     -> eq n m
+            ? _, _                       -> Bool:False
+        ;
+    ;
     let neq
         : Nat -> Nat -> Bool
         = comp2 not eq
-    end
-end
+    ;
+;
 
-instance Eqable (Maybe a) is
+instance Eqable (Maybe a) |=
     let eq (a : Eqable)
         : Maybe a -> Maybe a -> Bool
-        = match
-            Maybe:Nil, Maybe:Nil       -> Bool:True end
-            Maybe:Val x, Maybe:Val y   -> eq x y end
-            _, _                       -> Bool:False end
-        end
-    end
+        = @
+            ? Maybe:Nil, Maybe:Nil       -> Bool:True
+            ? Maybe:Val x, Maybe:Val y   -> eq x y
+            ? _, _                       -> Bool:False
+        ;
+    ;
     let neq (a : Eqable)
         : Maybe a -> Maybe a -> Bool
         = comp2 not eq
-    end
-end
+    ;
+;
 
-instance Eqable (List a) is
+instance Eqable (List a) |=
     let eq (a : Eqable)
         : List a -> List a -> Bool
-        = match
-            [], []                                 -> Bool:True end
-            List:Cons (x * xs), List:Cons (y * ys) -> and (eq x y) (eq xs ys) end
-            _, _                                   -> Bool:False end
-        end
-    end
+        = @
+            ? [], []                                 -> Bool:True
+            ? List:Cons (x * xs), List:Cons (y * ys) -> and (eq x y) (eq xs ys)
+            ? _, _                                   -> Bool:False
+        ;
+    ;
     let neq (a : Eqable)
         : List a -> List a -> Bool
         = comp2 not eq
-    end
-end
+    ;
+;
 
-instance Eqable (Either a b) is
+instance Eqable (Either a b) |=
     let eq (a : Eqable) (b : Eqable)
         : Either a b -> Either a b -> Bool
-        = match
-            Either:Left x, Either:Left y     -> eq x y end
-            Either:Right x, Either:Right y   -> eq x y end
-            _, _                             -> Bool:False end
-        end
-    end
+        = @
+            ? Either:Left x, Either:Left y     -> eq x y
+            ? Either:Right x, Either:Right y   -> eq x y
+            ? _, _                             -> Bool:False
+        ;
+    ;
     let neq (a : Eqable) (b : Eqable)
         : Either a b -> Either a b -> Bool
         = comp2 not eq
-    end
-end
+    ;
+;
 
-instance Eqable (a * b) is
+instance Eqable (a * b) |=
     let eq (a : Eqable) (b : Eqable)
         : (a * b) -> (a * b) -> Bool
-        = match
-            (x * y), (z * w) -> and (eq x z) (eq y w) end
-        end
-    end
+        = @
+            ? (x * y), (z * w) -> and (eq x z) (eq y w)
+        ;
+    ;
     let neq (a : Eqable) (b : Eqable)
         : (a * b) -> (a * b) -> Bool
         = comp2 not eq
-    end
-end
+    ;
+;
 
-instance Eqable (a + b) is
+instance Eqable (a + b) |=
     let eq (a : Eqable) (b : Eqable)
         : (a + b) -> (a + b) -> Bool
-        = match
-            (x +), (y +) -> eq x y end
-            (+ x), (+ y) -> eq x y end
-            _, _         -> Bool:False end
-        end
-    end
+        = @
+            ? (x +), (y +) -> eq x y
+            ? (+ x), (+ y) -> eq x y
+            ? _, _         -> Bool:False
+        ;
+    ;
     let neq (a : Eqable) (b : Eqable)
         : (a + b) -> (a + b) -> Bool
         = comp2 not eq
-    end
-end
+    ;
+;
 
 # ---- Orderable (False < True, Nil < Val, shorter prefix first, Left < Right) ----
 
-instance Orderable Unit is
+instance Orderable Unit |=
     let gr
         : Unit -> Unit -> Bool
         = const (const Bool:False)
-    end
+    ;
     let gre
         : Unit -> Unit -> Bool
         = const (const Bool:True)
-    end
+    ;
     let ls
         : Unit -> Unit -> Bool
         = const (const Bool:False)
-    end
+    ;
     let lse
         : Unit -> Unit -> Bool
         = const (const Bool:True)
-    end
-end
+    ;
+;
 
-instance Orderable Bool is
+instance Orderable Bool |=
     let gr
         : Bool -> Bool -> Bool
-        = match
-            Bool:True, Bool:False -> Bool:True end
-            _, _                  -> Bool:False end
-        end
-    end
+        = @
+            ? Bool:True, Bool:False -> Bool:True
+            ? _, _                  -> Bool:False
+        ;
+    ;
     let gre
         : Bool -> Bool -> Bool
-        = match
-            Bool:False, Bool:True -> Bool:False end
-            _, _                  -> Bool:True end
-        end
-    end
+        = @
+            ? Bool:False, Bool:True -> Bool:False
+            ? _, _                  -> Bool:True
+        ;
+    ;
     let ls
         : Bool -> Bool -> Bool
         = flip gr
-    end
+    ;
     let lse
         : Bool -> Bool -> Bool
         = flip gre
-    end
-end
+    ;
+;
 
-instance Orderable Nat is
+instance Orderable Nat |=
     let gr
         : Nat -> Nat -> Bool
-        = match
-            Nat:Succ _, Nat:Zero       -> Bool:True end
-            Nat:Succ n, Nat:Succ m     -> gr n m end
-            _, _                       -> Bool:False end
-        end
-    end
+        = @
+            ? Nat:Succ _, Nat:Zero       -> Bool:True
+            ? Nat:Succ n, Nat:Succ m     -> gr n m
+            ? _, _                       -> Bool:False
+        ;
+    ;
     let gre
         : Nat -> Nat -> Bool
-        = match
-            Nat:Succ n, Nat:Succ m     -> gre n m end
-            Nat:Zero, Nat:Succ _       -> Bool:False end
-            _, _                       -> Bool:True end
-        end
-    end
+        = @
+            ? Nat:Succ n, Nat:Succ m     -> gre n m
+            ? Nat:Zero, Nat:Succ _       -> Bool:False
+            ? _, _                       -> Bool:True
+        ;
+    ;
     let ls
         : Nat -> Nat -> Bool
         = flip gr
-    end
+    ;
     let lse
         : Nat -> Nat -> Bool
         = flip gre
-    end
-end
+    ;
+;
 
-instance Orderable (Maybe a) is
+instance Orderable (Maybe a) |=
     let gr (a : Orderable)
         : Maybe a -> Maybe a -> Bool
-        = match
-            Maybe:Val x, Maybe:Val y   -> gr x y end
-            Maybe:Val _, Maybe:Nil     -> Bool:True end
-            _, _                       -> Bool:False end
-        end
-    end
+        = @
+            ? Maybe:Val x, Maybe:Val y   -> gr x y
+            ? Maybe:Val _, Maybe:Nil     -> Bool:True
+            ? _, _                       -> Bool:False
+        ;
+    ;
     let gre (a : Orderable)
         : Maybe a -> Maybe a -> Bool
-        = match
-            Maybe:Val x, Maybe:Val y   -> gre x y end
-            Maybe:Nil, Maybe:Val _     -> Bool:False end
-            _, _                       -> Bool:True end
-        end
-    end
+        = @
+            ? Maybe:Val x, Maybe:Val y   -> gre x y
+            ? Maybe:Nil, Maybe:Val _     -> Bool:False
+            ? _, _                       -> Bool:True
+        ;
+    ;
     let ls (a : Orderable)
         : Maybe a -> Maybe a -> Bool
         = flip gr
-    end
+    ;
     let lse (a : Orderable)
         : Maybe a -> Maybe a -> Bool
         = flip gre
-    end
-end
+    ;
+;
 
-instance Orderable (List a) is
+instance Orderable (List a) |=
     let gr (a : Orderable, Eqable)
         : List a -> List a -> Bool
-        = match
-            List:Cons (x * xs), List:Cons (y * ys) ->
+        = @
+            ? List:Cons (x * xs), List:Cons (y * ys) ->
                 cond (eq x y) (gr xs ys) (gr x y)
-            end
-            List:Cons _, [] -> Bool:True end
-            _, _            -> Bool:False end
-        end
-    end
+
+            ? List:Cons _, [] -> Bool:True
+            ? _, _            -> Bool:False
+        ;
+    ;
     let gre (a : Orderable, Eqable)
         : List a -> List a -> Bool
-        = match
-            List:Cons (x * xs), List:Cons (y * ys) ->
+        = @
+            ? List:Cons (x * xs), List:Cons (y * ys) ->
                 cond (eq x y) (gre xs ys) (gr x y)
-            end
-            [], List:Cons _ -> Bool:False end
-            _, _            -> Bool:True end
-        end
-    end
+
+            ? [], List:Cons _ -> Bool:False
+            ? _, _            -> Bool:True
+        ;
+    ;
     let ls (a : Orderable, Eqable)
         : List a -> List a -> Bool
         = flip gr
-    end
+    ;
     let lse (a : Orderable, Eqable)
         : List a -> List a -> Bool
         = flip gre
-    end
-end
+    ;
+;
 
-instance Orderable (a * b) is
+instance Orderable (a * b) |=
     let gr (a : Orderable, Eqable) (b : Orderable)
         : (a * b) -> (a * b) -> Bool
-        = match
-            (x * y), (z * w) -> cond (eq x z) (gr y w) (gr x z) end
-        end
-    end
+        = @
+            ? (x * y), (z * w) -> cond (eq x z) (gr y w) (gr x z)
+        ;
+    ;
     let gre (a : Orderable, Eqable) (b : Orderable)
         : (a * b) -> (a * b) -> Bool
-        = match
-            (x * y), (z * w) -> cond (eq x z) (gre y w) (gr x z) end
-        end
-    end
+        = @
+            ? (x * y), (z * w) -> cond (eq x z) (gre y w) (gr x z)
+        ;
+    ;
     let ls (a : Orderable, Eqable) (b : Orderable)
         : (a * b) -> (a * b) -> Bool
         = flip gr
-    end
+    ;
     let lse (a : Orderable, Eqable) (b : Orderable)
         : (a * b) -> (a * b) -> Bool
         = flip gre
-    end
-end
+    ;
+;
 
 # ---- Showable ----
 
-instance Showable Char is
+instance Showable Char |=
     let show
         : Char -> String
-        = fn c -> ['\'', c, '\''] end
-    end
-end
+        = @ c -> ['\'', c, '\''] ;
+    ;
+;
 
-instance Showable Unit is
+instance Showable Unit |=
     let show
         : Unit -> String
         = const "()"
-    end
-end
+    ;
+;
 
-instance Showable Bool is
+instance Showable Bool |=
     let show
         : Bool -> String
-        = match
-            Bool:True  -> "True" end
-            Bool:False -> "False" end
-        end
-    end
-end
+        = @
+            ? Bool:True  -> "True"
+            ? Bool:False -> "False"
+        ;
+    ;
+;
 
-instance Showable Nat is
+instance Showable Nat |=
     let show
         : Nat -> String
         = show ~ nat_to_int
-    end
-end
+    ;
+;
 
 # `[1, 2, 3]`; strings use the more specific `Showable String` instance
+export show_items
 let show_items (a : Showable)
     : List a -> String
-    = match
-        []                 -> "" end
-        List:Cons (x * []) -> show x end
-        List:Cons (x * xs) -> concat (show x) (concat ", " (show_items xs)) end
-    end
-end
+    = @
+        ? []                 -> ""
+        ? List:Cons (x * []) -> show x
+        ? List:Cons (x * xs) -> concat (show x) (concat ", " (show_items xs))
+    ;
+;
 
-instance Showable (List a) is
+instance Showable (List a) |=
     let show (a : Showable)
         : List a -> String
-        = match
-            xs -> concat "[" (concat (show_items xs) "]") end
-        end
-    end
-end
+        = @
+            ? xs -> concat "[" (concat (show_items xs) "]")
+        ;
+    ;
+;
 
-instance Showable (Maybe a) is
+instance Showable (Maybe a) |=
     let show (a : Showable)
         : Maybe a -> String
-        = match
-            Maybe:Nil   -> "Nil" end
-            Maybe:Val x -> concat "Val " (show x) end
-        end
-    end
-end
+        = @
+            ? Maybe:Nil   -> "Nil"
+            ? Maybe:Val x -> concat "Val " (show x)
+        ;
+    ;
+;
 
-instance Showable (Either a b) is
+instance Showable (Either a b) |=
     let show (a : Showable) (b : Showable)
         : Either a b -> String
-        = match
-            Either:Left x  -> concat "Left " (show x) end
-            Either:Right x -> concat "Right " (show x) end
-        end
-    end
-end
+        = @
+            ? Either:Left x  -> concat "Left " (show x)
+            ? Either:Right x -> concat "Right " (show x)
+        ;
+    ;
+;
 
-instance Showable (a * b) is
+instance Showable (a * b) |=
     let show (a : Showable) (b : Showable)
         : (a * b) -> String
-        = match
-            (x * y) -> concat "(" (concat (show x) (concat ", " (concat (show y) ")"))) end
-        end
-    end
-end
+        = @
+            ? (x * y) -> concat "(" (concat (show x) (concat ", " (concat (show y) ")")))
+        ;
+    ;
+;
 
-instance Showable (a + b) is
+instance Showable (a + b) |=
     let show (a : Showable) (b : Showable)
         : (a + b) -> String
-        = match
-            (x +) -> concat "left " (show x) end
-            (+ y) -> concat "right " (show y) end
-        end
-    end
-end
+        = @
+            ? (x +) -> concat "left " (show x)
+            ? (+ y) -> concat "right " (show y)
+        ;
+    ;
+;
 
 # ---- Parseable ----
 
-instance Parseable String is
+instance Parseable String |=
     let parse
         : String -> Maybe String
         = Maybe:Val
-    end
-end
+    ;
+;
 
-instance Parseable Nat is
+instance Parseable Nat |=
     let parse
         : String -> Maybe Nat
         = map int_to_nat ~ parse_nat
-    end
-end
+    ;
+;
 
-instance Parseable Char is
+instance Parseable Char |=
     let parse
         : String -> Maybe Char
-        = match
-            List:Cons (c * []) -> Maybe:Val c end
-            _   -> Maybe:Nil end
-        end
-    end
-end
+        = @
+            ? List:Cons (c * []) -> Maybe:Val c
+            ? _   -> Maybe:Nil
+        ;
+    ;
+;
 
-instance Parseable Bool is
+instance Parseable Bool |=
     let parse
         : String -> Maybe Bool
-        = match
-            s -> cond (eq s "True") (Maybe:Val Bool:True)
-                (cond (eq s "False") (Maybe:Val Bool:False) Maybe:Nil) end
-        end
-    end
-end
+        = @
+            ? s -> cond (eq s "True") (Maybe:Val Bool:True)
+                (cond (eq s "False") (Maybe:Val Bool:False) Maybe:Nil)
+        ;
+    ;
+;
 
 # Float: [+-] digits [. digits]
+export float_digit_of
 let float_digit_of
     : Char -> Maybe Float
     = map float_digit ~ parse_digit
-end
+;
 
 let parse_float_frac
     : Float -> Float -> String -> Maybe Float
-    = match
-        _, acc, [] -> Maybe:Val acc end
-        scale, acc, List:Cons (c * cs) ->
-            bind (fn d -> parse_float_frac (div scale 10.0) (add acc (mul scale d)) cs end)
+    = @
+        ? _, acc, [] -> Maybe:Val acc
+        ? scale, acc, List:Cons (c * cs) ->
+            bind (@ d -> parse_float_frac (div scale 10.0) (add acc (mul scale d)) cs ;)
                  (float_digit_of c)
-        end
-    end
-end
+
+    ;
+;
 
 let parse_float_int
     : Float -> String -> Maybe Float
-    = match
-        acc, [] -> Maybe:Val acc end
-        acc, List:Cons ('.' * cs) -> parse_float_frac 0.1 acc cs end
-        acc, List:Cons (c * cs) ->
-            bind (fn d -> parse_float_int (add (mul acc 10.0) d) cs end) (float_digit_of c)
-        end
-    end
-end
+    = @
+        ? acc, [] -> Maybe:Val acc
+        ? acc, List:Cons ('.' * cs) -> parse_float_frac 0.1 acc cs
+        ? acc, List:Cons (c * cs) ->
+            bind (@ d -> parse_float_int (add (mul acc 10.0) d) cs ;) (float_digit_of c)
+
+    ;
+;
 
 let parse_float_unsigned
     : String -> Maybe Float
-    = match
-        [] -> Maybe:Nil end
-        s  -> parse_float_int 0.0 s end
-    end
-end
+    = @
+        ? [] -> Maybe:Nil
+        ? s  -> parse_float_int 0.0 s
+    ;
+;
 
-instance Parseable Float is
+instance Parseable Float |=
     let parse
         : String -> Maybe Float
-        = match
-            List:Cons ('-' * ds) -> map neg (parse_float_unsigned ds) end
-            List:Cons ('+' * ds) -> parse_float_unsigned ds end
-            s                    -> parse_float_unsigned s end
-        end
-    end
-end
+        = @
+            ? List:Cons ('-' * ds) -> map neg (parse_float_unsigned ds)
+            ? List:Cons ('+' * ds) -> parse_float_unsigned ds
+            ? s                    -> parse_float_unsigned s
+        ;
+    ;
+;
 
 # ---- Functor / Monad ----
 
-instance Functor IO is
+instance Functor IO |=
     let map a b
         : (a -> b) -> IO a -> IO b
         = bind ~ (return ~)
-    end
-end
+    ;
+;
 
-instance Functor (Either e) is
+instance Functor (Either e) |=
     let map a b
         : (a -> b) -> Either e a -> Either e b
-        = match
-            _, Either:Left x -> Either:Left x end
-            f, Either:Right x -> Either:Right (f x) end
-        end
-    end
-end
+        = @
+            ? _, Either:Left x -> Either:Left x
+            ? f, Either:Right x -> Either:Right (f x)
+        ;
+    ;
+;
 
-instance Monad (Either e) is
+instance Monad (Either e) |=
     let return a
         : a -> Either e a
         = Either:Right
-    end
+    ;
     let bind a b
         : (a -> Either e b) -> Either e a -> Either e b
-        = match
-            _, Either:Left x  -> Either:Left x end
-            f, Either:Right x -> f x end
-        end
-    end
-end
+        = @
+            ? _, Either:Left x  -> Either:Left x
+            ? f, Either:Right x -> f x
+        ;
+    ;
+;
 
-instance Monad List is
+instance Monad List |=
     let return a
         : a -> List a
-        = fn x -> [x] end
-    end
+        = @ x -> [x] ;
+    ;
     let bind a b
         : (a -> List b) -> List a -> List b
         = flip foldr [] ~ (append ~)
-    end
-end
+    ;
+;
 
 # ---- Default ----
 
-instance Default Char is let default : Char = ' ' end end
+instance Default Char |= let default : Char = ' ' ; ;
 
-instance Default Nat is let default : Nat = Nat:Zero end end
+instance Default Nat |= let default : Nat = Nat:Zero ; ;
 
-instance Default (a * b) is
+instance Default (a * b) |=
     let default (a : Default) (b : Default)
         : (a * b)
         = (default * default)
-    end
-end
+    ;
+;
 
 # ============================================================
 
@@ -1648,23 +1705,25 @@ end
 
 # ============================================================
 
+export left
 let left a b
     : a -> (a + b)
-    = undefined
-end
+    = _
+;
 
+export right
 let right a b
     : b -> (a + b)
-    = undefined
-end
+    = _
+;
 
 let sum_case a b c
     : (a -> c) -> (b -> c) -> (a + b) -> c
-    = match
-        f, _, (x +) -> f x end
-        _, g, (+ y) -> g y end
-    end
-end
+    = @
+        ? f, _, (x +) -> f x
+        ? _, g, (+ y) -> g y
+    ;
+;
 
 # ============================================================
 
@@ -1673,88 +1732,101 @@ end
 # ============================================================
 
 # The one value of `Unit`.
+export unit
 let unit
     : Unit
-    = undefined
-end
+    = _
+;
 
 # Unicode code point of a character, and back.
+export ord
 let ord
     : Char -> Int
-    = undefined
-end
+    = _
+;
 
+export chr
 let chr
     : Int -> Char
-    = undefined
-end
+    = _
+;
 
+export int_to_float
 let int_to_float
     : Int -> Float
-    = undefined
-end
+    = _
+;
 
 # Truncates toward zero; saturates at the Int range; NaN is 0.
+export float_to_int
 let float_to_int
     : Float -> Int
-    = undefined
-end
+    = _
+;
 
 # The shortest text that reads back as exactly this Float ("0.1", "1234567.89", "1e+22").
 # Unlike `show`, which keeps 6 digits, nothing is lost. "nan", "inf" and "-inf" for the rest.
+export float_repr
 let float_repr
     : Float -> String
-    = undefined
-end
+    = _
+;
 
+export bit_and
 let bit_and
     : Int -> Int -> Int
-    = undefined
-end
+    = _
+;
 
+export bit_or
 let bit_or
     : Int -> Int -> Int
-    = undefined
-end
+    = _
+;
 
+export bit_xor
 let bit_xor
     : Int -> Int -> Int
-    = undefined
-end
+    = _
+;
 
 # `shift_left x n`: the shift amount is taken mod 32.
+export shift_left
 let shift_left
     : Int -> Int -> Int
-    = undefined
-end
+    = _
+;
 
 # logical (zero filling)
+export shift_right
 let shift_right
     : Int -> Int -> Int
-    = undefined
-end
+    = _
+;
 
 # arithmetic (sign extending)
+export shift_right_arith
 let shift_right_arith
     : Int -> Int -> Int
-    = undefined
-end
+    = _
+;
 
+export bit_not
 let bit_not
     : Int -> Int
     = bit_xor -1
-end
+;
 
-instance Successable Char is
+instance Successable Char |=
     let succ
         : Char -> Char
         = chr ~ succ ~ ord
-    end
+    ;
     let pred
         : Char -> Char
         = chr ~ pred ~ ord
-    end
-end
+    ;
+;
 
 # ============================================================
 
@@ -1762,64 +1834,66 @@ end
 
 # ============================================================
 
+export IOError
 type IOError = NotFound String + PermissionDenied String + AlreadyExists String + IsADirectory String + NotADirectory String + DirectoryNotEmpty String + InvalidInput String + OtherError String + UnexpectedEof String
-end
+;
 
 let io_error_message
     : IOError -> String
-    = match
-        IOError:NotFound m          -> concat "not found: " m end
-        IOError:PermissionDenied m  -> concat "permission denied: " m end
-        IOError:AlreadyExists m     -> concat "already exists: " m end
-        IOError:IsADirectory m      -> concat "is a directory: " m end
-        IOError:NotADirectory m     -> concat "not a directory: " m end
-        IOError:DirectoryNotEmpty m -> concat "directory not empty: " m end
-        IOError:InvalidInput m      -> concat "invalid input: " m end
-        IOError:OtherError m        -> m end
-        IOError:UnexpectedEof m     -> concat "unexpected end of input: " m end
-    end
-end
+    = @
+        ? IOError:NotFound m          -> concat "not found: " m
+        ? IOError:PermissionDenied m  -> concat "permission denied: " m
+        ? IOError:AlreadyExists m     -> concat "already exists: " m
+        ? IOError:IsADirectory m      -> concat "is a directory: " m
+        ? IOError:NotADirectory m     -> concat "not a directory: " m
+        ? IOError:DirectoryNotEmpty m -> concat "directory not empty: " m
+        ? IOError:InvalidInput m      -> concat "invalid input: " m
+        ? IOError:OtherError m        -> m
+        ? IOError:UnexpectedEof m     -> concat "unexpected end of input: " m
+    ;
+;
 
-instance Showable IOError is
+instance Showable IOError |=
     let show
         : IOError -> String
         = io_error_message
-    end
-end
+    ;
+;
 
 let io_error_of
     : Int -> String -> IOError
-    = match
-        1, m -> IOError:NotFound m end
-        2, m -> IOError:PermissionDenied m end
-        3, m -> IOError:AlreadyExists m end
-        4, m -> IOError:IsADirectory m end
-        5, m -> IOError:NotADirectory m end
-        6, m -> IOError:DirectoryNotEmpty m end
-        7, m -> IOError:InvalidInput m end
-        9, m -> IOError:UnexpectedEof m end
-        _, m -> IOError:OtherError m end
-    end
-end
+    = @
+        ? 1, m -> IOError:NotFound m
+        ? 2, m -> IOError:PermissionDenied m
+        ? 3, m -> IOError:AlreadyExists m
+        ? 4, m -> IOError:IsADirectory m
+        ? 5, m -> IOError:NotADirectory m
+        ? 6, m -> IOError:DirectoryNotEmpty m
+        ? 7, m -> IOError:InvalidInput m
+        ? 9, m -> IOError:UnexpectedEof m
+        ? _, m -> IOError:OtherError m
+    ;
+;
 
 # The runtime answers a fallible request with one string: the first character is a status
 # code (0 = success) and the rest is the payload, or the error message.
+export io_decode
 let io_decode
     : String -> Either IOError String
-    = match
-        []                 -> Either:Left (IOError:OtherError "no answer from the runtime") end
-        List:Cons (c * cs) ->
+    = @
+        ? []                 -> Either:Left (IOError:OtherError "no answer from the runtime")
+        ? List:Cons (c * cs) ->
             cond (eq (ord c) 0)
                 (Either:Right cs)
                 (Either:Left (io_error_of (ord c) cs))
-        end
-    end
-end
+
+    ;
+;
 
 let io_decode_unit
     : String -> Either IOError Unit
     = map (const unit) ~ io_decode
-end
+;
 
 # ============================================================
 
@@ -1832,108 +1906,118 @@ end
 
 let prim_fs_read
     : String -> Int -> IO String
-    = undefined
-end
+    = _
+;
 
 let prim_fs_write
     : String -> String -> Int -> IO String
-    = undefined
-end
+    = _
+;
 
 # 0 = missing, 1 = file, 2 = directory, 3 = something else
+export prim_fs_kind
 let prim_fs_kind
     : String -> IO Int
-    = undefined
-end
+    = _
+;
 
 let prim_fs_stat
     : String -> IO String
-    = undefined
-end
+    = _
+;
 
 let prim_fs_remove
     : String -> IO String
-    = undefined
-end
+    = _
+;
 
 let prim_fs_mkdir
     : String -> IO String
-    = undefined
-end
+    = _
+;
 
 let prim_fs_list
     : String -> IO String
-    = undefined
-end
+    = _
+;
 
 let prim_fs_rename
     : String -> String -> IO String
-    = undefined
-end
+    = _
+;
 
 let prim_fs_cwd
     : IO String
-    = undefined
-end
+    = _
+;
 
 let prim_fs_chdir
     : String -> IO String
-    = undefined
-end
+    = _
+;
 
 let prim_fs_realpath
     : String -> IO String
-    = undefined
-end
+    = _
+;
 
 # The whole file as text (decoded from UTF-8; malformed bytes become U+FFFD).
+export read_file
 let read_file
     : String -> IO (Either IOError String)
-    = fn path -> map io_decode (prim_fs_read path 0) end
-end
+    = @ path -> map io_decode (prim_fs_read path 0) ;
+;
 
 # Replaces the file's contents (creating it if needed), encoding as UTF-8.
+export write_file
 let write_file
     : String -> String -> IO (Either IOError Unit)
-    = fn path -> fn text -> map io_decode_unit (prim_fs_write path text 0) end end
-end
+    = @ path -> @ text -> map io_decode_unit (prim_fs_write path text 0) ; ;
+;
 
+export append_file
 let append_file
     : String -> String -> IO (Either IOError Unit)
-    = fn path -> fn text -> map io_decode_unit (prim_fs_write path text 2) end end
-end
+    = @ path -> @ text -> map io_decode_unit (prim_fs_write path text 2) ; ;
+;
 
 # Binary variants: every Char is one byte (0..255).
+export read_file_bytes
 let read_file_bytes
     : String -> IO (Either IOError String)
-    = fn path -> map io_decode (prim_fs_read path 1) end
-end
+    = @ path -> map io_decode (prim_fs_read path 1) ;
+;
 
+export write_file_bytes
 let write_file_bytes
     : String -> String -> IO (Either IOError Unit)
-    = fn path -> fn bytes -> map io_decode_unit (prim_fs_write path bytes 1) end end
-end
+    = @ path -> @ bytes -> map io_decode_unit (prim_fs_write path bytes 1) ; ;
+;
 
+export append_file_bytes
 let append_file_bytes
     : String -> String -> IO (Either IOError Unit)
-    = fn path -> fn bytes -> map io_decode_unit (prim_fs_write path bytes 3) end end
-end
+    = @ path -> @ bytes -> map io_decode_unit (prim_fs_write path bytes 3) ; ;
+;
 
 # True for a file, a directory, or anything else that exists.
+export file_exists
 let file_exists
     : String -> IO Bool
     = map (neq 0) ~ prim_fs_kind
-end
+;
 
+export is_file
 let is_file
     : String -> IO Bool
     = map (eq 1) ~ prim_fs_kind
-end
+;
 
+export is_dir
 let is_dir
     : String -> IO Bool
     = map (eq 2) ~ prim_fs_kind
-end
+;
 
 # ============================================================
 
@@ -1943,132 +2027,148 @@ end
 
 let prim_sys_args
     : IO String
-    = undefined
-end
+    = _
+;
 
 # never returns, so its result can be any type
+export prim_sys_exit
 let prim_sys_exit a
     : Int -> IO a
-    = undefined
-end
+    = _
+;
 
 let prim_sys_getenv
     : String -> IO String
-    = undefined
-end
+    = _
+;
 
+export prim_sys_environ
 let prim_sys_environ
     : IO String
-    = undefined
-end
+    = _
+;
 
+export prim_sys_pid
 let prim_sys_pid
     : IO Int
-    = undefined
-end
+    = _
+;
 
 let prim_io_flush
     : IO Unit
-    = undefined
-end
+    = _
+;
 
 let prim_io_eprint
     : String -> Int -> IO Unit
-    = undefined
-end
+    = _
+;
 
 let prim_io_stdin_all
     : IO String
-    = undefined
-end
+    = _
+;
 
 let prim_io_getln_opt
     : IO String
-    = undefined
-end
+    = _
+;
 
 # "a\0b\0" -> ["a", "b"]
+export split_nuls
 let split_nuls
     : String -> List String
-    = match
-        [] -> [] end
-        s  -> List:Cons (take_while (fn c -> neq (ord c) 0 end) s * split_nuls (drop_past_nul s)) end
-    end
-end
+    = @
+        ? [] -> []
+        ? s  -> List:Cons (take_while (@ c -> neq (ord c) 0 ;) s * split_nuls (drop_past_nul s))
+    ;
+;
 
+export drop_past_nul
 let drop_past_nul
     : String -> String
-    = match
-        []                 -> [] end
-        List:Cons (c * cs) -> cond (eq (ord c) 0) cs (drop_past_nul cs) end
-    end
-end
+    = @
+        ? []                 -> []
+        ? List:Cons (c * cs) -> cond (eq (ord c) 0) cs (drop_past_nul cs)
+    ;
+;
 
 # The command line arguments, without the program name.
+export args
 let args
     : IO (List String)
     = map split_nuls prim_sys_args
-end
+;
 
 # Runs the rest of the program only after `main` has been given the arguments: the compiler
 # wraps an entry point of type `List String -> IO a` with this.
+export with_args
 let with_args a
     : (List String -> IO a) -> IO a
-    = fn f -> bind f args end
-end
+    = @ f -> bind f args ;
+;
 
 # Ends the program at once with this exit status (output is flushed first). Usually
 # `main : IO Int` returning the status is all you need; this is for bailing out of the
 # middle of a program.
+export exit
 let exit
     : Int -> IO Unit
     = prim_sys_exit
-end
+;
 
+export flush
 let flush
     : IO Unit
     = prim_io_flush
-end
+;
 
 # Standard error mirrors standard output: `eputstr`/`eputstrln` take a String like
 # `putstr`/`putstrln`, and `eprint`/`eprintln` take anything Showable like `print`/`println`.
+export eputstr
 let eputstr
     : String -> IO Unit
-    = fn s -> prim_io_eprint s 0 end
-end
+    = @ s -> prim_io_eprint s 0 ;
+;
 
+export eputstrln
 let eputstrln
     : String -> IO Unit
-    = fn s -> prim_io_eprint s 1 end
-end
+    = @ s -> prim_io_eprint s 1 ;
+;
 
+export eprint
 let eprint (a : Showable)
     : a -> IO Unit
     = eputstr ~ show
-end
+;
 
+export eprintln
 let eprintln (a : Showable)
     : a -> IO Unit
     = eputstrln ~ show
-end
+;
 
 # One line of input, or `Nil` once the input has ended.
+export read_line
 let read_line
     : IO (Maybe String)
     = map (get_right ~ io_decode) prim_io_getln_opt
-end
+;
 
 # Everything left on standard input.
+export read_stdin
 let read_stdin
     : IO String
     = prim_io_stdin_all
-end
+;
 
 # An environment variable.
+export get_env
 let get_env
     : String -> IO (Maybe String)
     = map (get_right ~ io_decode) ~ prim_sys_getenv
-end
+;
 
 # ============================================================
 
@@ -2077,123 +2177,127 @@ end
 # ============================================================
 
 # `eq x y` must imply `hash x == hash y`. Any Int is a valid hash.
-class Hashable a is
+export Hashable
+class Hashable a |=
     let hash
         : a -> Int
-    end
-end
+    ;
+;
 
 # murmur3's 32-bit finalizer: spreads every input bit over the whole result.
+export hash_mix
 let hash_mix
     : Int -> Int
     = mix5 ~ mix4 ~ mix3 ~ mix2 ~ mix1
-with mix1
+& mix1
     : Int -> Int
-    = fn h -> bit_xor h (shift_right h 16) end
-with mix2
+    = @ h -> bit_xor h (shift_right h 16) ;
+& mix2
     : Int -> Int
     = flip mul -2048144789
-with mix3
+& mix3
     : Int -> Int
-    = fn h -> bit_xor h (shift_right h 13) end
-with mix4
+    = @ h -> bit_xor h (shift_right h 13) ;
+& mix4
     : Int -> Int
     = flip mul -1028477387
-with mix5
+& mix5
     : Int -> Int
-    = fn h -> bit_xor h (shift_right h 16) end
-end
+    = @ h -> bit_xor h (shift_right h 16) ;
+;
 
 # Folds a second hash into a first (order matters).
+export hash_combine
 let hash_combine
     : Int -> Int -> Int
-    = fn a, b -> add (mul a 1000003) b end
-end
+    = @ a, b -> add (mul a 1000003) b ;
+;
 
-instance Hashable Int is
+instance Hashable Int |=
     let hash
         : Int -> Int
         = hash_mix
-    end
-end
+    ;
+;
 
-instance Hashable Char is
+instance Hashable Char |=
     let hash
         : Char -> Int
         = hash_mix ~ ord
-    end
-end
+    ;
+;
 
-instance Hashable Bool is
+instance Hashable Bool |=
     let hash
         : Bool -> Int
-        = match
-            Bool:True  -> 1 end
-            Bool:False -> 0 end
-        end
-    end
-end
+        = @
+            ? Bool:True  -> 1
+            ? Bool:False -> 0
+        ;
+    ;
+;
 
-instance Hashable Unit is
+instance Hashable Unit |=
     let hash
         : Unit -> Int
         = const 0
-    end
-end
+    ;
+;
 
-instance Hashable Float is
+instance Hashable Float |=
     let hash
         : Float -> Int
-        = fn x ->
+        = @ x ->
             hash_mix < hash_combine (float_to_int x) (float_to_int < mul (sub x < int_to_float < float_to_int x) 1000000.0)
-        end
-    end
-end
+        ;
+    ;
+;
 
-instance Hashable (List a) is
+instance Hashable (List a) |=
     let hash (a : Hashable)
         : List a -> Int
-        = fn xs -> hash_mix (foldl (fn acc, x -> hash_combine acc < hash x end) 7 xs) end
-    end
-end
+        = @ xs -> hash_mix (foldl (@ acc, x -> hash_combine acc < hash x ;) 7 xs) ;
+    ;
+;
 
-instance Hashable (Maybe a) is
+instance Hashable (Maybe a) |=
     let hash (a : Hashable)
         : Maybe a -> Int
-        = match
-            Maybe:Nil   -> 11 end
-            Maybe:Val x -> hash_combine 13 < hash x end
-        end
-    end
-end
+        = @
+            ? Maybe:Nil   -> 11
+            ? Maybe:Val x -> hash_combine 13 < hash x
+        ;
+    ;
+;
 
-instance Hashable (a * b) is
+instance Hashable (a * b) |=
     let hash (a : Hashable) (b : Hashable)
         : (a * b) -> Int
-        = match
-            (x * y) -> hash_mix < hash_combine (hash x) (hash y) end
-        end
-    end
-end
+        = @
+            ? (x * y) -> hash_mix < hash_combine (hash x) (hash y)
+        ;
+    ;
+;
 
-instance Hashable (Either a b) is
+instance Hashable (Either a b) |=
     let hash (a : Hashable) (b : Hashable)
         : Either a b -> Int
-        = match
-            Either:Left x  -> hash_combine 17 (hash x) end
-            Either:Right y -> hash_combine 19 (hash y) end
-        end
-    end
-end
+        = @
+            ? Either:Left x  -> hash_combine 17 (hash x)
+            ? Either:Right y -> hash_combine 19 (hash y)
+        ;
+    ;
+;
 
 # Chains fallible IO: runs the second action with the first one's result, or stops at the
 # first error.
 #
 #     read_file "in.txt" > io_and_then (fn text -> write_file "out.txt" text end)
+export io_and_then
 let io_and_then a b e
     : (a -> IO (Either e b)) -> IO (Either e a) -> IO (Either e b)
-    = fn f -> bind (match
-        Either:Left x  -> return (Either:Left x) end
-        Either:Right v -> f v end
-      end) end
-end
+    = @ f -> bind (@
+        ? Either:Left x  -> return (Either:Left x)
+        ? Either:Right v -> f v
+      ;) ;
+;

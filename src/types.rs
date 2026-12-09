@@ -1,4 +1,4 @@
-// type-level queries used by spec and backend
+//! type-level queries used by spec and backend
 
 use im::HashMap as ImHashMap;
 use std::{

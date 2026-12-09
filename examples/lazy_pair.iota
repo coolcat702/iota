@@ -1,11 +1,9 @@
-module Main is
+module Main |=
 
-let nats
-    : Int -> List Int
-    = fn n -> List:Cons (n * nats (succ n)) end
-end
+let nats : Int -> List Int
+    = @n -> List:Cons (n * nats (succ n));
+;
 
-let main
-    : IO Unit
-    = println < foldl add 0 (nats 0 > take_while fn n -> lse n 10 end)
-end
+let main : IO Unit
+    = println < foldl add 0 (nats 0 > take_while @n -> lse n 10;)
+;

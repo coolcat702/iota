@@ -1,20 +1,20 @@
-// lazy eval w/ a strictness analysis
-//
-//   demand(e) = the variables evaled whenever `e` is evaled.
-//
-//     Ret x           {x}                       Case x of arms   {x} ∪ ⋂ demand(arm)
-//     let x = op in r   demand(op) ∪ (demand(r) − x)   if x ∈ demand(r)  (strict let)
-//                       demand(r) − x                  otherwise
-//     demand(call f args) = the args at positions f is strict in
-//     a failing branch demands everything (it diverges), so it never weakens a ⋂.
-//
-//   - strict parameter is passed evaled and a strict `let` is evaluated in place, no thunk for either
-//   - cheap total primitives on already-evaluated operands are computed eagerly
-//   - everything else is delayed: a thunk captures its free vars and runs at most once.
-//
-// Eval points: `case` scrutinees, fn `Ret`s, primitive operands, fn position of an application, and strict params.
-// Ctor fields and pair components are always susps (so infinite structures work). The exception is a
-// ctor whose payload is itself a pair: the payload is flattened into the cell, so it is evaluated when the cell is built.
+//! lazy eval w/ a strictness analysis
+//!
+//!   demand(e) = the variables evaled whenever `e` is evaled.
+//!
+//!     Ret x           {x}                       Case x of arms   {x} ∪ ⋂ demand(arm)
+//!     let x = op in r   demand(op) ∪ (demand(r) − x)   if x ∈ demand(r)  (strict let)
+//!                       demand(r) − x                  otherwise
+//!     demand(call f args) = the args at positions f is strict in
+//!     a failing branch demands everything (it diverges), so it never weakens a ⋂.
+//!
+//!   - strict parameter is passed evaled and a strict `let` is evaluated in place, no thunk for either
+//!   - cheap total primitives on already-evaluated operands are computed eagerly
+//!   - everything else is delayed: a thunk captures its free vars and runs at most once.
+//!
+//! Eval points: `case` scrutinees, fn `Ret`s, primitive operands, fn position of an application, and strict params.
+//! Ctor fields and pair components are always susps (so infinite structures work). The exception is a
+//! ctor whose payload is itself a pair: the payload is flattened into the cell, so it is evaluated when the cell is built.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -134,7 +134,8 @@ impl<'a> Analysis<'a> {
 				let is_value_form = matches!(
 					v,
 					MValue::Lambda { .. }
-						| MValue::Pair(..) | MValue::Str(_)
+						| MValue::Pair(..)
+						| MValue::Str(_)
 						| MValue::MakePap { .. }
 						| MValue::Ctor { .. }
 				);

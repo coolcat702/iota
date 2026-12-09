@@ -1,4 +1,4 @@
-// Parse program file to AST
+//! Parse program file to AST
 
 use std::collections::HashMap;
 use std::fmt;
@@ -140,8 +140,8 @@ enum Token {
 
 	#[token("let")]
 	Let,
-	#[token("end")]
-	End,
+	#[token(";")]
+	Semi,
 	#[token("type")]
 	TypeKw,
 	#[token("class")]
@@ -150,24 +150,18 @@ enum Token {
 	Instance,
 	#[token("module")]
 	Module,
-	#[token("file")]
-	File,
 	#[token("import")]
 	Import,
 	#[token("export")]
 	Export,
-	#[token("unqualified")]
-	Unqualified,
-	#[token("match")]
-	Match,
-	#[token("with")]
-	With,
-	#[token("fn")]
-	FnKw,
-	#[token("is")]
-	Is,
-	#[token("undefined")]
-	Undefined,
+	#[token("?")]
+	Question,
+	#[token("&")]
+	Amp,
+	#[token("@")]
+	At,
+	#[token("|=")]
+	Models,
 	#[token(":")]
 	Colon,
 	#[token("=")]
@@ -235,20 +229,17 @@ impl fmt::Display for Token {
 		match self {
 			Token::Ident(s) => write!(f, "Identifier '{}'", s),
 			Token::Let => write!(f, "Keyword 'let'"),
-			Token::End => write!(f, "Keyword 'end'"),
+			Token::Semi => write!(f, "Symbol ';'"),
 			Token::TypeKw => write!(f, "Keyword 'type'"),
 			Token::Class => write!(f, "Keyword 'class'"),
 			Token::Instance => write!(f, "Keyword 'instance'"),
 			Token::Module => write!(f, "Keyword 'module'"),
-			Token::File => write!(f, "Keyword 'file'"),
 			Token::Import => write!(f, "Keyword 'import'"),
 			Token::Export => write!(f, "Keyword 'export'"),
-			Token::Unqualified => write!(f, "Keyword 'unqualified'"),
-			Token::Match => write!(f, "Keyword 'match'"),
-			Token::With => write!(f, "Keyword 'with'"),
-			Token::FnKw => write!(f, "Keyword 'fn'"),
-			Token::Is => write!(f, "Keyword 'is'"),
-			Token::Undefined => write!(f, "Keyword 'undefined'"),
+			Token::Question => write!(f, "Symbol '?'"),
+			Token::Amp => write!(f, "Symbol '&'"),
+			Token::At => write!(f, "Symbol '@'"),
+			Token::Models => write!(f, "Symbol '|='"),
 			Token::Colon => write!(f, "Symbol ':'"),
 			Token::Eq => write!(f, "Symbol '='"),
 			Token::Arrow => write!(f, "Symbol '->'"),
@@ -362,6 +353,10 @@ pub enum Expr {
 	App(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
 	Match(Vec<(Vec<Spanned<Pattern>>, Spanned<Expr>)>),
 	Product(Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+	/// `_` as an expression: an inferred term.
+	Hole,
+	/// A type in term position: `Int -> Int`, `(n : Nat) -> Vec n a`, `A + B`. Types are terms.
+	Type(Box<Spanned<Type>>),
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -445,7 +440,7 @@ pub enum Type {
 	App(Box<Spanned<Type>>, Box<Spanned<Type>>),
 	/// An unsigned type-level number, `Vec 3 a`.
 	Lit(u64),
-	/// `_` in a type-level `match` pattern.
+	/// `_` in a type-level `@ ?` pattern.
 	Hole,
 	/// `(q x : A) -> B`: dependent function.
 	Pi(Quantity, String, Box<Spanned<Type>>, Box<Spanned<Type>>),
@@ -453,12 +448,48 @@ pub enum Type {
 	Sigma(Quantity, String, Box<Spanned<Type>>, Box<Spanned<Type>>),
 	/// A constructor with an explicit result type: `IntLit Int : Expr Int`.
 	Annot(Box<Spanned<Type>>, Box<Spanned<Type>>),
-	/// The clauses of a type-level function: `match p1, p2 -> rhs end ... end`.
+	/// The clauses of a type-level function: `@ ? p1, p2 -> rhs ? ... ;`.
 	Match(Vec<(Vec<Spanned<Type>>, Spanned<Type>)>),
+	/// A term in type position: a lambda, `@ ?`, a char/string/float literal, a list.
+	/// Types are terms.
+	Term(Box<Spanned<Expr>>),
 }
 
 #[derive(Serialize, Debug, Clone)]
 pub struct Program(pub Vec<Spanned<TopLevel>>);
+
+/// Reinterpret an expression as a type, using the type node wherever one exists
+/// (names, applications, products, unsigned numbers, `_`); anything else is embedded
+/// as `Type::Term`.
+pub fn expr_to_type(e: Spanned<Expr>) -> Spanned<Type> {
+	let span = e.span;
+	let item = match e.item {
+		Expr::Type(t) => return *t,
+		Expr::Qualified(q) => match q.0.as_slice() {
+			[n] if n == "Int" => Type::Int,
+			[n] if n == "Float" => Type::Float,
+			[n] if n == "Char" => Type::Char,
+			[n] if n == "Unit" => Type::Unit,
+			_ => Type::Var(q.0.join(":")),
+		},
+		Expr::App(f, a) => Type::App(Box::new(expr_to_type(*f)), Box::new(expr_to_type(*a))),
+		Expr::Product(a, b) => {
+			Type::Product(Box::new(expr_to_type(*a)), Box::new(expr_to_type(*b)))
+		}
+		Expr::Literal(Literal::Int(n)) if n >= 0 => Type::Lit(n as u64),
+		Expr::Hole => Type::Hole,
+		other => Type::Term(Box::new(Spanned { item: other, span })),
+	};
+	Spanned { item, span }
+}
+
+fn type_expr(t: Spanned<Type>) -> Spanned<Expr> {
+	let span = t.span;
+	Spanned {
+		item: Expr::Type(Box::new(t)),
+		span,
+	}
+}
 
 // The two value-level infix operators that may be written without operands.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -511,7 +542,11 @@ pub fn parse(
 	let src = registry.content(source_id).to_owned();
 	let mut parser = Parser::new(src, source_id, debug);
 	match parser.parse(registry) {
-		Some(program) => Ok(program),
+		Some(program) => {
+			#[cfg(test)]
+			dump_ast(registry.filename(source_id), &program);
+			Ok(program)
+		}
 		None => {
 			if parser.diags.is_empty() {
 				parser
@@ -519,6 +554,28 @@ pub fn parse(
 					.push(Diagnostic::error("the file could not be parsed", None));
 			}
 			Err(parser.diags)
+		}
+	}
+}
+
+/// Test-only: with AST_DUMP_DIR set, write each parsed file's AST (spans removed) as JSON.
+/// Used to diff the whole repo's ASTs before and after a grammar change.
+#[cfg(test)]
+fn dump_ast(filename: &str, program: &Program) {
+	if let Ok(dir) = std::env::var("AST_DUMP_DIR") {
+		let name: String = filename
+			.chars()
+			.map(|c| {
+				if c.is_ascii_alphanumeric() || c == '.' {
+					c
+				} else {
+					'_'
+				}
+			})
+			.collect();
+		let _ = std::fs::create_dir_all(&dir);
+		if let Ok(json) = serde_json::to_string_pretty(program) {
+			let _ = std::fs::write(format!("{dir}/{name}.json"), json);
 		}
 	}
 }
@@ -801,15 +858,15 @@ impl Parser {
 		let start = self.peek().unwrap().span;
 		self.eat(registry, &Token::Module)?;
 		let name = self.parse_ident(registry)?;
-		self.eat(registry, &Token::Is)?;
+		self.eat(registry, &Token::Models)?;
 
 		let mut body = Vec::new();
-		while self.pos < self.tokens.len() && !self.next_is(&Token::End) {
+		while self.pos < self.tokens.len() && !self.next_is(&Token::Semi) {
 			let item = self.parse_top_level(registry)?;
 			body.push(item);
 		}
-		if self.next_is(&Token::End) {
-			self.eat(registry, &Token::End)?;
+		if self.next_is(&Token::Semi) {
+			self.eat(registry, &Token::Semi)?;
 		}
 
 		let end = body.last().map(|t| t.span.end).unwrap_or(start.end);
@@ -826,9 +883,9 @@ impl Parser {
 		is_with: bool,
 	) -> Option<Spanned<Binding>> {
 		self.debug_print("parse binding");
-		let start = self.peek().unwrap().span;
+		let start = self.peek()?.span;
 		if is_with {
-			self.eat(registry, &Token::With)?;
+			self.eat(registry, &Token::Amp)?;
 		} else {
 			self.eat(registry, &Token::Let)?;
 		}
@@ -862,11 +919,15 @@ impl Parser {
 			None
 		} else {
 			self.eat(registry, &Token::Eq)?;
-			if self.next_is(&Token::FnKw) {
+			if self.next_is(&Token::At) && !self.nth_is(1, &Token::Question) {
 				let expr = self.parse_lambda(registry)?;
 				Some(expr)
-			} else if self.next_is(&Token::Undefined) {
-				self.eat(registry, &Token::Undefined);
+			} else if self.next_is(&Token::Underscore)
+				&& matches!(
+					self.peek_at(1).map(|t| &t.item),
+					Some(Token::Semi | Token::Amp)
+				) {
+				self.eat(registry, &Token::Underscore);
 				None
 			} else {
 				let expr = self.parse_expr(registry)?;
@@ -876,11 +937,11 @@ impl Parser {
 
 		let mut with_clauses = Vec::new();
 		if !is_with {
-			while self.next_is(&Token::With) {
+			while self.next_is(&Token::Amp) {
 				let clause = self.parse_binding(registry, in_class_context, true)?;
 				with_clauses.push(clause);
 			}
-			self.eat(registry, &Token::End)?;
+			self.eat(registry, &Token::Semi)?;
 		}
 
 		let end = self.peek().map(|t| t.span).unwrap_or(start).end;
@@ -1102,8 +1163,11 @@ impl Parser {
 					| Token::FloatLit(_)
 					| Token::StringLit(_)
 					| Token::CharLit(_)
-					| Token::Nil | Token::LBracket
-					| Token::LParen | Token::FnKw
+					| Token::Nil
+					| Token::LBracket
+					| Token::LParen
+					| Token::At
+					| Token::Underscore
 			)
 		) {
 			let func = Box::new(expr.clone());
@@ -1128,9 +1192,11 @@ impl Parser {
 					| Token::FloatLit(_)
 					| Token::StringLit(_)
 					| Token::CharLit(_)
-					| Token::Nil | Token::LBracket
-					| Token::LParen | Token::FnKw
-					| Token::Match
+					| Token::Nil
+					| Token::LBracket
+					| Token::LParen
+					| Token::At
+					| Token::Underscore
 			)
 		) || (op == InfixOp::Product && self.next_is(&Token::Tilde))
 	}
@@ -1288,6 +1354,14 @@ impl Parser {
 				item: Expr::App(Box::new(right), Box::new(expr)),
 			};
 		}
+
+		// `A + B` and `A -> B` after any expression: a type in term position
+		if self.next_is(&Token::Plus) || self.next_is(&Token::Arrow) {
+			let left = expr_to_type(expr);
+			let sum = self.parse_type_sum_rest(registry, left)?;
+			let typ = self.parse_type_arrow_rest(registry, sum)?;
+			return Some(type_expr(typ));
+		}
 		Some(expr)
 	}
 
@@ -1317,10 +1391,22 @@ impl Parser {
 
 			Token::StringLit(_) => self.parse_string_literal_expr(registry),
 
+			Token::LParen if self.dep_binder_ahead() => {
+				// `(x : A) -> B`, `(x : A) * B`
+				let t = self.parse_dep_type(registry)?;
+				Some(type_expr(t))
+			}
 			Token::LParen => self.parse_expr_with_parens(registry),
 			Token::LBracket => self.parse_list(registry),
-			Token::Match => self.parse_match(registry, span.start),
-			Token::FnKw => self.parse_lambda(registry),
+			Token::At if self.nth_is(1, &Token::Question) => self.parse_match(registry, span.start),
+			Token::At => self.parse_lambda(registry),
+			Token::Underscore => {
+				self.skip();
+				Some(Spanned {
+					item: Expr::Hole,
+					span,
+				})
+			}
 
 			_ => {
 				self.error(registry, "Unexpected token in atom", span);
@@ -1514,12 +1600,17 @@ impl Parser {
 		match_start: usize,
 	) -> Option<Spanned<Expr>> {
 		self.debug_print("parse match");
-		self.skip();
+		// `@ ? p1, p2 -> e ? p3, p4 -> e ;`: the `@`, then a `?` before each clause, one `;` at the end
+		self.eat(registry, &Token::At)?;
 		let mut cases = Vec::new();
 		let mut fresh = 0usize;
 
-		while self.pos < self.tokens.len() && !self.next_is(&Token::End) {
+		if !self.next_is(&Token::Question) {
+			self.eat(registry, &Token::Question)?;
+		}
+		while self.pos < self.tokens.len() && self.next_is(&Token::Question) {
 			self.debug_print("Top of parse_match while loop");
+			self.eat(registry, &Token::Question)?;
 			let mut pats = Vec::new();
 			while !self.next_is(&Token::Arrow) {
 				pats.push(self.parse_pattern(registry)?);
@@ -1529,7 +1620,6 @@ impl Parser {
 			}
 			self.eat(registry, &Token::Arrow)?;
 			let mut body = self.parse_expr(registry)?;
-			self.eat(registry, &Token::End)?;
 			let mut passed = Vec::new();
 			for p in pats.iter_mut() {
 				if let Pattern::Left(inner) | Pattern::Right(inner) = &mut p.item
@@ -1559,7 +1649,7 @@ impl Parser {
 			cases.push((pats, body));
 		}
 
-		self.eat(registry, &Token::End)?;
+		self.eat(registry, &Token::Semi)?;
 		let end = self.peek().map(|t| t.span.end).unwrap_or(match_start);
 
 		Some(Spanned {
@@ -1578,7 +1668,13 @@ impl Parser {
 
 			let arg = match self.peek() {
 				Some(Spanned {
-					item: Token::Arrow | Token::Comma | Token::End | Token::RParen,
+					item:
+						Token::Arrow
+						| Token::Comma
+						| Token::Semi
+						| Token::RParen
+						| Token::Star
+						| Token::Plus,
 					span: _,
 				}) => None,
 				_ => Some(self.parse_pattern(registry)?),
@@ -1709,7 +1805,7 @@ impl Parser {
 
 	fn parse_lambda(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Expr>> {
 		self.debug_print("parse lambda");
-		self.eat(registry, &Token::FnKw)?;
+		self.eat(registry, &Token::At)?;
 		let start = self.peek().unwrap().span;
 		// `fn x, y -> M end` is `fn x -> fn y -> M end end`
 		let mut params = vec![self.parse_ident(registry)?];
@@ -1719,7 +1815,7 @@ impl Parser {
 		}
 		self.eat(registry, &Token::Arrow)?;
 		let mut body = self.parse_expr_with_parens(registry)?;
-		self.eat(registry, &Token::End)?;
+		self.eat(registry, &Token::Semi)?;
 
 		let end = self.peek().map(|t| t.span.end).unwrap_or(start.end);
 		let span = Span::new(self.source_id, start.start, end);
@@ -1732,19 +1828,67 @@ impl Parser {
 		Some(body)
 	}
 
+	// type ::= sum ('->' type)?          `->` is the lowest and right-associative
 	fn parse_type(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
 		self.debug_print("parse type");
-		let first = self.parse_type_func(registry)?;
+		let left = self.parse_type_sum(registry)?;
+		self.parse_type_arrow_rest(registry, left)
+	}
 
-		// `a * b * c` is `a * (b * c)`
-		let mut items = vec![first];
-		while self
-			.peek()
-			.map(|t| &t.item == &Token::Star)
-			.unwrap_or(false)
-		{
+	fn parse_type_arrow_rest(
+		&mut self,
+		registry: &mut SourceRegistry,
+		left: Spanned<Type>,
+	) -> Option<Spanned<Type>> {
+		if !self.next_is(&Token::Arrow) {
+			return Some(left);
+		}
+		self.eat(registry, &Token::Arrow)?;
+		let right = self.parse_type(registry)?;
+		Some(Spanned {
+			span: Span::new(self.source_id, left.span.start, right.span.end),
+			item: Type::Fn(Box::new(left), Box::new(right)),
+		})
+	}
+
+	// sum ::= product (':' result)? ('+' sum)*     `a + b + c` is `a + (b + c)`
+	fn parse_type_sum(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
+		let mut typ = self.parse_type_prod(registry)?;
+
+		// GADT constructor result: `IntLit Int : Expr Int`
+		if self.next_is(&Token::Colon) {
+			self.eat(registry, &Token::Colon)?;
+			let result = self.parse_type_prod_item(registry)?;
+			typ = Spanned {
+				span: Span::new(self.source_id, typ.span.start, result.span.end),
+				item: Type::Annot(Box::new(typ), Box::new(result)),
+			};
+		}
+		self.parse_type_sum_rest(registry, typ)
+	}
+
+	fn parse_type_sum_rest(
+		&mut self,
+		registry: &mut SourceRegistry,
+		mut typ: Spanned<Type>,
+	) -> Option<Spanned<Type>> {
+		while self.next_is(&Token::Plus) {
+			self.eat(registry, &Token::Plus)?;
+			let right = self.parse_type_sum(registry)?;
+			typ = Spanned {
+				span: Span::new(self.source_id, typ.span.start, right.span.end),
+				item: Type::Sum(Box::new(typ), Box::new(right)),
+			};
+		}
+		Some(typ)
+	}
+
+	// product ::= item ('*' item)*        `a * b * c` is `a * (b * c)`
+	fn parse_type_prod(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
+		let mut items = vec![self.parse_type_prod_item(registry)?];
+		while self.next_is(&Token::Star) {
 			self.eat(registry, &Token::Star)?;
-			items.push(self.parse_type_func(registry)?);
+			items.push(self.parse_type_prod_item(registry)?);
 		}
 		let mut typ = items.pop()?;
 		while let Some(left) = items.pop() {
@@ -1753,31 +1897,14 @@ impl Parser {
 				item: Type::Product(Box::new(left), Box::new(typ)),
 			};
 		}
-
-		// GADT constructor result: `IntLit Int : Expr Int`
-		if self.next_is(&Token::Colon) {
-			self.eat(registry, &Token::Colon)?;
-			let result = self.parse_type_func(registry)?;
-			typ = Spanned {
-				span: Span::new(self.source_id, typ.span.start, result.span.end),
-				item: Type::Annot(Box::new(typ), Box::new(result)),
-			};
-		}
-
-		while self
-			.peek()
-			.map(|t| &t.item == &Token::Plus)
-			.unwrap_or(false)
-		{
-			self.eat(registry, &Token::Plus)?;
-			let right = self.parse_type(registry)?;
-			typ = Spanned {
-				span: Span::new(self.source_id, typ.span.start, right.span.end),
-				item: Type::Sum(Box::new(typ), Box::new(right)),
-			};
-		}
-
 		Some(typ)
+	}
+
+	fn parse_type_prod_item(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
+		if self.dep_binder_ahead() {
+			return self.parse_dep_type(registry);
+		}
+		self.parse_type_app(registry)
 	}
 
 	// `(x : A)` or `(0 x : A)` at the cursor: a dependent binder, not a parenthesised type
@@ -1846,28 +1973,6 @@ impl Parser {
 		})
 	}
 
-	fn parse_type_func(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
-		self.debug_print("parse type func");
-		if self.dep_binder_ahead() {
-			return self.parse_dep_type(registry);
-		}
-		let mut typ = self.parse_type_app(registry)?;
-
-		while self
-			.peek()
-			.map(|t| &t.item == &Token::Arrow)
-			.unwrap_or(false)
-		{
-			self.eat(registry, &Token::Arrow)?;
-			let right = self.parse_type_func(registry)?;
-			typ = Spanned {
-				span: Span::new(self.source_id, typ.span.start, right.span.end),
-				item: Type::Fn(Box::new(typ), Box::new(right)),
-			};
-		}
-		Some(typ)
-	}
-
 	// an unsigned literal can start a type argument, a signed one (`+3`) can't: it is
 	// the next summand of a sum type, or an error
 	fn unsigned_literal_ahead(&self) -> bool {
@@ -1881,7 +1986,17 @@ impl Parser {
 	fn starts_type_atom(&self) -> bool {
 		matches!(
 			self.peek().map(|t| &t.item),
-			Some(Token::Ident(_) | Token::LParen | Token::Underscore)
+			Some(
+				Token::Ident(_)
+					| Token::LParen | Token::Underscore
+					// terms in type position
+					| Token::At
+					| Token::StringLit(_)
+					| Token::CharLit(_)
+					| Token::FloatLit(_)
+					| Token::LBracket
+					| Token::Nil
+			)
 		) || self.unsigned_literal_ahead()
 	}
 
@@ -1945,6 +2060,19 @@ impl Parser {
 					span,
 				})
 			}
+			// a term in type position
+			Token::At
+			| Token::StringLit(_)
+			| Token::CharLit(_)
+			| Token::FloatLit(_)
+			| Token::LBracket
+			| Token::Nil => {
+				let e = self.parse_atom(registry)?;
+				Some(Spanned {
+					span: e.span,
+					item: Type::Term(Box::new(e)),
+				})
+			}
 			Token::IntLit(_) | Token::WideLit => {
 				let text = self.text_at(0).to_string();
 				if !text.chars().all(|c| c.is_ascii_digit()) {
@@ -1984,9 +2112,13 @@ impl Parser {
 
 	// `match  p1, p2 -> rhs end  ...  end` after the `=` of a type function
 	fn parse_type_match(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
-		let start = self.eat(registry, &Token::Match)?.start;
+		let start = self.eat(registry, &Token::At)?.start;
 		let mut clauses = Vec::new();
-		while !self.next_is(&Token::End) {
+		if !self.next_is(&Token::Question) {
+			return None;
+		}
+		while self.next_is(&Token::Question) {
+			self.skip();
 			let mut pats = vec![self.parse_type_app(registry)?];
 			while self.next_is(&Token::Comma) {
 				self.skip();
@@ -1994,10 +2126,9 @@ impl Parser {
 			}
 			self.eat(registry, &Token::Arrow)?;
 			let rhs = self.parse_type(registry)?;
-			self.eat(registry, &Token::End)?;
 			clauses.push((pats, rhs));
 		}
-		let end = self.eat(registry, &Token::End)?.end;
+		let end = self.eat(registry, &Token::Semi)?.end;
 		Some(Spanned {
 			item: Type::Match(clauses),
 			span: Span::new(self.source_id, start, end),
@@ -2037,12 +2168,12 @@ impl Parser {
 			header.result_kind = Some(self.parse_kind(registry)?);
 		}
 		self.eat(registry, &Token::Eq)?;
-		let typ = if self.next_is(&Token::Match) {
+		let typ = if self.next_is(&Token::At) && self.nth_is(1, &Token::Question) {
 			self.parse_type_match(registry)?
 		} else {
 			self.parse_type(registry)?
 		};
-		self.eat(registry, &Token::End)?;
+		self.eat(registry, &Token::Semi)?;
 
 		let end = self.peek().map(|t| t.span.end).unwrap_or(start);
 		Some(Spanned {
@@ -2067,13 +2198,13 @@ impl Parser {
 		{
 			params.push(self.parse_ident(registry)?);
 		}
-		self.eat(registry, &Token::Is)?;
+		self.eat(registry, &Token::Models)?;
 
 		let mut bindings = Vec::new();
-		while !self.next_is(&Token::End) {
+		while !self.next_is(&Token::Semi) {
 			bindings.push(self.parse_binding(registry, true, false)?);
 		}
-		self.eat(registry, &Token::End)?;
+		self.eat(registry, &Token::Semi)?;
 
 		let end = self.peek().map(|t| t.span.end).unwrap_or(start);
 		Some(Spanned {
@@ -2094,13 +2225,13 @@ impl Parser {
 		while matches!(self.peek()?.item, Token::Ident(_) | Token::LParen) {
 			type_args.push(self.parse_type(registry)?);
 		}
-		self.eat(registry, &Token::Is)?;
+		self.eat(registry, &Token::Models)?;
 
 		let mut bindings = Vec::new();
-		while !self.next_is(&Token::End) {
+		while !self.next_is(&Token::Semi) {
 			bindings.push(self.parse_binding(registry, false, false)?);
 		}
-		self.eat(registry, &Token::End)?;
+		self.eat(registry, &Token::Semi)?;
 
 		let end = self.peek().map(|t| t.span.end).unwrap_or(start);
 		Some(Spanned {
@@ -2113,18 +2244,21 @@ impl Parser {
 		self.debug_print("parse import");
 		let start = self.eat(registry, &Token::Import)?.start;
 
-		if self.next_is(&Token::File) {
-			self.eat(registry, &Token::File)?;
-			let mod_name = self.parse_ident(registry)?;
+		// `import x.iota`: any target ending in `.iota` is a file
+		if let Some(Token::Ident(name)) = self.peek().map(|t| t.item.clone())
+			&& name.ends_with(".iota")
+		{
+			self.parse_ident(registry)?;
 			let end = self.peek().map(|t| t.span.end).unwrap_or(start);
 			return Some(Spanned {
-				item: TopLevel::ImportFile(mod_name.item),
+				item: TopLevel::ImportFile(name),
 				span: Span::new(self.source_id, start, end),
 			});
 		}
 
-		if self.next_is(&Token::Unqualified) {
-			self.eat(registry, &Token::Unqualified)?;
+		// `import * x`: import x's names unqualified
+		if self.next_is(&Token::Star) {
+			self.eat(registry, &Token::Star)?;
 			let mod_name = self.parse_ident(registry)?;
 			let end = self.peek().map(|t| t.span.end).unwrap_or(start);
 			return Some(Spanned {
@@ -2163,5 +2297,271 @@ impl Parser {
 
 			span: Span::new(self.source_id, start, end),
 		})
+	}
+}
+
+#[cfg(test)]
+mod ast_dump {
+	use super::*;
+
+	/// `AST_DUMP_DIR=out cargo test ast_dump_repo` parses every .iota file in the repo.
+	/// Files that do not parse (the known pre-existing breakage) are skipped.
+	#[test]
+	fn ast_dump_repo() {
+		if std::env::var("AST_DUMP_DIR").is_err() {
+			return;
+		}
+		fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+			let Ok(rd) = std::fs::read_dir(dir) else {
+				return;
+			};
+			for e in rd.flatten() {
+				let p = e.path();
+				if p.is_dir() {
+					if !matches!(
+						p.file_name().and_then(|n| n.to_str()),
+						Some("target" | "build" | ".git")
+					) {
+						walk(&p, out);
+					}
+				} else if p.extension().is_some_and(|x| x == "iota") {
+					out.push(p);
+				}
+			}
+		}
+		let mut files = Vec::new();
+		walk(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), &mut files);
+		files.sort();
+		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+		for f in files {
+			let mut reg = SourceRegistry::new();
+			let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+			let Ok((id, _)) = reg.load_file(&f) else {
+				continue;
+			};
+			// register under the repo-relative name so dumps compare across checkouts
+			let content = reg.content(id).to_owned();
+			let id = reg.add(rel, content);
+			let _ = parse(&mut reg, id, false);
+		}
+	}
+}
+
+#[cfg(test)]
+mod unified_grammar {
+	use super::*;
+
+	fn parse_src(src: &str) -> Program {
+		let mut reg = SourceRegistry::new();
+		let id = reg.add("test.iota", src.to_string());
+		match parse(&mut reg, id, false) {
+			Ok(p) => p,
+			Err(ds) => panic!(
+				"parse failed for {src:?}: {:?}",
+				ds.iter().map(|d| &d.message).collect::<Vec<_>>()
+			),
+		}
+	}
+
+	fn parses(src: &str) -> bool {
+		let mut reg = SourceRegistry::new();
+		let id = reg.add("test.iota", src.to_string());
+		parse(&mut reg, id, false).is_ok()
+	}
+
+	/// the first binding of the module in `src`
+	fn binding(src: &str) -> Binding {
+		let p = parse_src(&format!("module T |=\n{src}\n"));
+		match &p.0[0].item {
+			TopLevel::Module(_, body) => body
+				.iter()
+				.find_map(|i| match &i.item {
+					TopLevel::Binding(b) => Some(b.clone()),
+					_ => None,
+				})
+				.expect("a binding"),
+			_ => panic!("no module"),
+		}
+	}
+
+	fn ty(src: &str) -> Type {
+		binding(&format!("let x\n    : {src}\n    = _\n;")).typ.item
+	}
+
+	fn val(src: &str) -> Expr {
+		binding(&format!("let x\n    : Int\n    = {src}\n;"))
+			.value
+			.expect("a value")
+			.item
+	}
+
+	fn var(t: &Type, name: &str) -> bool {
+		matches!(t, Type::Var(n) if n == name)
+	}
+
+	// ---- precedence: -> lowest and right-associative, then +, then *, then application ----
+
+	#[test]
+	fn arrow_is_lowest() {
+		// A * B -> C  is  (A * B) -> C
+		let Type::Fn(a, c) = ty("A * B -> C") else {
+			panic!("not a function")
+		};
+		assert!(matches!(a.item, Type::Product(..)));
+		assert!(var(&c.item, "C"));
+		// A -> B + C  is  A -> (B + C)
+		let Type::Fn(a, bc) = ty("A -> B + C") else {
+			panic!()
+		};
+		assert!(var(&a.item, "A"));
+		assert!(matches!(bc.item, Type::Sum(..)));
+		// A -> B -> C  is  A -> (B -> C)
+		let Type::Fn(_, rest) = ty("A -> B -> C") else {
+			panic!()
+		};
+		assert!(matches!(rest.item, Type::Fn(..)));
+	}
+
+	#[test]
+	fn sum_binds_looser_than_product() {
+		// A + B * C  is  A + (B * C)
+		let Type::Sum(a, bc) = ty("A + B * C") else {
+			panic!()
+		};
+		assert!(var(&a.item, "A"));
+		assert!(matches!(bc.item, Type::Product(..)));
+		// application binds tightest
+		let Type::Product(l, _) = ty("F a * G b") else {
+			panic!()
+		};
+		assert!(matches!(l.item, Type::App(..)));
+	}
+
+	#[test]
+	fn gadt_constructors_still_parse() {
+		let t = ty("Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a");
+		let Type::Sum(l, r) = t else { panic!() };
+		assert!(matches!(l.item, Type::Annot(..)));
+		assert!(matches!(r.item, Type::Annot(..)));
+	}
+
+	// ---- types are terms ----
+
+	#[test]
+	fn arrow_and_plus_after_any_expression() {
+		// `Int -> Int` in term position is a type, with the builtin nodes
+		let Expr::Type(t) = val("Int -> Int") else {
+			panic!("not a type")
+		};
+		let Type::Fn(a, b) = t.item else { panic!() };
+		assert!(matches!(a.item, Type::Int) && matches!(b.item, Type::Int));
+		// the same text in type position is the same tree
+		assert_eq!(
+			serde_json::to_string(&ty("Int -> Int")).unwrap(),
+			serde_json::to_string(&Type::Fn(a, b)).unwrap()
+		);
+		// `A + B`, with a product on the left
+		let Expr::Type(t) = val("A * B + C") else {
+			panic!()
+		};
+		let Type::Sum(l, _) = t.item else { panic!() };
+		assert!(matches!(l.item, Type::Product(..)));
+		// application on both sides
+		let Expr::Type(t) = val("F x -> G y") else {
+			panic!()
+		};
+		let Type::Fn(l, r) = t.item else { panic!() };
+		assert!(matches!(l.item, Type::App(..)) && matches!(r.item, Type::App(..)));
+	}
+
+	#[test]
+	fn one_plus_two_parses_as_a_type() {
+		// it is the checker that rejects it (tests/fail/syntax/value_infix_operator.iota)
+		let Expr::Type(t) = val("1 + 2") else {
+			panic!()
+		};
+		assert!(matches!(t.item, Type::Sum(..)));
+	}
+
+	#[test]
+	fn dependent_binders_in_term_position() {
+		let Expr::Type(t) = val("(n : Nat) -> Vec n a") else {
+			panic!()
+		};
+		assert!(matches!(t.item, Type::Pi(Quantity::Omega, ..)));
+		let Expr::Type(t) = val("(n : Nat) * Vec n a") else {
+			panic!()
+		};
+		assert!(matches!(t.item, Type::Sigma(Quantity::Omega, ..)));
+		let Expr::Type(t) = val("(0 n : Nat) -> Vec n a -> a") else {
+			panic!()
+		};
+		assert!(matches!(t.item, Type::Pi(Quantity::Zero, ..)));
+		// and as an argument
+		assert!(matches!(val("f ((n : Nat) -> T n)"), Expr::App(..)));
+	}
+
+	#[test]
+	fn terms_in_type_position() {
+		// an application whose argument is itself an application
+		let Type::App(_, arg) = ty("Vec (add n m)") else {
+			panic!()
+		};
+		assert!(matches!(arg.item, Type::App(..)));
+		// char, string and float literals, lists, lambdas and `@ ?` are terms
+		for src in [
+			"F 'a'",
+			"F \"hi\"",
+			"F 1.5",
+			"F [1, 2]",
+			"F []",
+			"F (@ x -> x ;)",
+			"F (@ ? Bool:True -> A ? Bool:False -> B ;)",
+		] {
+			let Type::App(_, arg) = ty(src) else {
+				panic!("{src}")
+			};
+			assert!(matches!(arg.item, Type::Term(_)), "{src}: {:?}", arg.item);
+		}
+		// a bare one, as the whole type
+		assert!(matches!(ty("'a'"), Type::Term(_)));
+		// numbers in types stay numbers
+		assert!(matches!(ty("Vec 3 a"), Type::App(..)));
+	}
+
+	#[test]
+	fn hole_is_an_expression() {
+		let Expr::App(f, x) = val("f _") else {
+			panic!()
+		};
+		assert!(matches!(f.item, Expr::Qualified(_)) && matches!(x.item, Expr::Hole));
+		assert!(matches!(val("f _ _"), Expr::App(..)));
+	}
+
+	#[test]
+	fn undefined_definition_is_still_none() {
+		let b = binding("let x\n    : Int\n    = _\n;");
+		assert!(b.value.is_none());
+	}
+
+	// ---- patterns ----
+
+	#[test]
+	fn nullary_constructor_before_star_or_plus() {
+		assert!(parses(
+			"module T |=\nlet f\n    : (Maybe Int * Int) -> Int\n    = @ ? (Maybe:Nil * x) -> x ? (Maybe:Val y * x) -> x\n    ;\n;\n"
+		));
+		assert!(parses(
+			"module T |=\nlet f\n    : (Maybe Int + Int) -> Int\n    = @ ? (Maybe:Nil +) -> 0 ? (+ Maybe:Nil) -> 1 ? (Maybe:Val y +) -> y ? (+ Maybe:Val z) -> z\n    ;\n;\n"
+		));
+	}
+
+	// ---- what must still be rejected ----
+
+	#[test]
+	fn missing_operands_are_still_errors() {
+		assert!(!parses("module T |=\nlet x\n    : Int\n    = Int ->\n;\n"));
+		assert!(!parses("module T |=\nlet x\n    : Int\n    = + Int\n;\n"));
+		assert!(!parses("module T |=\nlet x\n    : -> Int\n    = _\n;\n"));
 	}
 }

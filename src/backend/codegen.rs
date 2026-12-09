@@ -1,47 +1,47 @@
-// LLVM IR with inkwell
-//
-// Runtime representation:
-//   Unit            {}
-//   Int / Char      i32
-//   Float           f64
-//   Prod(a, b)      { ptr, ptr }                 a pair of suspensions
-//   Data, all ctors nullary (Bool, ...)
-//                   i8 tag only (i32 past 256 ctors)
-//   other Data      ptr, tagged (types with <= 7 ctors):
-//        bit 0 = 1       an immediate nullary constructor: ((tag+1) << 1) | 1
-//        bit 0 = 0       a heap object at (value & ~15) with ((tag+1) << 1) in
-//                        the low bits; tag+1 is never 0, so
-//        bits 1..3 = 0   marks a *thunk* (see below)
-//   Data, > 7 ctors the same, but the tag lives in the object header instead
-//   Heap object     { i32 rc, [i32 tag,] field0, field1, ... }, sized for that
-//                   constructor only; every field is a suspension word, and a
-//                   pair payload is flattened into its two components
-//   Fn(a, b)        ptr to { i32 rc, i32 state = 0, ptr code, ptr drop, captures... }
-//
-// Laziness
-// A suspension `Susp(t)` is one pointer-sized word:
-//   Imm    (Int/Char/enum/Unit)   bit 0 set: the evaluated value, `(v << 32) | 1`;
-//                                 otherwise a pointer to a thunk object
-//   Direct (closures, data)       the evaluated object itself, or a thunk object
-//                                 (told apart by the tag nibble / header state)
-//   Boxed  (Float, pairs)         always a pointer to a thunk object; a value that
-//                                 is already evaluated gets a finished one
-// A thunk object shares the closure header:
-//   { i32 rc, i32 state, ptr code, ptr drop, payload }
-//   state: UNEVAL | BLACKHOLE (being evaluated) | DONE; the payload holds the
-//   captured variables until evaluation, then the result. `force_t` runs the code
-//   once (the captures are *moved* into it), stores the result and flips the
-//   state, so the thunk becomes an indirection. Re-entering a BLACKHOLE is an
-//   infinite loop so it's reported.
-//
-// Calling convention
-// Instances are `fastcc`; each param is a value or susp according to the strictness analysis,
-// and a borrowed param stays owned by the caller. Results are owned values (WHNF). Closure code is
-// `ret code(ptr clo, ptr susp_arg)`; the prologue moves captures out of a unique closure
-// (freeing the shell) or dups them for a shared one.
-//
-// Dropping a recursive type loops on its last same-typed field, so releasing a long
-// list takes constant stack. Reference counts are non-atomic because the runtime is single-threaded.
+//! LLVM IR with inkwell
+//!
+//! Runtime representation:
+//!   Unit            {}
+//!   Int / Char      i32
+//!   Float           f64
+//!   Prod(a, b)      { ptr, ptr }                 a pair of suspensions
+//!   Data, all ctors nullary (Bool, ...)
+//!                   i8 tag only (i32 past 256 ctors)
+//!   other Data      ptr, tagged (types with <= 7 ctors):
+//!        bit 0 = 1       an immediate nullary constructor: ((tag+1) << 1) | 1
+//!        bit 0 = 0       a heap object at (value & ~15) with ((tag+1) << 1) in
+//!                        the low bits; tag+1 is never 0, so
+//!        bits 1..3 = 0   marks a *thunk* (see below)
+//!   Data, > 7 ctors the same, but the tag lives in the object header instead
+//!   Heap object     { i32 rc, [i32 tag,] field0, field1, ... }, sized for that
+//!                   constructor only; every field is a suspension word, and a
+//!                   pair payload is flattened into its two components
+//!   Fn(a, b)        ptr to { i32 rc, i32 state = 0, ptr code, ptr drop, captures... }
+//!
+//! Laziness
+//! A suspension `Susp(t)` is one pointer-sized word:
+//!   Imm    (Int/Char/enum/Unit)   bit 0 set: the evaluated value, `(v << 32) | 1`;
+//!                                 otherwise a pointer to a thunk object
+//!   Direct (closures, data)       the evaluated object itself, or a thunk object
+//!                                 (told apart by the tag nibble / header state)
+//!   Boxed  (Float, pairs)         always a pointer to a thunk object; a value that
+//!                                 is already evaluated gets a finished one
+//! A thunk object shares the closure header:
+//!   { i32 rc, i32 state, ptr code, ptr drop, payload }
+//!   state: UNEVAL | BLACKHOLE (being evaluated) | DONE; the payload holds the
+//!   captured variables until evaluation, then the result. `force_t` runs the code
+//!   once (the captures are *moved* into it), stores the result and flips the
+//!   state, so the thunk becomes an indirection. Re-entering a BLACKHOLE is an
+//!   infinite loop so it's reported.
+//!
+//! Calling convention
+//! Instances are `fastcc`; each param is a value or susp according to the strictness analysis,
+//! and a borrowed param stays owned by the caller. Results are owned values (WHNF). Closure code is
+//! `ret code(ptr clo, ptr susp_arg)`; the prologue moves captures out of a unique closure
+//! (freeing the shell) or dups them for a shared one.
+//!
+//! Dropping a recursive type loops on its last same-typed field, so releasing a long
+//! list takes constant stack. Reference counts are non-atomic because the runtime is single-threaded.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -1190,7 +1190,8 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 		let d = self.prog.datas[did].clone();
 		let tag = d
 			.tag_of(ctor)
-			.unwrap_or_else(|| panic!("no constructor {} in {}", ctor, d.name)) as u64;
+			.unwrap_or_else(|| panic!("no constructor {} in {}", ctor, d.name))
+			as u64;
 		if d.is_enum() {
 			return self.tag_ty(d.ctors.len()).const_int(tag, false).into();
 		}
@@ -1734,6 +1735,12 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 				.b
 				.build_int_sub(a[0].into_int_value(), a[1].into_int_value(), ""))
 			.into(),
+			NSub => {
+				let (x, y) = (a[0].into_int_value(), a[1].into_int_value());
+				let lt = ok!(self.b.build_int_compare(IntPredicate::ULT, x, y, ""));
+				let d = ok!(self.b.build_int_sub(x, y, ""));
+				ok!(self.b.build_select(lt, x.get_type().const_zero(), d, "")).into()
+			}
 			IMul => ok!(self
 				.b
 				.build_int_mul(a[0].into_int_value(), a[1].into_int_value(), ""))

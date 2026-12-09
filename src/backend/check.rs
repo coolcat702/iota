@@ -1,4 +1,4 @@
-// check MIR consistency
+//! check MIR consistency
 
 use std::collections::HashMap;
 

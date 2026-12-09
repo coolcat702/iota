@@ -1,9 +1,9 @@
-// Kinds: `Type`, a promoted data type such as `Nat`, or `K1 -> K2`
-//
-// Kinds live in their own namespace and are never types, so there is no `Type : Type`
-// and the Girard paradox is unreachable. Inference is plain first-order unification
-// with an occurs check; `KindSubst::default_to_type` resolves whatever is left
-// unconstrained to `Type`.
+//! Kinds: `Type`, a promoted data type such as `Nat`, or `K1 -> K2`
+//!
+//! Kinds live in their own namespace and are never types, so there is no `Type : Type`
+//! and the Girard paradox is unreachable. Inference is plain first-order unification
+//! with an occurs check; `KindSubst::default_to_type` resolves whatever is left
+//! unconstrained to `Type`.
 
 #![allow(dead_code)]
 

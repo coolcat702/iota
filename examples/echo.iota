@@ -1,9 +1,8 @@
-module Main is
+module Main |=
 
 let main
     : IO Unit
-    = println "Say something:" > then <
-    getln > bind fn line ->
-        println < concat "You said: " line
-    end
-end
+    = println "Say something:" > then
+    < getln > bind @line ->
+        println < concat "You said: " line;
+;

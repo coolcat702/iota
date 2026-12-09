@@ -1,19 +1,19 @@
-// tight packing of ctor fields
-//
-// In general, every ctor field is a susp word: 8 bytes that is either an evaled imm or a ptr to a
-// thunk. A `Cons` of a `List Char` is a 4-byte count, 4 bytes of padding, and two words. When EVERY
-// construction of a ctor stores an evaled `Int`, `Char`, or enum, the field can never hold a thunk
-// and the scalar is stored bare. The cell becomes `{ i32 rc, i32 char, ptr tail }`, 16 bytes, and
-// reading the field doesn't need a thunk check or refcount
-//
-// NOT strictness annotation, a field is only packed when the program never stores anything lazy in
-// it so nothing changes meaning. Analysis is over whole program: start w/ assumption that every
-// scalar field is packable and drop a field as soon as some construction site stores anything that
-// could be a thunk. A val read from a field that is itself assumed pack counts as evaled, so `map`
-// -style code that only shuffles elements keeps them packed.
-//
-// A site stores an evaled val when the component is bound by `wrap` or is read from a packed field.
-// Anything else is assumed to be lazy.
+//! tight packing of ctor fields
+//!
+//! In general, every ctor field is a susp word: 8 bytes that is either an evaled imm or a ptr to a
+//! thunk. A `Cons` of a `List Char` is a 4-byte count, 4 bytes of padding, and two words. When EVERY
+//! construction of a ctor stores an evaled `Int`, `Char`, or enum, the field can never hold a thunk
+//! and the scalar is stored bare. The cell becomes `{ i32 rc, i32 char, ptr tail }`, 16 bytes, and
+//! reading the field doesn't need a thunk check or refcount
+//!
+//! NOT strictness annotation, a field is only packed when the program never stores anything lazy in
+//! it so nothing changes meaning. Analysis is over whole program: start w/ assumption that every
+//! scalar field is packable and drop a field as soon as some construction site stores anything that
+//! could be a thunk. A val read from a field that is itself assumed pack counts as evaled, so `map`
+//! -style code that only shuffles elements keeps them packed.
+//!
+//! A site stores an evaled val when the component is bound by `wrap` or is read from a packed field.
+//! Anything else is assumed to be lazy.
 
 use std::collections::{HashMap, HashSet};
 

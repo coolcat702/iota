@@ -1,48 +1,48 @@
-// ref counting (Perceus, Reinking et al., PLDI'21) over the monomorphic ANF,
-// plus borrow inference and reuse analysis.
-//
-// Lazy eval adds three forms (see `lazy.rs`): `Delay` captures its free vars
-// like a closure (owned uses, owned and consumed in thunk body), `Force` and
-// `Wrap` consume their operand and produce an owned result.
-//
-// Ownership convention
-//   - Owned params, closure captures and let-bound results each hold one
-//     reference.
-//   - An owned use consumes a ref: call arguments at owned positions, ctor
-//     payloads, pair elements, closure captures, `Ret`, `Apply` operands,
-//     primitive args.
-//   - A borrowed use does not: `Proj`/`Unwrap` read a field (codegen dups the
-//     field it loads, so the result is a fresh owned ref), a `Case`
-//     scrutinee is only tag-tested, and a `Call` argument at a borrowed
-//     parameter position stays owned by the caller.
-//
-// Borrow inference: a reference-counted parameter is borrowed if the function
-// body only ever uses it in borrowed positions (passing it to a callee's
-// borrowed param is a borrowed use). Solved as a greatest fixpoint, optimistic
-// start. A function with a self tail call keeps all parameters owned so the
-// call stays a tail call.
-//
-// Insertion: for `let x = v in rest` let `L = fv(rest)`. For every owned
-// refcounted var `y` used in `v` with `n_own` owned and
-// `n_b` borrowed uses:
-//     - y in L: dup `y` once per owned use;
-//     - y not in L, n_own >= 1: its last ref moves into the first owned use,
-//       dup `n_own - 1` times;
-//     - y not in L, n_own == 0 (borrowed only): drop `y` right after `v`.
-// A fresh `x` that `rest` never uses is dropped immediately, at the start of every
-// `Case` arm, every owned variable the arm doesn't mention is dropped.
-// Invariant: `owned ⊆ fv(current expression)`.
-//
-// Reuse: when an owned variable `x` of a known ctor is dropped and a ctor
-// of smaller or equal size is built later in the same straight-line block,
-// `drop x` becomes `drop-reuse x` (if `x` is unique at runtime its memory
-// is kept) and the construction becomes `ctor-reuse`. Together with the
-// per-field dup/drop codegen already performs, this makes `map`-style code
-// allocation-free on unique data.
-//
-// Fusion: before insertion, `Unwrap` + `Proj` become `Field`s read straight off the cell.
-// after reuse analysis, the `Field`s of a cell that is dropped right after them become
-// one `Take`, which moves the fields out without counting when the cell is unique.
+//! ref counting (Perceus, Reinking et al., PLDI'21) over the monomorphic ANF,
+//! plus borrow inference and reuse analysis.
+//!
+//! Lazy eval adds three forms (see `lazy.rs`): `Delay` captures its free vars
+//! like a closure (owned uses, owned and consumed in thunk body), `Force` and
+//! `Wrap` consume their operand and produce an owned result.
+//!
+//! Ownership convention
+//!   - Owned params, closure captures and let-bound results each hold one
+//!     reference.
+//!   - An owned use consumes a ref: call arguments at owned positions, ctor
+//!     payloads, pair elements, closure captures, `Ret`, `Apply` operands,
+//!     primitive args.
+//!   - A borrowed use does not: `Proj`/`Unwrap` read a field (codegen dups the
+//!     field it loads, so the result is a fresh owned ref), a `Case`
+//!     scrutinee is only tag-tested, and a `Call` argument at a borrowed
+//!     parameter position stays owned by the caller.
+//!
+//! Borrow inference: a reference-counted parameter is borrowed if the function
+//! body only ever uses it in borrowed positions (passing it to a callee's
+//! borrowed param is a borrowed use). Solved as a greatest fixpoint, optimistic
+//! start. A function with a self tail call keeps all parameters owned so the
+//! call stays a tail call.
+//!
+//! Insertion: for `let x = v in rest` let `L = fv(rest)`. For every owned
+//! refcounted var `y` used in `v` with `n_own` owned and
+//! `n_b` borrowed uses:
+//!     - y in L: dup `y` once per owned use;
+//!     - y not in L, n_own >= 1: its last ref moves into the first owned use,
+//!       dup `n_own - 1` times;
+//!     - y not in L, n_own == 0 (borrowed only): drop `y` right after `v`.
+//! A fresh `x` that `rest` never uses is dropped immediately, at the start of every
+//! `Case` arm, every owned variable the arm doesn't mention is dropped.
+//! Invariant: `owned ⊆ fv(current expression)`.
+//!
+//! Reuse: when an owned variable `x` of a known ctor is dropped and a ctor
+//! of smaller or equal size is built later in the same straight-line block,
+//! `drop x` becomes `drop-reuse x` (if `x` is unique at runtime its memory
+//! is kept) and the construction becomes `ctor-reuse`. Together with the
+//! per-field dup/drop codegen already performs, this makes `map`-style code
+//! allocation-free on unique data.
+//!
+//! Fusion: before insertion, `Unwrap` + `Proj` become `Field`s read straight off the cell.
+//! after reuse analysis, the `Field`s of a cell that is dropped right after them become
+//! one `Take`, which moves the fields out without counting when the cell is unique.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

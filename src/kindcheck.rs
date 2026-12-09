@@ -1,17 +1,17 @@
-// Kind inference over the parsed program, run before type inference.
-//
-//   Maybe  : Type -> Type            Vec : Nat -> Type -> Type
-//   class Functor f   gives   f : Type -> Type   (from its method signatures)
-//
-// It works on the AST, so it neither depends on nor changes `typechecker::Ty`. Output is
-// the kind of every declared type (stored in `TypeEnv::type_kinds`) plus diagnostics.
-//
-// Rollout switch: with the environment variable IOTA_KIND_WARN set, kind errors are
-// reported as warnings. That keeps every existing program compiling while the checker is
-// being validated against the whole prelude and std (compatibility goal, section 1).
-//
-// Not checked yet: the clauses of a type-level `match` (only the declared header kind is
-// used), and quantities (a later pass).
+//! Kind inference over the parsed program, run before type inference.
+//!
+//!   Maybe  : Type -> Type            Vec : Nat -> Type -> Type
+//!   class Functor f   gives   f : Type -> Type   (from its method signatures)
+//!
+//! It works on the AST, so it neither depends on nor changes `typechecker::Ty`. Output is
+//! the kind of every declared type (stored in `TypeEnv::type_kinds`) plus diagnostics.
+//!
+//! Rollout switch: with the environment variable IOTA_KIND_WARN set, kind errors are
+//! reported as warnings. That keeps every existing program compiling while the checker is
+//! being validated against the whole prelude and std (compatibility goal, section 1).
+//!
+//! Not checked yet: the clauses of a type-level `@ ?` (only the declared header kind is
+//! used), and quantities (a later pass).
 
 use std::collections::HashMap;
 
@@ -212,6 +212,14 @@ impl Kc {
 			Type::Unit | Type::Int | Type::Float | Type::Char => Kind::Type,
 			Type::Lit(_) => nat(),
 			Type::Hole => self.ks.fresh(),
+			Type::Term(_) => {
+				self.err(
+					"a lambda, `@ ?`, literal or list inside a type is not supported by the current type checker"
+						.to_string(),
+					span,
+				);
+				self.ks.fresh()
+			}
 			Type::Var(name) => {
 				if let Some(k) = tvars.get(name) {
 					return k.clone();

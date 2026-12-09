@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "llvm"), allow(dead_code))]
 // 1. read lang manifest
 // 2. parse prelude + every file imported from entry
 // 3. typecheck everything together
@@ -24,6 +25,9 @@ mod arith;
 mod backend;
 mod consteval;
 mod diag;
+mod dtt;
+mod elab;
+mod erase;
 mod ir;
 mod kind;
 mod kindcheck;
@@ -40,6 +44,7 @@ mod tynorm;
 mod typechecker;
 mod types;
 mod ui;
+mod visibility;
 
 use backend::mir::{EntryKind, Facts, MProgram};
 use diag::{Diagnostic, Severity, has_errors};
@@ -140,7 +145,7 @@ struct Cli {
 	program_args: Vec<String>,
 
 	/// How far to go
-	#[arg(long, value_enum, default_value_t = Stage::Exe)]
+	#[arg(short, long, value_enum, default_value_t = Stage::Exe)]
 	emit: Stage,
 
 	/// Output path: the executable, or the `.ll` file with `--emit llvm`
@@ -159,28 +164,32 @@ struct Cli {
 	/// known functions, whole-program, within a bounded effort budget — worth it
 	/// under lazy evaluation, where it turns calls like `cond` into plain branches
 	/// and removes the thunks their arguments would become
-	#[arg(long, value_enum, default_value_t = optimize::OptimizeMode::Standard)]
+	#[arg(short = 'm', long, value_enum, default_value_t = optimize::OptimizeMode::Standard)]
 	opt_mode: optimize::OptimizeMode,
 
 	/// With `--emit ir`: also print the IR before optimization
-	#[arg(long)]
+	#[arg(short = 'u', long)]
 	show_unoptimized: bool,
 
+	/// Use the legacy Hindley-Milner pipeline instead of the dependently typed core
+	#[arg(short, long)]
+	legacy: bool,
+
 	/// Entry point; defaults to the manifest's `entry` (`Main:main`)
-	#[arg(long)]
+	#[arg(short = 'E', long)]
 	entry: Option<String>,
 
 	/// Reductions allowed per type-level function application before giving up
-	#[arg(long, value_name = "N", default_value_t = 10_000)]
+	#[arg(short = 'f', long, value_name = "N", default_value_t = 10_000)]
 	type_fuel: u64,
 
 	/// Use this prelude instead of the one built into the compiler
-	#[arg(long, value_name = "FILE")]
+	#[arg(short = 'P', long, value_name = "FILE")]
 	prelude: Option<PathBuf>,
 
 	/// Use this lang manifest (which prelude entities play which role) instead of
 	/// the built-in `prelude/lang.def`
-	#[arg(long, value_name = "FILE")]
+	#[arg(short = 'M', long, value_name = "FILE")]
 	lang: Option<PathBuf>,
 
 	#[arg(long, short)]
@@ -188,15 +197,15 @@ struct Cli {
 
 	/// C compiler used to turn the LLVM IR into an executable (must be clang,
 	/// or accept `.ll` files)
-	#[arg(long, env = "IOTA_CC", default_value = "clang")]
+	#[arg(short, long, env = "IOTA_CC", default_value = "clang")]
 	cc: String,
 
 	/// Optimization level handed to the C compiler
-	#[arg(long, default_value = "-O2", allow_hyphen_values = true)]
+	#[arg(short = 'O', long, default_value = "-O2", allow_hyphen_values = true)]
 	cc_opt: String,
 
 	/// Keep the intermediate `.ll` next to the executable
-	#[arg(long)]
+	#[arg(short, long)]
 	keep_ll: bool,
 
 	/// Print parser debug output
@@ -211,7 +220,7 @@ struct Cli {
 	#[arg(short, long)]
 	quiet: bool,
 
-	#[arg(long, env = "IOTA_LD")]
+	#[arg(short = 'd', long, env = "IOTA_LD")]
 	ld: Option<String>,
 }
 
@@ -653,7 +662,7 @@ fn wrap_entry_args(program: &mut ir::IrProgram, entry: &str, lang: &Lang) -> Opt
 	use ir::{Atom, Expr, Function, Value};
 	use typechecker::Ty;
 	let f = program.functions.iter().find(|f| f.name == entry)?;
-	// `let main : List String -> IO Int = fn argv -> ... end` is lowered with one parameter;
+	// `let main : List String -> IO Int = @ argv -> ... ;` is lowered with one parameter;
 	// a point-free definition has none and a function type as its result
 	let (arg, res): (Ty, Ty) = match (f.params.as_slice(), &f.ret) {
 		([(_, a)], r) => (a.clone(), r.clone()),
@@ -803,45 +812,94 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 		span: Span::synthetic(prelude_id),
 	};
 
-	// 3. typecheck
-	let t = stage("typecheck");
-	let (env, typed, tc_diags) = typecheck(&combined, diag.registry);
-	diag.report_all(&tc_diags);
-	if has_errors(&tc_diags) {
-		diag.error("type-checking failed (see above)", None, None);
+	// 2b. explicit exports: private names stay inside their module
+	let vis_diags = visibility::check(&combined.item);
+	diag.report_all(&vis_diags);
+	if has_errors(&vis_diags) {
+		diag.error("name visibility check failed (see above)", None, None);
 		return 1;
 	}
-	t.done(format!(" ({} top-level bindings)", typed.len()));
-	if cli.type_debug {
-		for tb in &typed {
-			eprintln!(
-				"[type] {} | {}",
-				tb.span.source_id,
-				tb.item
-					.scheme
-					.display_full(&tb.item.name, &Subst::default())
-			);
-		}
-	}
-	if cli.emit == Stage::Check {
-		return 0;
-	}
 
-	// 4. lower to anf
-	let t = stage("lower to IR");
-	let (mut generic, overloads) = match ir::lower_program(&typed, &env, &lang) {
-		Ok(x) => x,
-		Err(ds) => {
-			diag.report_all(&ds);
+	let (generic, overloads, ti, entry) = if cli.legacy {
+		// 3. typecheck
+		let t = stage("typecheck");
+		let (env, typed, tc_diags) = typecheck(&combined, diag.registry);
+		diag.report_all(&tc_diags);
+		if has_errors(&tc_diags) {
+			diag.error("type-checking failed (see above)", None, None);
 			return 1;
 		}
+		t.done(format!(" ({} top-level bindings)", typed.len()));
+		if cli.type_debug {
+			for tb in &typed {
+				eprintln!(
+					"[type] {} | {}",
+					tb.span.source_id,
+					tb.item
+						.scheme
+						.display_full(&tb.item.name, &Subst::default())
+				);
+			}
+		}
+		if cli.emit == Stage::Check {
+			return 0;
+		}
+		// 4. lower to anf
+		let t = stage("lower to IR");
+		let (mut generic, overloads) = match ir::lower_program(&typed, &env, &lang) {
+			Ok(x) => x,
+			Err(ds) => {
+				diag.report_all(&ds);
+				return 1;
+			}
+		};
+		t.done(format!(
+			" ({} functions, {} externs)",
+			generic.functions.len(),
+			generic.externs.len()
+		));
+		let entry = wrap_entry_args(&mut generic, &entry, &lang).unwrap_or(entry);
+		let ti = TypeInfo::new(&env);
+		(generic, overloads, ti, entry)
+	} else {
+		// 3. elaborate on the dependently typed core
+		let t = stage("elaborate");
+		let mut e = elab::Elab::new();
+		e.elab_program(&combined.item);
+		if !e.errors.is_empty() {
+			let ds: Vec<Diagnostic> = e.errors.iter().map(|x| x.to_diagnostic()).collect();
+			diag.report_all(&ds);
+			diag.error("type-checking failed (see above)", None, None);
+			return 1;
+		}
+		t.done(format!(" ({} definitions)", e.k.globals.len()));
+		if cli.emit == Stage::Check {
+			return 0;
+		}
+		// 4. erase to the typed IR
+		let t = stage("lower to IR");
+		let er = match erase::erase(
+			&mut e,
+			&lang,
+			&entry,
+			&["with_args"],
+			Span::synthetic(prelude_id),
+		) {
+			Ok(x) => x,
+			Err(ds) => {
+				diag.report_all(&ds);
+				return 1;
+			}
+		};
+		let mut generic = er.program;
+		t.done(format!(
+			" ({} functions, {} externs)",
+			generic.functions.len(),
+			generic.externs.len()
+		));
+		let entry = wrap_entry_args(&mut generic, &entry, &lang).unwrap_or(entry);
+		(generic, er.overloads, er.ti, entry)
 	};
-	t.done(format!(
-		" ({} functions, {} externs)",
-		generic.functions.len(),
-		generic.externs.len()
-	));
-	let entry = wrap_entry_args(&mut generic, &entry, &lang).unwrap_or(entry);
 	if let Err(d) = optimize::check_entry(&generic, &entry, &lang) {
 		diag.report(&d);
 		return 1;
@@ -849,7 +907,6 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 
 	// 5. specialize
 	let t = stage("specialize");
-	let ti = TypeInfo::new(&env);
 	let mut program = match spec::specialize(&generic, &overloads, &ti, &lang, &entry) {
 		Ok(p) => p,
 		Err(ds) => {
@@ -942,6 +999,21 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 		return 0;
 	}
 
+	emit_native(cli, diag, &mir)
+}
+
+#[cfg(not(feature = "llvm"))]
+fn emit_native(_cli: &Cli, diag: &mut Diag, _mir: &MProgram) -> i32 {
+	diag.error(
+		"this build has no LLVM back end (built with --no-default-features); use --emit mir or an earlier stage".to_string(),
+		None,
+		None,
+	);
+	1
+}
+
+#[cfg(feature = "llvm")]
+fn emit_native(cli: &Cli, diag: &mut Diag, mir: &MProgram) -> i32 {
 	let stem = cli
 		.file
 		.file_stem()
@@ -954,7 +1026,7 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 	let ll = exe.with_extension("ll");
 	let t = stage("LLVM codegen");
 	match guarded(diag, "code generation", || {
-		backend::codegen::write_ll(&mir, &ll)
+		backend::codegen::write_ll(mir, &ll)
 	}) {
 		Some(Ok(())) => {}
 		Some(Err(d)) => {

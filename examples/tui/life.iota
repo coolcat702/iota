@@ -1,4 +1,4 @@
-module Main is
+module Main |=
 
 # Conway's Game of Life with an unbounded sparse grid
 #
@@ -18,102 +18,77 @@ module Main is
 #   c          clear the world
 #   q          quit
 
-import file std/ansi.iota
-import file std/term.iota
+import std/ansi.iota
+import std/term.iota
 
-type Cell = Int * Int end
-type World = List Cell end
+type Cell = Int * Int;
+type World = List Cell;
 
-let width : Int = 40 end
+let width : Int = 40;
 
-let height : Int = 16 end
+let height : Int = 16;
 
 # ---- sparse world ----
 
-let member
-    : Cell -> World -> Bool
-    = match
-        _, [] -> Bool:False end
-        c, List:Cons (x * xs) ->
-            or (eq c x) (member c xs)
-        end
-    end
-end
+let member : Cell -> World -> Bool
+    = @ ? _, [] -> Bool:False
+        ? c, List:Cons (x * xs) ->
+            or (eq c x) (member c xs);
+;
 
-let nub
-    : World -> World
-    = match
-        [] -> [] end
-        List:Cons (x * xs) ->
+let nub : World -> World
+    = @ ? [] -> []
+        ? List:Cons (x * xs) ->
             cond (member x xs)
                 (nub xs)
-                (List:Cons (x * nub xs))
-        end
-    end
-end
+                (List:Cons (x * nub xs));
+;
 
-let neighbours
-    : Cell -> World
-    = match
-        (x * y) -> [
-            (pred x * pred y), (x * pred y), (succ x * pred y),
-            (pred x * y),                    (succ x * y),
-            (pred x * succ y), (x * succ y), (succ x * succ y)
-        ] end
-    end
-end
+let neighbours : Cell -> World
+    = @? (x * y) -> [
+        (pred x * pred y), (x * pred y), (succ x * pred y),
+        (pred x * y),                    (succ x * y),
+        (pred x * succ y), (x * succ y), (succ x * succ y)
+    ];
+;
 
-let count
-    : World -> Cell -> Int
-    = fork2 (comp2 len filter) (flip member) neighbours
-end
+let count : World -> Cell -> Int
+    = fork2 (comp2 len filter) (flip member) neighbours;
 
-let survives
-    : Bool -> Int -> Bool
-    = fn alive, n ->
+let survives : Bool -> Int -> Bool
+    = @alive, n ->
         cond alive
             (or (eq n 2) (eq n 3))
-            (eq n 3)
-    end
-end
+            (eq n 3);
+;
 
 # Only live cells and their neighbours can be alive next generation.
-let step
-    : World -> World
-    = fn w ->
+let step : World -> World
+    = @w ->
         filter
             (fork survives (flip member w) (count w))
-            (nub < append w < bind neighbours w)
-    end
-end
+            (nub < append w < bind neighbours w);
+;
 
-let advance
-    : Int -> World -> World
-    = fn n, w ->
-        cond (lse n 0) w (advance (pred n) (step w))
-    end
-end
+let advance : Int -> World -> World
+    = @n, w ->
+        cond (lse n 0) w (advance (pred n) (step w));
+;
 
-let toggle
-    : Cell -> World -> World
-    = fn c, w ->
+let toggle : Cell -> World -> World
+    = @c, w ->
         cond (member c w)
             (filter (neq c) w)
-            (List:Cons (c * w))
-    end
-end
+            (List:Cons (c * w));
+;
 
 # ---- patterns ----
 
-let glider
-    : World
-    = [(1 * 0), (2 * 1), (0 * 2), (1 * 2), (2 * 2)]
-end
+let glider : World
+    = [(1 * 0), (2 * 1), (0 * 2), (1 * 2), (2 * 2)];
 
-let pentomino
-    : World
-    = [(21 * 7), (22 * 7), (20 * 8), (21 * 8), (21 * 9)]
-end
+let pentomino : World
+    = [(21 * 7), (22 * 7), (20 * 8), (21 * 8), (21 * 9)];
 
 # ---- drawing ----
 
@@ -121,31 +96,22 @@ end
 # cx/cy: cursor coordinates within the viewport
 # x/y:   coordinates of a cell within the viewport
 
-let cell_text
-    : World -> Int -> Int -> Int -> Int -> Int -> Int -> String
-    = fn w, vx, vy, cx, cy, x, y ->
+let cell_text : World -> Int -> Int -> Int -> Int -> Int -> Int -> String
+    = @w, vx, vy, cx, cy, x, y ->
         Ansi:sgr
            (cond (and (eq x cx) (eq y cy)) [1, 30, 46]
            (cond (member (add vx x * add vy y) w) [1, 32] [90])
-        )  (cond (member (add vx x * add vy y) w) "[]" "· ")
-    end
-end
+        )  (cond (member (add vx x * add vy y) w) "[]" "· ");
+;
 
-let row_text
-    : World -> Int -> Int -> Int -> Int -> Int -> String
-    = fn w, vx, vy, cx, cy, y ->
-        flatten [
-            "  ",
-            flat_map
-                (fn x -> cell_text w vx vy cx cy x y end)
-                (range 0 width)
-        ]
-    end
-end
+let row_text : World -> Int -> Int -> Int -> Int -> Int -> String
+    = @w, vx, vy, cx, cy, y -> concat "  "
+      < flat_map (@x -> cell_text w vx vy cx cy x y;) (range 0 width);
+;
 
 let frame
     : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> List String
-    = fn g, w, vx, vy, cx, cy, input, message ->
+    = @g, w, vx, vy, cx, cy, input, message ->
         flatten [
             [
                 Ansi:bold "CONWAY'S GAME OF LIFE",
@@ -168,39 +134,31 @@ let frame
                 message,
                 flatten ["> ", input, "▏"]
             ]
-        ]
-    end
-end
+        ];
+;
 
 # Each frame overwrites fixed terminal rows instead of scrolling.
 # Clip lines before printing so long status text cannot wrap.
-let place_lines
-    : Int -> Int -> List String -> String
-    = match
-        _, _, [] -> [] end
-        cols, r, List:Cons (line * rest) -> flatten [
+let place_lines : Int -> Int -> List String -> String
+    = @ ? _, _, [] -> []
+        ? cols, r, List:Cons (line * rest) -> flatten [
             Ansi:move_to r 1,
             Ansi:clear_line,
             line,
             place_lines cols (succ r) rest
-        ]
-        end
-    end
-end
+        ];
+;
 
-let draw
-    : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> IO Unit
-    = fn g, w, vx, vy, cx, cy, input, message ->
-        Term:size > bind fn sz ->
-            paint (fst sz) (rst sz)
-                g w vx vy cx cy input message
-        end
-    end
-end
+let draw : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> IO Unit
+    = @g, w, vx, vy, cx, cy, input, message ->
+        Term:size > bind @? (sa * sb) ->
+            paint sa sb g w vx vy cx cy input message
+        ;
+    ;
+;
 
-let paint
-    : Int -> Int -> Int -> World -> Int -> Int -> Int -> Int -> String -> String -> IO Unit
-    = fn cols, rows, g, w, vx, vy, cx, cy, input, message ->
+let paint : Int -> Int -> Int -> World -> Int -> Int -> Int -> Int -> String -> String -> IO Unit
+    = @cols, rows, g, w, vx, vy, cx, cy, input, message ->
         cond (or (ls cols 84) (ls rows < add height 9)) (
             print (flatten [
                 Ansi:move_to 1 1,
@@ -218,114 +176,88 @@ let paint
                     (take (max 0 < sub cols 4) input)
                     message
         ) > then flush
-    end
-end
+    ;
+;
 
 # ---- command parsing ----
 
 let drop_word
     : String -> String
-    = match
-        [] -> [] end
-        List:Cons (c * cs) ->
+    = @ ? [] -> []
+        ? List:Cons (c * cs) ->
             cond (eq ' ' c)
                 (List:Cons (c * cs))
-                (drop_word cs)
-        end
-    end
-end
+                (drop_word cs);
+;
 
-let words
-    : String -> List String
-    = match
-        [] -> [] end
-        List:Cons (' ' * cs) -> words cs end
-        s ->
-            List:Cons (
-                take_while (neq ' ') s
-              * words (drop_word s)
-            )
-        end
-    end
-end
+let words : String -> List String
+    = @ ? [] -> []
+        ? List:Cons (' ' * cs) -> words cs
+        ? s -> List:Cons (
+            take_while (neq ' ') s
+          * words (drop_word s)
+        );
+;
 
-let erase_last
-    : String -> String
-    = join < take ~ max 0 ~ pred ~ len
-end
+let erase_last : String -> String
+    = join < take ~ max 0 ~ pred ~ len;
 
 # ---- event loop ----
 
 # State:
 #   generation, world, viewport x/y, cursor x/y, command, message
 
-let loop
-    : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> IO Unit
-    = fn g, w, vx, vy, cx, cy, input, message ->
-        draw g w vx vy cx cy input message > then <
-        Term:read_key > bind fn key ->
-            handle_key g w vx vy cx cy input message key
-        end
-    end
-end
+let loop : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> IO Unit
+    = @ g, w, vx, vy, cx, cy, input, message ->
+        draw g w vx vy cx cy input message > then
+      < Term:read_key > bind @ key->
+            handle_key g w vx vy cx cy input message key;
+    ;
+;
 
-let handle_key
-    : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> Key -> IO Unit
-    = fn g, w, vx, vy, cx, cy, input, message -> match
-        Key:ArrowLeft ->
+let handle_key : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> Key -> IO Unit
+    = @g, w, vx, vy, cx, cy, input, message ->
+      @ ? Key:ArrowLeft ->
             loop g w vx vy (max 0 < pred cx) cy input message
-        end
 
-        Key:ArrowRight ->
+        ? Key:ArrowRight ->
             loop g w vx vy (min (pred width) (succ cx)) cy input message
-        end
 
-        Key:ArrowUp ->
+        ? Key:ArrowUp ->
             loop g w vx vy cx (max 0 < pred cy) input message
-        end
 
-        Key:ArrowDown ->
+        ? Key:ArrowDown ->
             loop g w vx vy cx (min (pred height) (succ cy)) input message
-        end
 
-        Key:Backspace ->
+        ? Key:Backspace ->
             loop g w vx vy cx cy (erase_last input) ""
-        end
 
-        Key:Enter ->
+        ? Key:Enter ->
             command g w vx vy cx cy (words input)
-        end
 
-        Key:Escape ->
+        ? Key:Escape ->
             loop g w vx vy cx cy "" ""
-        end
 
-        Key:Ctrl _ ->
+        ? Key:Ctrl _ ->
             return unit
-        end
 
-        Key:Eof ->
+        ? Key:Eof ->
             return unit
-        end
 
-        Key:Resize ->
+        ? Key:Resize ->
             print Ansi:clear_screen > then <
             loop g w vx vy cx cy input message
-        end
 
-        Key:Ch c ->
+        ? Key:Ch c ->
             handle_char g w vx vy cx cy input message c
-        end
 
-        _ ->
-            loop g w vx vy cx cy input message
-        end
-    end end
-end
+        ? _ ->
+            loop g w vx vy cx cy input message;
+    ;
+;
 
-let handle_char
-    : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> Char -> IO Unit
-    = fn g, w, vx, vy, cx, cy, input, message, c ->
+let handle_char : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> Char -> IO Unit
+    = @g, w, vx, vy, cx, cy, input, message, c ->
         cond (and (eq c ' ') (eq input "")) (
             loop g
                 (toggle (add vx cx * add vy cy) w)
@@ -335,117 +267,90 @@ let handle_char
                 (loop g w vx vy cx cy (append input [c]) "")
                 (loop g w vx vy cx cy input message)
         )
-    end
-end
+    ;
+;
 
-let bad_command
-    : Int -> World -> Int -> Int -> Int -> Int -> IO Unit
-    = fn g, w, vx, vy, cx, cy ->
+let bad_command : Int -> World -> Int -> Int -> Int -> Int -> IO Unit
+    = @g, w, vx, vy, cx, cy ->
         loop g w vx vy cx cy "" "Unknown command. Use N, t X Y, v DX DY, g, p, c, or q."
-    end
-end
+    ;
+;
 
-let command
-    : Int -> World -> Int -> Int -> Int -> Int -> List String -> IO Unit
-    = match
-        g, w, vx, vy, cx, cy, [] ->
+let command : Int -> World -> Int -> Int -> Int -> Int -> List String -> IO Unit
+    = @ ? g, w, vx, vy, cx, cy, [] ->
             loop (succ g) (step w) vx vy cx cy "" ""
-        end
 
-        g, w, vx, vy, cx, cy, List:Cons (a * []) ->
+        ? g, w, vx, vy, cx, cy, List:Cons (a * []) ->
             single g w vx vy cx cy a
-        end
 
-        g, w, vx, vy, cx, cy,
+        ? g, w, vx, vy, cx, cy,
             List:Cons (cmd * List:Cons (x * List:Cons (y * []))) ->
             cond (eq cmd "t") (place_cell g w vx vy cx cy (parse x) (parse y))
           < cond (eq cmd "v")
                 (move_view g w vx vy cx cy (parse x) (parse y))
                 (bad_command g w vx vy cx cy)
-        end
 
-        g, w, vx, vy, cx, cy, _ ->
+        ? g, w, vx, vy, cx, cy, _ ->
             bad_command g w vx vy cx cy
-        end
-    end
-end
+    ;
+;
 
-let single
-    : Int -> World -> Int -> Int -> Int -> Int -> String -> IO Unit
-    = fn g, w, vx, vy, cx, cy, a ->
+let single : Int -> World -> Int -> Int -> Int -> Int -> String -> IO Unit
+    = @g, w, vx, vy, cx, cy, a ->
         cond (eq a "q") (return unit)
       < cond (eq a "c") (loop 0 [] vx vy cx cy "" "World cleared.")
       < cond (eq a "g") (loop 0 glider vx vy cx cy "" "Glider loaded.")
       < cond (eq a "p") (loop 0 pentomino vx vy cx cy "" "R-pentomino loaded.")
-            (run g w vx vy cx cy < parse a)
-    end
-end
+            (run g w vx vy cx cy < parse a);
+;
 
-let run
-    : Int -> World -> Int -> Int -> Int -> Int -> Maybe Int -> IO Unit
-    = match
-        g, w, vx, vy, cx, cy, Maybe:Val n ->
+let run : Int -> World -> Int -> Int -> Int -> Int -> Maybe Int -> IO Unit
+    = @ ? g, w, vx, vy, cx, cy, Maybe:Val n ->
             cond (ls n 0)
                 (loop g w vx vy cx cy "" "Generation count must be nonnegative.")
                 (loop (add g n) (advance n w) vx vy cx cy "" "")
-        end
 
-        g, w, vx, vy, cx, cy, Maybe:Nil ->
+        ? g, w, vx, vy, cx, cy, Maybe:Nil ->
             bad_command g w vx vy cx cy
-        end
-    end
-end
+    ;
+;
 
 # t X Y uses absolute world coordinates.
-let place_cell
-    : Int -> World -> Int -> Int -> Int -> Int -> Maybe Int -> Maybe Int -> IO Unit
-    = match
-        g, w, vx, vy, cx, cy, Maybe:Val x, Maybe:Val y ->
+let place_cell : Int -> World -> Int -> Int -> Int -> Int -> Maybe Int -> Maybe Int -> IO Unit
+    = @ ? g, w, vx, vy, cx, cy, Maybe:Val x, Maybe:Val y ->
             loop g (toggle (x * y) w) vx vy cx cy "" ""
-        end
 
-        g, w, vx, vy, cx, cy, _, _ ->
+        ? g, w, vx, vy, cx, cy, _, _ ->
             loop g w vx vy cx cy "" "Usage: t X Y"
-        end
-    end
-end
+    ;
+;
 
 # v DX DY moves the viewport without changing the world.
 # Positive x moves right; positive y moves down.
-let move_view
-    : Int -> World -> Int -> Int -> Int -> Int -> Maybe Int -> Maybe Int -> IO Unit
-    = match
-        g, w, vx, vy, cx, cy, Maybe:Val dx, Maybe:Val dy ->
+let move_view : Int -> World -> Int -> Int -> Int -> Int -> Maybe Int -> Maybe Int -> IO Unit
+    = @ ? g, w, vx, vy, cx, cy, Maybe:Val dx, Maybe:Val dy ->
             loop g w (add vx dx) (add vy dy) cx cy "" ""
-        end
 
-        g, w, vx, vy, cx, cy, _, _ ->
+        ? g, w, vx, vy, cx, cy, _, _ ->
             loop g w vx vy cx cy "" "Usage: v DX DY"
-        end
-    end
-end
+    ;
+;
 
 # ---- terminal lifecycle ----
 
-let setup
-    : IO Unit
+let setup : IO Unit
     = print < flatten [
         Ansi:alt_screen_on,
         Ansi:hide_cursor,
         Ansi:clear_screen
-    ] > then flush
-end
+    ] > then flush;
 
-let teardown
-    : IO Unit
+let teardown : IO Unit
     = print < flatten [
         Ansi:reset,
         Ansi:show_cursor,
         Ansi:alt_screen_off
-    ] > then flush
-end
+    ] > then flush;
 
-let main
-    : IO Unit
-    = setup > then < Term:with_raw_mode < loop 0 glider 0 0 0 0 "" "" > then teardown
-end
+let main : IO Unit
+    = setup > then < Term:with_raw_mode < loop 0 glider 0 0 0 0 "" "" > then teardown;

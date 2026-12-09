@@ -7,7 +7,7 @@
 //!   1. a row here,
 //!   2. the C function in `runtime/iota_rt.c`,
 //!   3. a line in `prelude/lang.def` mapping a prelude binding to `key`,
-//!   4. the `= undefined` binding in the prelude (or a std module).
+//!   4. the `= _` binding in the prelude (or a std module).
 //!
 //! ### Calling convention
 //!

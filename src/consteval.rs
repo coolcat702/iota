@@ -1,13 +1,13 @@
-// Compile-time evaluation of constant `Int` expressions
-//
-// Used where a *value* has to become a type-level number: the argument of a dependent arrow
-// (`replicate (add 1 2) 7`, `replicate size 7`). The evaluator is pure and bounded and
-// computes with `arith.rs`, the same semantics the optimizer's folder and the runtime use,
-// so a compile-time `10 / 3` can never disagree with the program's `10 / 3`.
-//
-// Supported: `Int` literals, `add` / `sub` / `mul` / `div` / `mod` applied to two constants,
-// and references to top-level `let name : Int = <constant>`. Anything else is "not a
-// constant" and the caller falls back to ordinary checking.
+//! Compile-time evaluation of constant `Int` expressions
+//!
+//! Used where a *value* has to become a type-level number: the argument of a dependent arrow
+//! (`replicate (add 1 2) 7`, `replicate size 7`). The evaluator is pure and bounded and
+//! computes with `arith.rs`, the same semantics the optimizer's folder and the runtime use,
+//! so a compile-time `10 / 3` can never disagree with the program's `10 / 3`.
+//!
+//! Supported: `Int` literals, `add` / `sub` / `mul` / `div` / `mod` applied to two constants,
+//! and references to top-level `let name : Int = <constant>`. Anything else is "not a
+//! constant" and the caller falls back to ordinary checking.
 
 use std::collections::HashMap;
 

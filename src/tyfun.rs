@@ -1,15 +1,15 @@
-// User-defined type-level functions: the glue between the parser's `Type::Match`,
-// the pure reducer in `tynorm.rs`, and the typechecker's `Ty`.
-//
-//   type Tuple (n : Nat) a : Type = match
-//       Nat:Zero, _   -> Unit end
-//       Nat:Succ k, a -> a * Tuple k a end
-//   end end
-//
-// The function table is thread-local, like the optimizer's other whole-program state, so
-// that `Subst::apply` (which has no access to the checker) can reduce saturated
-// applications as soon as their arguments are known. Everything is bounded: fuel and
-// depth come from `tynorm::Reducer`, and recursive definitions must be structural.
+//! User-defined type-level functions: the glue between the parser's `Type::Match`,
+//! the pure reducer in `tynorm.rs`, and the typechecker's `Ty`.
+//!
+//!   type Tuple (n : Nat) a : Type = match
+//!       Nat:Zero, _   -> Unit end
+//!       Nat:Succ k, a -> a * Tuple k a end
+//!   end end
+//!
+//! The function table is thread-local, like the optimizer's other whole-program state, so
+//! that `Subst::apply` (which has no access to the checker) can reduce saturated
+//! applications as soon as their arguments are known. Everything is bounded: fuel and
+//! depth come from `tynorm::Reducer`, and recursive definitions must be structural.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -150,7 +150,7 @@ impl Cx<'_> {
 	}
 }
 
-/// Validate and register `type name p1 .. pn = match ... end end`.
+/// Validate and register `type name p1 .. pn = @ ? .. ? .. ; ;`.
 pub fn register(
 	name: &str,
 	arity: usize,

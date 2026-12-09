@@ -1,12 +1,12 @@
-// int semantics for values at compile time. used by:
-//   - the optimizer's constant folder (`optimize.rs::fold_intrinsic`)
-//   - the compile-time evaluator (`consteval.rs`, when it lands)
-//   - conversion of values into type-level numbers
-//
-// runtime defines:
-//   - 32 bit 2's comp. wrapping arithmetic
-//   - euclidean div/mod
-// anything disagreeing is a bug
+//! int semantics for values at compile time. used by:
+//!   - the optimizer's constant folder (`optimize.rs::fold_intrinsic`)
+//!   - the compile-time evaluator (`consteval.rs`, when it lands)
+//!   - conversion of values into type-level numbers
+//!
+//! runtime defines:
+//!   - 32 bit 2's comp. wrapping arithmetic
+//!   - euclidean div/mod
+//! anything disagreeing is a bug
 
 #![allow(dead_code)]
 

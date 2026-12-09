@@ -1,11 +1,8 @@
-module Main is
+module Main |=
 
-let factorial
-    : Int -> Int
-    = fn n -> cond (lse n 1) 1 (mul n < factorial < pred n) end
-end
+let factorial : Int -> Int
+    = @n -> cond (lse n 1) 1 (mul n < factorial < pred n);
+;
 
-let main
-    : IO Unit
-    = println < factorial 10
-end
+let main : IO Unit
+    = println < factorial 10;

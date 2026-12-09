@@ -1,6 +1,4 @@
-module Main is
+module Main |=
 
-let main
-    : IO Unit
-    = println "Hello, Iota!"
-end
+let main : IO Unit
+    = println "Hello, Iota!";

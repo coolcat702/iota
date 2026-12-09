@@ -1,18 +1,18 @@
-// Totality checking for proofs
-//
-// A function whose result is a *proof type* is a proof: it must terminate, or it could "prove"
-// anything. A proof type is a GADT with a constructor whose result repeats an index
-// (`Refl : Equal n n`), the shape of an equality. A proof function is accepted when
-//
-//   * it has a body (no `undefined`), and
-//   * every self-call passes, at one fixed argument position, a variable that the enclosing
-//     case bound *inside a constructor pattern* of that same column (a structural subterm).
-//
-// Exhaustiveness is already required of every `match` by the type checker, and pruned cases
-// of an indexed type trap, so they cannot be reached with a well-typed argument.
-// Functions with an erased `(0 n : T)` binder in their signature are held to the same rule.
-// Mutual recursion between checked functions is rejected: only self-recursion is analysed,
-// so a cycle through two functions could not be justified.
+//! Totality checking for proofs
+//!
+//! A function whose result is a *proof type* is a proof: it must terminate, or it could "prove"
+//! anything. A proof type is a GADT with a constructor whose result repeats an index
+//! (`Refl : Equal n n`), the shape of an equality. A proof function is accepted when
+//!
+//!   * it has a body (no `_`), and
+//!   * every self-call passes, at one fixed argument position, a variable that the enclosing
+//!     case bound *inside a constructor pattern* of that same column (a structural subterm).
+//!
+//! Exhaustiveness is already required of every `@ ?` by the type checker, and pruned cases
+//! of an indexed type trap, so they cannot be reached with a well-typed argument.
+//! Functions with an erased `(0 n : T)` binder in their signature are held to the same rule.
+//! Mutual recursion between checked functions is rejected: only self-recursion is analysed,
+//! so a cycle through two functions could not be justified.
 
 use std::collections::{HashMap, HashSet};
 
@@ -104,6 +104,7 @@ fn collect_graph(
 
 fn names_in(e: &Expr, out: &mut HashSet<String>) {
 	match e {
+		Expr::Hole | Expr::Type(_) => {}
 		Expr::Qualified(q) => {
 			if let Some(n) = q.0.last() {
 				out.insert(n.clone());
@@ -168,7 +169,7 @@ fn check_binding(b: &Binding, proofs: &HashSet<String>, out: &mut Vec<Diagnostic
 				},
 				Some(b.name.span),
 			)
-			.with_help("a proof cannot be `undefined`: it would prove anything"),
+			.with_help("a proof cannot be `_`: it would prove anything"),
 		);
 		return;
 	};
@@ -215,7 +216,7 @@ fn check_binding(b: &Binding, proofs: &HashSet<String>, out: &mut Vec<Diagnostic
 			}
 		}
 		other => {
-			// not a plain `match`: a self-reference cannot be justified
+			// not a plain `@ ?`: a self-reference cannot be justified
 			let mut found = Vec::new();
 			find_calls_expr(name, other, &mut found);
 			if let Some(c) = found.first() {
@@ -225,7 +226,7 @@ fn check_binding(b: &Binding, proofs: &HashSet<String>, out: &mut Vec<Diagnostic
 						Some(c.span),
 					)
 					.with_help(
-						"write the proof as a `match` and recurse on a subterm of an argument",
+						"write the proof as a `@ ?` and recurse on a subterm of an argument",
 					),
 				);
 			}

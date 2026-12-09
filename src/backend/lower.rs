@@ -1,10 +1,10 @@
-// lower specced IR to MIR
-//   - map Iota types to runtime types (`MTy`). data types are interned for each
-//     instantiation (`List Int` and `List Float` are different `DataDef`s), `IO a`
-//     becomes the closure type `Unit -> a`, anonymous sum becomes a two-ctor data type;
-//   - turn curried application of known globals into saturated `Call`s or explicit
-//     partial apps (`MakePap`)
-//   - intrinsic externs (arithmetic, strings, IO, sums) as small MIR functions
+//! lower specced IR to MIR
+//!   - map Iota types to runtime types (`MTy`). data types are interned for each
+//!     instantiation (`List Int` and `List Float` are different `DataDef`s), `IO a`
+//!     becomes the closure type `Unit -> a`, anonymous sum becomes a two-ctor data type;
+//!   - turn curried application of known globals into saturated `Call`s or explicit
+//!     partial apps (`MakePap`)
+//!   - intrinsic externs (arithmetic, strings, IO, sums) as small MIR functions
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -367,10 +367,10 @@ impl<'a> L<'a> {
 		};
 		use Intrinsic::*;
 		let body = match op {
-			IAdd | ISub | IMul | IDiv | IMod | IEq | INeq | IGr | IGre | ILs | ILse | FAdd
-			| FSub | FMul | FDiv | FEq | FNeq | FGr | FGre | FLs | FLse | ShowInt | ShowFloat
-			| FloatRepr | IAnd | IOr | IXor | IShl | IShr | ISar | CharOrd | CharChr | IToF
-			| FToI => ret_r(
+			IAdd | ISub | NSub | IMul | IDiv | IMod | IEq | INeq | IGr | IGre | ILs | ILse
+			| FAdd | FSub | FMul | FDiv | FEq | FNeq | FGr | FGre | FLs | FLse | ShowInt
+			| ShowFloat | FloatRepr | IAnd | IOr | IXor | IShl | IShr | ISar | CharOrd
+			| CharChr | IToF | FToI => ret_r(
 				ret.clone(),
 				MValue::Prim(op, (0..params.len()).map(a).collect()),
 			),

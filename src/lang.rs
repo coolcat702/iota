@@ -1,8 +1,8 @@
-// everything the compiler knows *by name* about the prelude
-//
-// everything read from the lang manifest in 2 tables:
-//   [lang]         roles the compiler must be able to find (entry point, list and bool types + constructors, IO type, &c)
-//   [intrinsics]   the prelude bindings the backend implements itself (math, comparisons, &c)
+//! everything the compiler knows *by name* about the prelude
+//!
+//! everything read from the lang manifest in 2 tables:
+//!   [lang]         roles the compiler must be able to find (entry point, list and bool types + constructors, IO type, &c)
+//!   [intrinsics]   the prelude bindings the backend implements itself (math, comparisons, &c)
 
 use std::collections::HashMap;
 
@@ -61,7 +61,7 @@ macro_rules! intrinsics {
 }
 
 intrinsics! {
-	IAdd = "iadd", ISub = "isub", IMul = "imul", IDiv = "idiv", IMod = "imod",
+	IAdd = "iadd", ISub = "isub", NSub = "nsub", IMul = "imul", IDiv = "idiv", IMod = "imod",
 	IEq = "ieq", INeq = "ineq", IGr = "igr", IGre = "igre", ILs = "ils", ILse = "ilse",
 	FAdd = "fadd", FSub = "fsub", FMul = "fmul", FDiv = "fdiv",
 	FEq = "feq", FNeq = "fneq", FGr = "fgr", FGre = "fgre", FLs = "fls", FLse = "flse",
@@ -81,16 +81,32 @@ impl Intrinsic {
 		matches!(
 			self,
 			IAdd | ISub
-				| IAnd | IOr | IXor
-				| IShl | IShr
-				| ISar | CharOrd
-				| CharChr | IToF
-				| IMul | IEq | INeq
-				| IGr | IGre | ILs
-				| ILse | FAdd
-				| FSub | FMul
-				| FDiv | FEq | FNeq
-				| FGr | FGre | FLs
+				| NSub
+				| IAnd
+				| IOr
+				| IXor
+				| IShl
+				| IShr
+				| ISar
+				| CharOrd
+				| CharChr
+				| IToF
+				| IMul
+				| IEq
+				| INeq
+				| IGr
+				| IGre
+				| ILs
+				| ILse
+				| FAdd
+				| FSub
+				| FMul
+				| FDiv
+				| FEq
+				| FNeq
+				| FGr
+				| FGre
+				| FLs
 				| FLse
 		)
 	}

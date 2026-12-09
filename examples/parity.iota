@@ -1,21 +1,15 @@
-module Main is
+module Main |=
 
-let main
-    : IO Unit
+let main : IO Unit
     = println "Enter a number:" > then
-    < getln > bind fn num ->
-        println < output num
-    end
-with output
-    : String -> String
+    < getln > bind @num ->
+        println < output num;
+& output : String -> String
     = fork concat (flip concat " is ") parity
-with parity
-    : String -> String
-    = fn s -> cond (even (parse_or_default s)) "Even" "Odd" end
-with even
-    : Int -> Bool
+& parity : String -> String
+    = @s -> cond (even (parse_or_default s)) "Even" "Odd";
+& even : Int -> Bool
     = eq 0 ~ flip mod 2
-with parse_or_default (a : Parseable, Default)
-    : String -> a
+& parse_or_default (a : Parseable, Default) : String -> a
     = or_else default ~ parse
-end
+;

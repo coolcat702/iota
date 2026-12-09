@@ -1,4 +1,4 @@
-// typed ANF IR + lowering pass from type-checked AST
+//! typed ANF IR + lowering pass from type-checked AST
 
 use im::HashMap as ImHashMap;
 use std::collections::{HashMap, HashSet};
@@ -48,8 +48,8 @@ pub enum Value {
 	Unwrap(Atom),
 	/// A string literal (a `List Char`).
 	Str(String),
-	/// Abort the program with this message when evaluated (`undefined`, or a
-	/// non-exhaustive `match`). Never removed or duplicated by the optimizer.
+	/// Abort the program with this message when evaluated (`_`, or a
+	/// non-exhaustive `@ ?`). Never removed or duplicated by the optimizer.
 	Fail(String),
 }
 
@@ -63,7 +63,7 @@ pub enum Side {
 #[derive(Debug, Clone)]
 pub enum Expr {
 	Let(Name, Ty, Value, Box<Expr>),
-	/// Dispatch on a scrutinee's shape. Compiled from `match`.
+	/// Dispatch on a scrutinee's shape. Compiled from `@ ?`.
 	Case(Atom, Vec<Arm>),
 	Halt(Atom),
 }
@@ -98,7 +98,7 @@ pub struct Function {
 	pub span: Span,
 }
 
-/// A binding whose value is `undefined` in source — implemented by the
+/// A binding whose value is `_` in source — implemented by the
 /// backend/runtime. `arity` is the number of nested `->`s in its type.
 #[derive(Debug, Clone)]
 pub struct Extern {
@@ -790,7 +790,7 @@ impl<'l> Lowerer<'l> {
 				binds.push((
 					x.clone(),
 					ty.clone(),
-					Value::Fail("evaluated `undefined`".to_string()),
+					Value::Fail("evaluated `_`".to_string()),
 				));
 				Atom::Var(x)
 			}
@@ -847,7 +847,7 @@ impl<'l> Lowerer<'l> {
 				let (ptys, ret_ty) = peel_fn(ty, arity);
 				if ptys.len() < arity {
 					self.err(
-						"internal error: a `match` has more patterns than its type has parameters",
+						"internal error: a `@ ?` has more patterns than its type has parameters",
 					);
 					return Atom::Lit(Literal::Int(0));
 				}
@@ -1325,7 +1325,7 @@ impl<'l> Lowerer<'l> {
 }
 
 /// Lower every top-level binding (already flattened by the typechecker,
-/// prelude first) into typed ANF. Bindings whose value is `undefined` become
+/// prelude first) into typed ANF. Bindings whose value is `_` become
 /// `Extern`s (tagged with the intrinsic the lang manifest maps them to);
 /// everything else becomes a `Function`. Class-method references stay
 /// `Atom::Method` for the specializer; the returned `Overloads` is what it

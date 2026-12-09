@@ -1,19 +1,19 @@
-// Linear quantity 1
-//
-// `(1 x : T) -> U` is an ordinary function type whose argument must be used *exactly once*:
-// never dropped, never duped.
-// check every binding w/ a linear parameter, over a usage count {0, 1, many}:
-//   - a variable counts once where it is mentioned; applications and pairs add counts
-//   - the cases of a `match` must agree (a branch that drops it is an error)
-//   - a mention inside a lambda counts as `many` (the closure may run any number of times,
-//     captures are counted at creation)
-//   - a linear variable may be passed only to a data constructor or to a parameter that the
-//     callee's own signature declares linear, otherwise the callee could copy or drop it;
-//   - every variable bound by a pattern in a linear column is linear too, and `_` there
-//     would drop the value.
-//
-// Not covered: aliasing through `with`-clauses and class methods, and linear values stored in
-// pairs and handed on as a whole to an unrestricted parameter.
+//! Linear quantity 1
+//!
+//! `(1 x : T) -> U` is an ordinary function type whose argument must be used *exactly once*:
+//! never dropped, never duped.
+//! check every binding w/ a linear parameter, over a usage count {0, 1, many}:
+//!   - a variable counts once where it is mentioned; applications and pairs add counts
+//!   - the cases of a `@ ?` must agree (a branch that drops it is an error)
+//!   - a mention inside a lambda counts as `many` (the closure may run any number of times,
+//!     captures are counted at creation)
+//!   - a linear variable may be passed only to a data constructor or to a parameter that the
+//!     callee's own signature declares linear, otherwise the callee could copy or drop it;
+//!   - every variable bound by a pattern in a linear column is linear too, and `_` there
+//!     would drop the value.
+//!
+//! Not covered: aliasing through `&`-clauses and class methods, and linear values stored in
+//! pairs and handed on as a whole to an unrestricted parameter.
 
 use std::collections::HashMap;
 
@@ -160,7 +160,7 @@ fn check_binding(
 	flags_override: Option<Vec<bool>>,
 	out: &mut Vec<Diagnostic>,
 ) {
-	// local (`with`) definitions are bindings of their own
+	// local (`&`) definitions are bindings of their own
 	for w in &b.with_clauses {
 		check_binding(&w.item, sigs, None, out);
 	}
@@ -232,7 +232,7 @@ fn check_binding(
 
 const LINEAR_HELP: &str = "a `(1 x : T)` argument must be used exactly once: not dropped, not duplicated, and only passed to a constructor or to another linear parameter";
 
-/// A `with`-definition is a local function: a linear variable it mentions would be used once
+/// A `&`-definition is a local function: a linear variable it mentions would be used once
 /// per call of that function, which can be any number of times.
 fn capture_by_with(v: &str, b: &Binding, errors: &mut Vec<(String, Span)>) {
 	for w in &b.with_clauses {
@@ -241,7 +241,7 @@ fn capture_by_with(v: &str, b: &Binding, errors: &mut Vec<(String, Span)>) {
 		{
 			errors.push((
 				format!(
-					"the linear variable `{}` is captured by a `with` definition, which may run more than once",
+					"the linear variable `{}` is captured by a `&` definition, which may run more than once",
 					v
 				),
 				w.span,
@@ -253,7 +253,7 @@ fn capture_by_with(v: &str, b: &Binding, errors: &mut Vec<(String, Span)>) {
 fn mentions(v: &str, e: &Expr) -> bool {
 	match e {
 		Expr::Qualified(q) => q.0.len() == 1 && q.0[0] == v,
-		Expr::Literal(_) => false,
+		Expr::Literal(_) | Expr::Hole | Expr::Type(_) => false,
 		Expr::App(f, a) | Expr::Product(f, a) => mentions(v, &f.item) || mentions(v, &a.item),
 		Expr::Fn(y, body) => y.item != v && mentions(v, &body.item),
 		Expr::Match(cases) => cases
@@ -363,6 +363,7 @@ impl Cx<'_> {
 
 	fn count(&mut self, v: &str, e: &Spanned<Expr>) -> Count {
 		match &e.item {
+			Expr::Hole | Expr::Type(_) => Count::Zero,
 			Expr::Qualified(q) => {
 				if q.0.len() == 1 && q.0[0] == v {
 					Count::One
@@ -431,7 +432,7 @@ impl Cx<'_> {
 						} else {
 							self.errors.push((
 								format!(
-									"the linear variable `{}` is used in some branches of a `match` but not in others",
+									"the linear variable `{}` is used in some branches of a `@ ?` but not in others",
 									v
 								),
 								e.span,

@@ -1,17 +1,17 @@
-// Type-level computation
-//
-// This module is independent of `typechecker::Ty`: it works on a small term language (`Tm`)
-// and the typechecker converts to and from it.
-//   - `Poly`      polynomial normal form for type-level naturals. Atoms are type variables
-//                 or stuck terms, all assumed >= 0. Ring identities hold by construction:
-//                 `Add n m ~ Add m n`, `Mul n m ~ Mul m n`, `Add n 0 ~ n`.
-//   - `solve`     one-unknown equations (`Add n 1 ~ 4` gives `n = 3`).
-//   - `apart`     sound (but incomplete) impossibility test used for exhaustiveness pruning.
-//   - `Reducer`   closed, ordered clauses (closed type families) with fuel, a depth bound and
-//                 a memo table.
-//   - `check_terminates`  structural-recursion check for user type functions.
-//
-// Everything here is pure and bounded: term counts, steps and depth all have caps.
+//! Type-level computation
+//!
+//! This module is independent of `typechecker::Ty`: it works on a small term language (`Tm`)
+//! and the typechecker converts to and from it.
+//!   - `Poly`      polynomial normal form for type-level naturals. Atoms are type variables
+//!                 or stuck terms, all assumed >= 0. Ring identities hold by construction:
+//!                 `Add n m ~ Add m n`, `Mul n m ~ Mul m n`, `Add n 0 ~ n`.
+//!   - `solve`     one-unknown equations (`Add n 1 ~ 4` gives `n = 3`).
+//!   - `apart`     sound (but incomplete) impossibility test used for exhaustiveness pruning.
+//!   - `Reducer`   closed, ordered clauses (closed type families) with fuel, a depth bound and
+//!                 a memo table.
+//!   - `check_terminates`  structural-recursion check for user type functions.
+//!
+//! Everything here is pure and bounded: term counts, steps and depth all have caps.
 
 #![allow(dead_code)]
 

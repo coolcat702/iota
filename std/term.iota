@@ -1,9 +1,9 @@
-module Term is
+module Term |=
 
 # The terminal: keypresses without waiting for Enter, the window size, and resize events.
 # (Colors and cursor movement are in the Ansi module.)
 #
-#     import file std/term.iota
+#     import std/term.iota
 #
 #     # echo keys until q is pressed (or the input closes: `Eof` repeats forever)
 #     let loop : IO Unit
@@ -22,133 +22,146 @@ module Term is
 
 let prim_is_tty
     : Int -> IO Int
-    = undefined
-end
+    = _
+;
 
 let prim_raw
     : Int -> IO Int
-    = undefined
-end
+    = _
+;
 
 let prim_key
     : Int -> IO Int
-    = undefined
-end
+    = _
+;
 
 let prim_cols
     : IO Int
-    = undefined
-end
+    = _
+;
 
 let prim_rows
     : IO Int
-    = undefined
-end
+    = _
+;
 
 let prim_resized
     : IO Int
-    = undefined
-end
+    = _
+;
 
 # ---- is there a terminal? ----
-
+export stdin_is_tty
 let stdin_is_tty
     : IO Bool
     = map (eq 1) (prim_is_tty 0)
-end
+;
 
+export stdout_is_tty
 let stdout_is_tty
     : IO Bool
     = map (eq 1) (prim_is_tty 1)
-end
+;
 
+export stderr_is_tty
 let stderr_is_tty
     : IO Bool
     = map (eq 1) (prim_is_tty 2)
-end
+;
 
 # ---- size ----
 
 # The width in columns. Falls back to $COLUMNS, then 80, when there is no terminal.
+export cols
 let cols
     : IO Int
     = prim_cols
-end
+;
 
+export rows
 let rows
     : IO Int
     = prim_rows
-end
+;
 
 # (columns, rows)
+export size
 let size
     : IO (Int * Int)
     = bind (flip map prim_rows ~ pair) prim_cols
-end
+;
 
 # True if the window was resized since the last time this (or `read_key`) reported it.
+export resized
 let resized
     : IO Bool
     = map (eq 1) prim_resized
-end
+;
 
 # ---- raw mode ----
 
 # Turns raw mode on or off. False if the input is not a terminal.
+export set_raw
 let set_raw
     : Bool -> IO Bool
-    = fn on -> map (eq 0) (prim_raw < cond on 1 0) end
-end
+    = @ on -> map (eq 0) (prim_raw < cond on 1 0) ;
+;
 
 # Runs an action with raw mode on, then restores the terminal.
+export with_raw_mode
 let with_raw_mode a
     : IO a -> IO a
-    = fn action ->
+    = @ action ->
         set_raw Bool:True
-      > bind < fn on -> action
-      > bind < fn result -> set_raw Bool:False
-      > bind < fn off -> return result end
-    end end end
-end
+      > bind < @ on -> action
+      > bind < @ result -> set_raw Bool:False
+      > bind < @ off -> return result ;
+    ; ; ;
+;
 
 # ---- keys ----
 
+export Key
 type Key = Ch Char + Ctrl Char + FKey Int + Enter + Tab + Backspace + Escape + ArrowUp + ArrowDown + ArrowLeft + ArrowRight + Home + End + Insert + Delete + PageUp + PageDown + Resize + Timeout + Eof
-end
+;
 
 # `Ch c` is a typed character (including non-ASCII ones); `Ctrl c` is Ctrl held with a
 # letter (`Ctrl 'c'` is Ctrl-C); `FKey 5` is F5. `Resize` means the window changed size
 # (ask `size`); `Timeout` that nothing was pressed in time; `Eof` that the input ended.
 
 # Waits for a key.
+export read_key
 let read_key
     : IO Key
     = map key_of_code (prim_key -1)
-end
+;
 
 # Waits at most this many milliseconds; `Timeout` if nothing was pressed.
+export read_key_timeout
 let read_key_timeout
     : Int -> IO Key
     = map key_of_code ~ prim_key
-end
+;
 
 # The key that is waiting, if any, without blocking.
+export poll_key
 let poll_key
     : IO (Maybe Key)
-    = map (fn k -> cond (eq (key_name k) "Timeout") Maybe:Nil (Maybe:Val k) end) (read_key_timeout 0)
-end
+    = map (@ k -> cond (eq (key_name k) "Timeout") Maybe:Nil (Maybe:Val k) ;) (read_key_timeout 0)
+;
 
+export key_of_code
 let key_of_code
     : Int -> Key
-    = fn c -> cond (ls c 0)
+    = @ c -> cond (ls c 0)
         (cond (eq c -1) Key:Timeout Key:Eof)
         (cond (gre c 1114112) (special (sub c 1114112)) (plain c))
-    end
-end
+    ;
+;
 
 let plain
     : Int -> Key
-    = fn c ->
+    = @ c ->
         cond (or (eq c 13) (eq c 10)) Key:Enter
       < cond (eq c 9) Key:Tab
       < cond (or (eq c 127) (eq c 8)) Key:Backspace
@@ -156,67 +169,68 @@ let plain
       < cond (and (gre c 1) (lse c 26))
         (Key:Ctrl (chr (add c 96)))
         (Key:Ch (chr c))
-    end
-end
+    ;
+;
 
 let special
     : Int -> Key
-    = match
-        1   -> Key:ArrowUp end
-        2   -> Key:ArrowDown end
-        3   -> Key:ArrowRight end
-        4   -> Key:ArrowLeft end
-        5   -> Key:Home end
-        6   -> Key:End end
-        7   -> Key:Insert end
-        8   -> Key:Delete end
-        9   -> Key:PageUp end
-        10  -> Key:PageDown end
-        255 -> Key:Resize end
-        n   -> Key:FKey (add (sub n 16) 1) end
-    end
-end
+    = @
+        ? 1   -> Key:ArrowUp
+        ? 2   -> Key:ArrowDown
+        ? 3   -> Key:ArrowRight
+        ? 4   -> Key:ArrowLeft
+        ? 5   -> Key:Home
+        ? 6   -> Key:End
+        ? 7   -> Key:Insert
+        ? 8   -> Key:Delete
+        ? 9   -> Key:PageUp
+        ? 10  -> Key:PageDown
+        ? 255 -> Key:Resize
+        ? n   -> Key:FKey (add (sub n 16) 1)
+    ;
+;
 
+export key_name
 let key_name
     : Key -> String
-    = match
-        Key:Ch c       -> append "Ch " [c] end
-        Key:Ctrl c     -> append "Ctrl-" [c] end
-        Key:FKey n     -> append "F" (show n) end
-        Key:Enter      -> "Enter" end
-        Key:Tab        -> "Tab" end
-        Key:Backspace  -> "Backspace" end
-        Key:Escape     -> "Escape" end
-        Key:ArrowUp    -> "Up" end
-        Key:ArrowDown  -> "Down" end
-        Key:ArrowLeft  -> "Left" end
-        Key:ArrowRight -> "Right" end
-        Key:Home       -> "Home" end
-        Key:End        -> "End" end
-        Key:Insert     -> "Insert" end
-        Key:Delete     -> "Delete" end
-        Key:PageUp     -> "PageUp" end
-        Key:PageDown   -> "PageDown" end
-        Key:Resize     -> "Resize" end
-        Key:Timeout    -> "Timeout" end
-        Key:Eof        -> "Eof" end
-    end
-end
+    = @
+        ? Key:Ch c       -> append "Ch " [c]
+        ? Key:Ctrl c     -> append "Ctrl-" [c]
+        ? Key:FKey n     -> append "F" (show n)
+        ? Key:Enter      -> "Enter"
+        ? Key:Tab        -> "Tab"
+        ? Key:Backspace  -> "Backspace"
+        ? Key:Escape     -> "Escape"
+        ? Key:ArrowUp    -> "Up"
+        ? Key:ArrowDown  -> "Down"
+        ? Key:ArrowLeft  -> "Left"
+        ? Key:ArrowRight -> "Right"
+        ? Key:Home       -> "Home"
+        ? Key:End        -> "End"
+        ? Key:Insert     -> "Insert"
+        ? Key:Delete     -> "Delete"
+        ? Key:PageUp     -> "PageUp"
+        ? Key:PageDown   -> "PageDown"
+        ? Key:Resize     -> "Resize"
+        ? Key:Timeout    -> "Timeout"
+        ? Key:Eof        -> "Eof"
+    ;
+;
 
-instance Eqable Key is
+instance Eqable Key |=
     let eq
         : Key -> Key -> Bool
         = over eq Term:key_name
-    end
+    ;
     let neq
         : Key -> Key -> Bool
         = over neq Term:key_name
-    end
-end
+    ;
+;
 
-instance Showable Key is
+instance Showable Key |=
     let show
         : Key -> String
         = Term:key_name
-    end
-end
+    ;
+;

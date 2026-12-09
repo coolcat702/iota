@@ -1,125 +1,142 @@
-module Fs is
+module Fs |=
 
 # Directories, metadata and file management. (Reading and writing file contents is in the
 # Prelude: `read_file`, `write_file`, `append_file`, `file_exists`, `is_file`, `is_dir`.)
 #
-#     import file std/fs.iota
+#     import std/fs.iota
 #
 # Every fallible operation is an `IO (Either IOError a)`. Chain them with `io_and_then`.
 # Paths are plain strings; see the Path module for taking them apart and joining them.
 
-import file std/str.iota
-import file std/search.iota
-import file std/path.iota
-import file std/sort.iota
+import std/str.iota
+import std/search.iota
+import std/path.iota
+import std/sort.iota
 
 # The names (not full paths) in a directory, sorted. "." and ".." are not included.
+export list_dir
 let list_dir
     : String -> IO (Either IOError (List String))
     = map ((either_map < Sort:sort ~ split_nuls) ~ io_decode) ~ prim_fs_list
-end
+;
 
 # Like `list_dir`, but each entry joined onto the directory: `list_dir_paths "src"` gives
 # ["src/a.iota", "src/b.iota"].
+export list_dir_paths
 let list_dir_paths
     : String -> IO (Either IOError (List String))
-    = fn path -> map (either_map < map < Path:join path) (list_dir path) end
-end
+    = @ path -> map (either_map < map < Path:join path) (list_dir path) ;
+;
 
 # Creates one directory; its parent must exist.
+export create_dir
 let create_dir
     : String -> IO (Either IOError Unit)
     = map io_decode_unit ~ prim_fs_mkdir
-end
+;
 
 # Creates a directory and any missing parents; succeeds if it already exists.
+export create_dir_all
 let create_dir_all
     : String -> IO (Either IOError Unit)
-    = fn path ->
+    = @ path ->
         cond (Fs:is_top path)
             (return < Either:Right unit)
             (bind (Fs:create_unless_dir path) (is_dir path))
-    end
-end
+    ;
+;
 
+export is_top
 let is_top
     : String -> Bool
-    = fn path -> or (Str:is_empty path) (or (eq path ".") (eq path "/")) end
-end
+    = @ path -> or (Str:is_empty path) (or (eq path ".") (eq path "/")) ;
+;
 
+export create_unless_dir
 let create_unless_dir
     : String -> Bool -> IO (Either IOError Unit)
-    = fn path, exists ->
+    = @ path, exists ->
         cond exists
             (return < Either:Right unit)
-            (io_and_then (fn u -> create_dir path end) (create_dir_all < Path:dirname path))
-      end
-end
+            (io_and_then (@ u -> create_dir path ;) (create_dir_all < Path:dirname path))
+      ;
+;
 
 # Deletes a file (or an empty directory).
+export remove
 let remove
     : String -> IO (Either IOError Unit)
     = map io_decode_unit ~ prim_fs_remove
-end
+;
 
+export rename
 let rename
     : String -> String -> IO (Either IOError Unit)
     = comp2 (map io_decode_unit) prim_fs_rename
-end
+;
 
 # Copies the bytes of a file (any kind of content, not just text).
+export copy_file
 let copy_file
     : String -> String -> IO (Either IOError Unit)
     = flip < fork2 io_and_then write_file_bytes read_file_bytes
-end
+;
 
+export current_dir
 let current_dir
     : IO (Either IOError String)
     = map io_decode prim_fs_cwd
-end
+;
 
+export set_current_dir
 let set_current_dir
     : String -> IO (Either IOError Unit)
     = map io_decode_unit ~ prim_fs_chdir
-end
+;
 
 # The absolute path with symlinks resolved; the path must exist.
+export canonicalize
 let canonicalize
     : String -> IO (Either IOError String)
     = map io_decode ~ prim_fs_realpath
-end
+;
 
 # ---- metadata ----
 
 # (kind, size in bytes, modification time in seconds since 1970); kind is 1 for a file,
 # 2 for a directory and 3 for anything else.
+export stat_fields
 let stat_fields
     : String -> IO (Either IOError (List Float))
     = map < ((either_map < (map < or_else 0.0 ~ parse) ~ Str:words) ~ io_decode) ~ prim_fs_stat
-end
+;
 
 # The size of a file in bytes (clamped to the largest Int).
+export file_size
 let file_size
     : String -> IO (Either IOError Int)
     = (map < either_map < float_to_int ~ Search:nth_or 1 0.0) ~ stat_fields
-end
+;
 
 # The last modification time, in seconds since 1970.
+export modified_time
 let modified_time
     : String -> IO (Either IOError Float)
     = map < either_map < Search:nth_or 2 0.0 ~ stat_fields
-end
+;
 
 # ---- whole files as lines ----
 
 # The lines of a file ("\n" or "\r\n" endings; a final line break adds no empty line).
+export read_lines
 let read_lines
     : String -> IO (Either IOError (List String))
     = map (either_map Str:lines) ~ read_file
-end
+;
 
 # Writes the lines, each followed by "\n".
+export write_lines
 let write_lines
     : String -> List String -> IO (Either IOError Unit)
-    = fn path, ls -> write_file path (Str:unlines ls) end
-end
+    = @ path, ls -> write_file path (Str:unlines ls) ;
+;

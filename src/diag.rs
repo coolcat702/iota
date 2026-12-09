@@ -1,4 +1,4 @@
-// diagnostic type used everywhere
+//! diagnostic type used everywhere
 
 use crate::parser::Span;
 

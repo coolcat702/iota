@@ -66,45 +66,43 @@ binary (override with `--prelude`, `--lang`). Diagnostics are rendered with
 Define a variable using `let`:
 
 ```iota
-let x : Int = 20
-end
+let x : Int = 20;
 ```
 
 ## Functions
 
-Define a function using the type `T -> U`. A function value is defined with `fn x -> M end`.
+Define a function using the type `T -> U`. A function value is defined with `@x -> M;`.
 
 ```iota
 # let f = λx.M
 let f
     : Int -> Int
-    = fn x -> mul 2 x end
-end
+    =@ x -> mul 2 x;
+;
 ```
 
-A function of several arguments lists its parameters separated by commas; `fn x, y -> M end` is
-shorthand for the nested `fn x -> fn y -> M end end` (that is, λx.λy.M).
+A function of several arguments lists its parameters separated by commas; `@x, y -> M;` is
+shorthand for the nested `@x -> @y -> M;;` (that is, λx.λy.M).
 
 ```iota
 let add3
     : Int -> Int -> Int -> Int
-    = fn a, b, c -> add a (add b c) end
-end
+    = @a, b, c -> add a (add b c);
+;
 ```
 
 ## Pattern Matching
 
-You can use pattern matching with a `match` expression:
+You can use pattern matching with a `@ ?` expression:
 
 ```iota
-match
-    pat1 -> expr1 end
-    pat2 -> expr2 end
+@ ? pat1 -> expr1
+  ? pat2 -> expr2
     ...
-end (expr)
+; (expr)
 ```
 
-A `match` expression finds the first pattern that matches the values it is applied to.
+A `@ ?` expression finds the first pattern that matches the values it is applied to.
 Then, it applies the matching expression to those values.
 
 A `_` in a match pattern matches anything and discards it.
@@ -112,43 +110,42 @@ A `_` in a match pattern matches anything and discards it.
 ```iota
 let safe_div
     : Float -> Float -> Float
-    = match
-        _, 0.0 -> 0.0     end
-        x, y   -> div x y end
-    end
-end
+    = @ ? _, 0.0 -> 0.0
+        ? x, y   -> div x y
+    ;
+;
 ```
 
 ## With Clauses
 
-Define a scoped helper function using `with`:
+Define a scoped helper function using `&`:
 
 ```iota
 let filter_evens
     : List Int -> List Int
     = filter even
-with even
+& even
     : Int -> Bool
     = eq 0 ~ flip mod 2
-end
+;
 ```
 
-You can use multiple `with` clauses:
+You can use multiple `&` clauses:
 
 ```iota
 let collatz
     : Int -> Int
     = fork (cond even) half next
-with even
+& even
     : Int -> Bool
     = eq 0 ~ flip mod 2
-with half
+& half
     : Int -> Int
     = flip div 2
-with next
+& next
     : Int -> Int
     = add 1 ~ mul 3
-end
+;
 ```
 
 ## Composition Operators
@@ -160,8 +157,8 @@ Iota has three composition operators. In order of precedence, from tightest to l
      - Binds just below function application: `f x ~ g y = (f x) ~ (g y)`.
      - Right-associative: `f ~ g ~ h = f ~ (g ~ h)`.
      - Unlike `<` it produces a function, so it can be passed around: `map (add 1 ~ mul 2) xs`.
-     - The operands are optional. `f ~` is `comp f` (that is, `fn g -> f ~ g end`),
-       `~ g` is `flip comp g` (that is, `fn f -> f ~ g end`), and a bare `~` is `comp`.
+     - The operands are optional. `f ~` is `comp f` (that is, `@ g -> f ~ g ;`),
+       `~ g` is `flip comp g` (that is, `@ f -> f ~ g ;`), and a bare `~` is `comp`.
 - `<`: Forward Apply
      - `f < g x = f (g x)`
      - You can think of the argument "flowing" with the arrow into the function.
@@ -173,7 +170,7 @@ Iota has three composition operators. In order of precedence, from tightest to l
 
 The pair constructor `*` (`a * b = pair a b`) sits between `~` and `<`, is right-associative
 (`a * b * c = a * (b * c)`), and takes optional operands in the same way as `~`:
-`a *` is `pair a`, `* b` is `flip pair b` (`fn a -> a * b end`), and a bare `*`, usually
+`a *` is `pair a`, `* b` is `flip pair b` (`@ a -> a * b ;`), and a bare `*`, usually
 written `(*)`, is `pair`.
 
 A chain may be missing its first operand or its last one, but not both, unless it has no operands
@@ -227,12 +224,12 @@ a -> b: Function from 'a' to 'b'
 (a * b): algebraic product type including a and b (also constructed with 'pair a b', deconstructed with 'fst' or 'rst')
 
 Other types are defined in the prelude. These include:
-type List a = Nil + Cons (a * List a) end
-type String = List Char end
-type Maybe a = Val a + Nil end
-type Either a b = Left a + Right b end
-type Bool = False + True end
-type Nat = Zero + Succ Nat end
+type List a = Nil + Cons (a * List a);
+type String = List Char;
+type Maybe a = Val a + Nil;
+type Either a b = Left a + Right b;
+type Bool = False + True;
+type Nat = Zero + Succ Nat;
 ```
 
 ## Algebraic Types
@@ -240,8 +237,7 @@ type Nat = Zero + Succ Nat end
 Use `*` and `+` to define algebraic types.
 
 ```iota
-type List a = Nil + Cons (a * List a)
-end
+type List a = Nil + Cons (a * List a);
 ```
 
 To instantiate this type:
@@ -256,7 +252,7 @@ let xs
             )
         )
     )
-end
+;
 # [1, 2, 3, 4]
 ```
 
@@ -292,16 +288,15 @@ Since strings are just lists of chars, string literals with `""` are just syntax
 
 ## Conditionals
 
-Conditionals can be done using `match`, or using `cond`:
+Conditionals can be done using `@ ?`, or using `cond`:
 
 ```
 let cond a
     : Bool -> a -> a -> a
-    = match
-        Bool:True  -> const      end
-        Bool:False -> flip const end
-    end
-end
+    = @ ? Bool:True  -> const
+        ? Bool:False -> flip const
+    ;
+;
 # Only the branch `c` selects is ever evaluated (arguments are lazy), so it is safe to
 # recurse in a branch; `and` and `or` short-circuit the same way.
 ```
@@ -311,42 +306,49 @@ end
 You can define a type class using `class` for polymorphic behavior. Bindings inside the class are assumed to be undefined.
 
 ```iota
-# 'is' and 'end' denote the start and end of blocks
-class Showable a is
+# `|=` and `;` start and end a block
+class Showable a |=
     let show
         : a -> String
-    end
-end
+    ;
+;
 ```
 
 Implement a type class using `instance`.
 
 ```iota
-instance Showable String is
+instance Showable String |=
     let show
         : String -> String
         = id
-    end
-end
+    ;
+;
 ```
+
+A class is compiled to a record of its methods, and a constraint `(a : Showable)` to a hidden
+dictionary argument. The compiler specializes dictionaries away: a call at a known type
+becomes a direct call of the instance's method. Instances are global and coherent, chosen by
+matching the most specific head first (`Showable String` before `Showable (List a)`); an
+instance is not chosen while the type still has unknowns it would have to decide. An
+instance's context is inferred from the constraints its methods put on its type variables.
 
 ### Type Constraints
 
 When using generics, you can ensure that a type implements a class using type constraints.
 
 ```iota
-class MyAddable a is
+class MyAddable a |=
     let class_add
         : a -> a -> a
-    end
-end
+    ;
+;
 
 # type constraints are a universal qualifier, "for all types a such that a implements MyAddable, this is the type."
 # ∀a. MyAddable a => a -> a -> a
 let my_add (a : MyAddable)
     : a -> a -> a
     = class_add
-end
+;
 ```
 
 You can also use multiple type constraints:
@@ -356,7 +358,7 @@ You can also use multiple type constraints:
 let concat_non_strs (a : Showable) (b : Showable)
     : a -> b -> String
     = over concat show
-end
+;
 ```
 
 A binder can also carry a kind instead of a class: `(a : Type)`, `(f : Type -> Type)`, or a promoted
@@ -376,162 +378,113 @@ Functor, Monad,
 Default
 ```
 
+> Programs are checked and compiled by the dependently typed core. `iota --legacy file.iota`
+> runs the older Hindley-Milner pipeline instead (it has no universes, indexed families
+> or proofs, and is kept for comparison and because I'm lazy).
+
 ## Dependent Types
 
-Types can depend on type-level numbers and Bools. All of it is checked at compile time and
-erased before code generation: a `Vec 3 Int` and a `Vec 4 Int` have the same runtime layout,
-so nothing here costs anything at runtime.
+Types are ordinary terms: they can be passed to functions, computed, and mixed freely with
+values (`Vec (add n m) a`, `let T : Type = Int -> Int`). Everything about types is checked
+at compile time and erased before code generation: a `Vec 3 Int` and a `Vec 4 Int` have the
+same runtime layout.
 
-### Kinds
+### Universes
 
-Every type has a kind: `Type`, a promoted data type such as `Nat` or `Bool`, or an arrow
-between kinds. Kinds are inferred; write one when you need to.
-
-```
-type Vec (n : Nat) a = ...        # Vec : Nat -> Type -> Type
-type Tuple (n : Nat) a : Type = match ... end end
-```
-
-Applying a type to the wrong kind (`Vec Int a`, `Maybe Maybe`) is a kind error.
-`IOTA_KIND_WARN=1` turns kind errors into warnings.
-
-### Type-level numbers and Bools
-
-A non-negative literal is a type: `Vec 3 Int`. `Add`, `Mul`, `Sub` and `Nat:Succ` compute on
-them, `Ls` / `Lse` compare them and give `Bool:True` / `Bool:False`. Ring laws hold
-automatically (`Add n m` is `Add m n`); an equation the compiler cannot decide is an error
-(`cannot prove the type-level equality`).
+`Type` has a hierarchy: `Type 0 : Type 1 : Type 2 ...` (there is no `Type : Type`). Every
+top-level definition is universe-polymorphic: a `Type` written without a level is a level
+variable, the compiler solves the constraints to the least solution, and levels left free in
+a signature become the definition's level parameters. Error messages hide them.
 
 ```
-let append_vec a n m
-    : Vec n a -> Vec m a -> Vec (Add n m) a
+let twice : Type -> Type = @ t -> (t * t) ;;
+let two_ints : twice Int = (1 * 2) ;
 ```
 
-Type-level numbers are unsigned (`Vec +3 a` is an error) and can be as large as a `u64`.
-Value-level `Int` literals must fit in 32 bits; a longer one is a compile error.
+### Numbers
 
-### Type-level functions
+`Nat` is an arbitrary-precision natural number at compile time and a machine word at run time
+(a constant that does not fit is a compile error). In a type a number is a `Nat`; in a term a
+number literal is an `Int`, unless a `Nat` is expected. `Nat:add`, `Nat:mul`, `Nat:sub`,
+`Nat:div` and `Nat:mod` compute on constants, and the ring laws of `+` and `*` need no proof:
+`Equal Nat (Nat:add a b) (Nat:add b a)` is proved by `Equal:Refl`.
 
-A closed `match` over types defines a function on them. Recursion must be structural, and
-`--type-fuel N` bounds the work per application (default 10000).
+### Indexed data
 
-```
-type Tuple (n : Nat) a : Type = match
-    Nat:Zero, _     -> Unit end
-    Nat:Succ k, a   -> a * Tuple k a end
-end end
-
-let pair : Tuple 2 Int = (1 * (2 * unit)) end
-```
-
-### Indexed data (GADTs)
-
-A constructor may say what it produces: `Ctor payload : Result`. Matching it teaches the
-checker the index inside that branch, impossible cases need no arm, and a branch may refine
-a runtime type parameter too.
+A data type's header positions are _parameters_ or _indices_, decided by whether every
+constructor result repeats them unchanged.
 
 ```
-type Vec (n : Nat) a =
-    Nil                 : Vec 0 a
-  + Cons (a * Vec n a)  : Vec (Nat:Succ n) a
-end
+type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a
+;
 
-let head a : (0 n : Nat) -> Vec (Nat:Succ n) a -> a =     # only `Cons` is possible
-    match Vec:Cons (x * _) -> x end end
-end
+let append a n m : Vec n a -> Vec m a -> Vec (Nat:add n m) a = @
+    ? Vec:Nil, ys                -> ys ;
+    ? Vec:Cons (x * xs), ys      -> Vec:Cons (x * append xs ys) ;
+; ;
 
-type Expr a =                                              # a typed evaluator
-    IntE Int                          : Expr Int
-  + BoolE Bool                        : Expr Bool
-  + AddE (Expr Int * Expr Int)        : Expr Int
-  + IfE (Expr Bool * (Expr a * Expr a)) : Expr a
-end
+let head a n : Vec (Nat:Succ n) a -> a = @
+    ? Vec:Cons (x * _) -> x ;          # `Nil` is impossible here, so it needs no clause
+; ;
 ```
 
-### Quantities and dependent arrows
+Type parameters stay implicit (`a`, `n`, `m` above) and are inferred by unification.
+`(n : Nat) -> T` takes a real `Nat` value; `(0 n : Nat) -> T` is erased, and callers do not
+pass it. `(n : Nat) * T` is a dependent pair; `(0 n : Nat) * T` erases the first component.
 
-`(0 n : Nat) -> T` is erased: callers do not pass `n`; unification infers it.
-`(n : Nat) -> T` takes the number at run time as a _singleton_ `SNat n` (`SZ`, `SS`), so the
-function can match on it. A constant argument is turned into the numeral for you:
+### Pattern matching on indexed families
 
-```
-let replicate a : (n : Nat) -> a -> Vec n a = match
-    SNat:SZ, _      -> Vec:Nil end
-    SNat:SS k, x    -> Vec:Cons (x * replicate k x) end
-end end
+A `@?` match is checked for completeness:
 
-let size : Int = mul 2 2 end                 # a compile-time constant
-let v : Vec 4 Int = replicate size 7 end     # also `replicate 4 7`, `replicate (add 1 3) 7`
-```
+- patterns may be nested and mix constructors, pairs `(p * q)`, sums `(p +)`/`(+ p)`, lists,
+  strings, and numeric, `Char` and `Float` literals (literals need a catch-all);
+- matching refines the types in the branch, so `Vec:Cons` forces the index to be a successor;
+- a case the types rule out can be left out; `_` as a clause's right-hand side declares a
+  case impossible (rejected if it is possible);
+- a missing case, a constructor of the wrong type, a wrong arity, a repeated variable and a
+  clause that can never match are errors. When an index equation cannot be decided the error
+  asks you to generalise the index.
 
-Constants are `Int` literals, `add`/`sub`/`mul`/`div`/`mod` of constants, and top-level
-`let k : Int = <constant>`, evaluated with the same arithmetic as the run-time. For a number
-you only know as an `SNat n`, use `snat_succ`, `snat_add`, `snat_to_int`. `(b : Bool) -> T`
-works the same way with `SBool` (`STrue`, `SFalse`).
-
-At run time an `SNat n` is just an `Int`, so a constant argument can be as large as an `Int`
-(`count 1000000 0`) and costs nothing to build.
-
-Constructors of a plain data type can be used in types too (`Color:Red`), and type functions
-can compute over them. A dependent binder `(c : Color) -> T` needs a singleton type `SColor`
-declared next to it, like `SNat` for `Nat`.
-
-### Dependent pairs
-
-`(n : Nat) * T` is a value together with its hidden index: build and match it with the usual
-pair syntax. `(0 n : Nat) * T` erases the first component.
-
-```
-let from_list a : List a -> (n : Nat) * Vec n a = match
-    []                  -> (SNat:SZ * Vec:Nil) end
-    List:Cons (x * xs)  -> cons_sig x (from_list xs) end
-end end
-
-let three : (n : Nat) * Vec n Int = (3 * Vec:Cons (1 * Vec:Cons (2 * Vec:Cons (3 * Vec:Nil)))) end
-```
-
-Matching opens an abstract index. It may be used inside the branch but cannot escape it (not
-in the result, not into an outer variable, not equated with a number): that is what keeps
-the pair sealed. A hidden _type_ (`Pack (a * (a -> Int)) : Box`) is rejected.
-
-A dependent pair is an ordinary type, so it can head a class instance:
-`instance Sized ((n : Nat) * Vec n a) is ... end`.
+When the scrutinee's type is not yet known (a `@?` passed to a higher-order function) the
+first constructor pattern fixes it.
 
 ### Proofs
 
-`Equal a b` is an ordinary type with one constructor, `Refl : Equal n n`. Matching it makes
-`a` and `b` equal inside the branch, even when one is a stuck type-function application, so
-proofs by induction work:
+`Equal a x y` is an ordinary type whose one constructor is `Equal:Refl : Equal a x x`. The
+compiler first normalises both sides; otherwise you rewrite by matching:
 
 ```
-let double_add n : SNat n -> Equal (Double n) (Add n n) = match
-    SNat:SZ     -> Equal:Refl end
-    SNat:SS k   -> step k (double_add k) end
-end end
+let sym a x y : Equal a x y -> Equal a y x = @
+    ? Equal:Refl -> Equal:Refl ;
+; ;
 ```
 
-A function whose result is a proof type, or that has an erased `(0 x : T)` binder, must be
-**total**: it needs a body, and may only recurse on a structural subterm of one fixed
-argument. Mutual recursion between such functions is rejected.
+Matching on `Refl` makes `x` and `y` equal inside the branch. `e using lemma, ...` supplies
+equations as rewrite rules for one expression. Proofs and erased arguments are deleted before
+code generation.
 
-### Linear arguments
+### Totality
 
-`(1 h : Handle) -> T` is an ordinary function type whose argument must be used exactly once:
-not dropped (`_`), not duplicated, not captured by a closure, used in every branch of a
-`match`, and passed only to a constructor or to another linear parameter.
+A function whose result is a proof type, or that has an erased `(0 x : T)` binder over
+something other than a type, must be **total**: every recursive call must pass a structural
+subterm of one fixed argument. Other functions may loop; type-level evaluation is bounded
+by fuel.
 
-This also holds inside `with` helpers, instance methods and class methods. For linear `IO`,
-use `lreturn` and `lbind`, whose continuation takes its argument linearly.
+### Quantities and linear arguments
+
+A `0` binder may not be used at run time. A `(1 h : Handle) -> T` binder must be used
+exactly once on every path (not dropped, not duplicated, not captured by a closure); this
+is also checked on the source by the linear checker. For linear `IO` use `lreturn` and `lbind`.
 
 ```
 lreturn : (1 x : a) -> IO a
 lbind   : ((1 x : a) -> IO b) -> IO a -> IO b
 ```
 
-### Error recovery
+### Mutual recursion
 
-An unsound type never becomes undefined behaviour: a case the types rule out is pruned from
-the match and traps cleanly (`non-exhaustive pattern match`) if it were ever reached.
+Top-level definitions may refer to each other in any order; a cycle is elaborated as a group
+(the members have monomorphic universe levels).
 
 ## Ranges
 
@@ -542,17 +495,17 @@ lazy, `from` is a genuinely infinite list; only the part that is looked at is ev
 let range (a : Successable, Orderable)
     : a -> a -> List a
     = comp to from
-end
+;
 
 let from (a : Successable)
     : a -> List a
     = List:Cons ~ ap pair (from ~ succ)
-end
+;
 
 let to (a : Orderable)
     : List a -> a -> List a
     = flip < take_while ~ gr
-end
+;
 ```
 
 ## Modules and Imports
@@ -565,65 +518,65 @@ src/
 └── math.iota
 ```
 
-In `math.iota`, you can export a function using `export`.
+In `math.iota`, you can export a function using `export` (everything not exported is private, see below).
 
 ```iota
-module Math is
+module Math |=
 
 export my_add
 let my_add
     : Int -> Int -> Int
     = add
-end
+;
 ```
 
-The `module Math is` declaration at the top of the file indicates that this entire file defines the math module.
-There is no closing `end`; the module body continues to the end of the file.
-If `end` is used, you must declare another `module` before defining anything else.
+The `module Math |=` declaration at the top of the file indicates that this entire file defines the math module.
+There is no closing `;`; the module body continues to the end of the file.
+If `;` is used, you must declare another `module` before defining anything else.
 
 ```iota
-module Math is
+module Math |=
     export my_add
     let my_add
         : Int -> Int -> Int
         = add
-    end
-end
+    ;
+;
 
-module Constants is
+module Constants |=
     export pi
     let pi
         : Float
         = 3.14159
-    end
-end
+    ;
+;
 ```
 
 In `main.iota`, you can use `my_add` by importing the math.iota file.
 
 ```iota
-module Main is
+module Main |=
 
-import file math.iota
+import math.iota
 
 let x
     : Int
     = Math:my_add 2 2
-end
+;
 ```
 
 To avoid having to qualify paths, you can use `as` to locally rename things.
 
 ```iota
-module Main is
+module Main |=
 
-import file math.iota
+import math.iota
 import Math:my_add as my_add
 
 let x
     : Int
     = my_add 2 2
-end
+;
 ```
 
 `import m:x as n` introduces a local alias `n` for `m:x`, replacing it in the current module.
@@ -641,9 +594,9 @@ src/
 `mod.iota` can re-export anything from modules it imports.
 
 ```iota
-module Utils is
+module Utils |=
 
-import file math.iota
+import math.iota
 import Math:my_add as my_add
 export my_add
 ```
@@ -653,34 +606,76 @@ Now, anything that imports the `utils` can use `utils:my_add`.
 You can also export a whole module.
 
 ```iota
-module Utils is
+module Utils |=
 
-import file math.iota
+import math.iota
 export Math
 ```
 
 ```iota
-module Main is
+module Main |=
 
-import file utils/mod.iota
+import utils/mod.iota
 
 let x
     : Int
     = Utils:Math:my_add 2 2
-end
+;
 ```
 
-You can also use `unqualified` to import everything into the current namespace:
+### Exports and privacy
+
+Everything a module defines is **private** unless the module says `export name`. `export` is a
+standalone statement, usually written just above the definition it exports:
+
+```iota
+module Shapes |=
+
+export Shape
+type Shape = Circle Int + Square Int
+;
+
+export area
+let area
+    : Shape -> Int
+    = @?
+        Shape:Circle r -> mul 3 (mul r r) ;
+        Shape:Square s -> mul s s ;
+    ;
+;
+
+let helper            # private: only `Shapes` itself can use it
+    : Int -> Int
+    = add 1
+;
+```
+
+- Values, types and classes each need their own `export`.
+- A type's constructors are exported with the type, and a class's methods with the class.
+  (`export Shape` above exports `Shape:Circle` and `Shape:Square` too.)
+- Instances are global and need no export.
+- A module always sees its own private names, and so do its instance bodies. Inside an
+  instance, refer to a module helper as `Module:name`.
+- `export` of a name the module does not define is an error. A module may re-export an
+  alias (`import Math:my_add as my_add` then `export my_add`) or a whole imported module
+  (`export Math`).
+- Using a private name from another module is an error that names the module:
+  `` `Str:drop_last_empty` is private to module `Str` ``. The same holds for the Prelude: a
+  Prelude name that is not exported cannot be used.
+
+The Prelude and the `std` modules export their documented API.
+
+You can also use `import *` to import everything into the current namespace:
 
 ```
-module Main is
+module Main |=
 
-import unqualified utils/mod.iota
+import * utils/mod.iota
 
 let x
     : Int
     = Math:my_add 2 2
-end
+;
 ```
 
 This is generally not recommended for general imports, only for things like preludes.
@@ -692,10 +687,10 @@ In iota, you can handle errors using the `Either` and `Maybe` types.
 ```iota
 # Right is typically the expected value, and Left is an error.
 type Either a b = Left a + Right b
-end
+;
 
 type Maybe a = Val a + Nil
-end
+;
 ```
 
 You can use match statements or other methods to safely handle errors.
@@ -704,36 +699,36 @@ There are methods to convert an `Either` into an `Maybe` and vice versa.
 ```iota
 let get_right a b
     : Either a b -> Maybe b
-    = match
-        Either:Right x -> Maybe:Val x end
-        Either:Left _  -> Maybe:Nil   end
-    end
-end
+    = @?
+        Either:Right x -> Maybe:Val x ;
+        Either:Left _  -> Maybe:Nil   ;
+    ;
+;
 
 let map_nil a b
     : a -> Maybe b -> Either a b
-    = match
-        _, Maybe:Val x -> Either:Right x end
-        d, Maybe:Nil   -> Either:Left d  end
-    end
-end
+    = @?
+        _, Maybe:Val x -> Either:Right x ;
+        d, Maybe:Nil   -> Either:Left d  ;
+    ;
+;
 ```
 
 ## Monads
 
-A monad is a way to handle computations that involve some sort of context.
-In iota, monads are defined by this type class:
+A monad in x is a monoid in the category of endofunctors in x. What's the problem?
+In Iota, monads are defined by this type class:
 
 ```iota
-class Monad m is
+class Monad m |=
     let return a
         : a -> m a
-    end
+    ;
 
     let bind a b
         : (a -> m b) -> m a -> m b
-    end
-end
+    ;
+;
 ```
 
 Here is an example with `Maybe`, which implements the monad class.
@@ -742,28 +737,28 @@ Here is an example with `Maybe`, which implements the monad class.
 let half
     : Int -> Maybe Int
     = fork even (Maybe:Val ~ flip div 2) (const Maybe:Nil)
-with even
+& even
     : Int -> Bool
     = eq 0 ~ flip mod 2
-end
+;
 # halves the value if it is even, otherwise returns 'Nil'
 
 let res1
     : Maybe Int
     = return 20 > bind half > bind half
-end
+;
 # The value gets passed through 'half' twice and we get 'Val 5'
 
 let res2
     : Maybe Int
     = return 21 > bind half > bind half
-end
+;
 # the first call of half fails and returns 'Nil' which is propagated. The second 'half' is never evaluated.
 
 let res3
     : Maybe Int
     = return 22 > bind half > bind half
-end
+;
 # the first call succeeds and returns 'Val 11' but the second fails, returning 'Nil'.
 ```
 
@@ -789,11 +784,11 @@ program runs the ones that `main` is made of. Chain them with `bind` and `then` 
 ```iota
 let main
     : List String -> IO Int
-    = fn argv ->
+    = @ argv ->
         println (concat "got " (concat (show (len argv)) " arguments")) > then
         (return (len argv))
-    end
-end
+    ;
+;
 ```
 
 The arguments exclude the program name. `iota prog.iota --run -- a b` passes `a` and `b`; a compiled
@@ -822,8 +817,8 @@ Failures are a `Left` holding an `IOError`: `NotFound`, `PermissionDenied`, `Alr
 ```iota
 let copy
     : String -> String -> IO (Either IOError Unit)
-    = fn from, to -> io_and_then (fn text -> write_file to text end) (read_file from) end
-end
+    = @ from, to -> io_and_then (@ text -> write_file to text ;) (read_file from) ;
+;
 ```
 
 `io_and_then f action` runs `f` on the success value of `action` and stops at the first error.
@@ -858,10 +853,10 @@ The library lives in `std/` and is embedded in the compiler. Import what you nee
 loaded otherwise:
 
 ```iota
-import file std/str.iota
-import file std/hashmap.iota
+import std/str.iota
+import std/hashmap.iota
 
-let main : IO Unit = println (Str:to_upper "hello") end
+let main : IO Unit = println (Str:to_upper "hello") ;
 ```
 
 A module's functions are called `Module:name` (or `import Module:name as name`). Types, classes and
@@ -887,16 +882,16 @@ path takes precedence over the embedded one.
 ### Hash maps and sets
 
 ```iota
-import file std/hashmap.iota
+import std/hashmap.iota
 
 let ages
     : HashMap String Int
     = HashMap:from_list [("ann" * 31), ("bob" * 27)]
-end
+;
 
 # HashMap:get "ann" ages              -> Val 31
 # HashMap:insert "cy" 40 ages         -> a new map; `ages` is unchanged
-# HashMap:fold (fn n, k, v -> add n v end) 0 ages
+# HashMap:fold (@ n, k, v -> add n v ;) 0 ages
 ```
 
 Both are persistent: an update returns a new structure sharing almost everything with the old one,
@@ -906,7 +901,7 @@ deterministic but not specified.
 ### JSON
 
 ```iota
-import file std/json.iota
+import std/json.iota
 
 # Json:parse "{\"a\": [1, 2.5, null]}"
 #   -> Right (JObj [("a", JArr [JNum 1, JNum 2.5, JNull])])
@@ -922,19 +917,19 @@ back exactly.
 ### The terminal
 
 ```iota
-import file std/term.iota
-import file std/ansi.iota
+import std/term.iota
+import std/ansi.iota
 
 let loop
     : IO Unit
-    = bind (fn k ->
+    = bind (@ k ->
         cond (or (eq k (Key:Ch 'q')) (eq k Key:Eof))
             (println "bye")
             (println (Ansi:green (show k)) > then loop)
-      end) Term:read_key
-end
+      ;) Term:read_key
+;
 
-let main : IO Unit = Term:with_raw_mode loop end
+let main : IO Unit = Term:with_raw_mode loop ;
 ```
 
 Always stop on `Eof` too: once the input is closed `read_key` keeps answering `Eof`.
@@ -961,7 +956,7 @@ so interactive programs can be tested with `printf 'jjq' | ./prog`.
   qualified by their type: `Json:JNull`, `Key:Enter`.
 - A zero-parameter `type T = C x` is an alias for `C x`, so a distinct, matchable type needs at
   least two alternatives (`type Gen = G Int + GNever`) or a type parameter.
-- Import paths may contain `/`: `import file std/str.iota`, `import file utils/math.iota`.
+- Import paths may contain `/`: `import std/str.iota`, `import utils/math.iota`.
 
 ## Examples
 
