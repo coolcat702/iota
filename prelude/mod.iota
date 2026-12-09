@@ -239,6 +239,11 @@ let rst a b
     ;
 ;
 
+export on_pair
+let on_pair a b c
+    : (a -> b -> c) -> (a * b) -> c
+    = @? f, (x * y) -> f x y;
+;
 # ============================================================
 
 # Boolean Helpers
