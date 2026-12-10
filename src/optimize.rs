@@ -23,10 +23,13 @@ type FactMap = im::HashMap<String, Fact>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OptimizeMode {
+	#[value(alias = "0")]
 	Off,
 	// folding, copy propagation, CSE, DCE, known-case
+	#[value(alias = "1")]
 	Standard,
 	// standard + whole-program inlining, partial eval of calls to top-level known fns
+	#[value(alias = "2")]
 	Aggressive,
 }
 
