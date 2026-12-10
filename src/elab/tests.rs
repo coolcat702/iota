@@ -1772,3 +1772,125 @@ mod quantities {
 		});
 	}
 }
+
+mod and_patterns {
+	use super::*;
+
+	const VEC: &str =
+		"type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a\n;\n";
+
+	const OPT: &str = "type Opt a = Val a + Nil\n;\n";
+
+	fn m(body: &str) -> String {
+		format!("module Main |=\n{body}")
+	}
+
+	#[test]
+	fn a_value_is_bound_whole_and_destructured() {
+		run(|| {
+			ok(&m(
+				"let f\n    : (Nat * Nat) -> ((Nat * Nat) * Nat)\n    = @ ? whole $ (a * b) -> (whole * a) ;\n;\n",
+			));
+		});
+	}
+
+	#[test]
+	fn any_number_of_patterns_can_share_a_value() {
+		run(|| {
+			ok(&m(
+				"let f\n    : ((Nat * Nat) * Nat) -> Nat\n    = @ ? all $ (p * _) $ ((a * b) * c) -> a ;\n;\n",
+			));
+		});
+	}
+
+	#[test]
+	fn conjuncts_are_merged_so_exhaustiveness_still_holds() {
+		run(|| {
+			ok(&m(&format!(
+				"{OPT}let f\n    : Opt Nat -> Opt Nat\n    = @ ? m $ Opt:Val _ -> m\n        ? m $ Opt:Nil -> m\n    ;\n;\n"
+			)));
+			fails(
+				&m(&format!(
+					"{OPT}let f\n    : Opt Nat -> Nat\n    = @ ? m $ Opt:Val x -> x ;\n;\n"
+				)),
+				"not covered",
+			);
+		});
+	}
+
+	#[test]
+	fn conjuncts_are_intersected_not_just_concatenated() {
+		run(|| {
+			// `Cons (h * _) $ Cons (_ * Cons (_ * _))` only matches lists of length >= 2,
+			// so a later arm for the remaining non-empty lists is still reachable
+			ok(&m(
+				"type List a = Nil + Cons (a * List a)\n;\nlet f\n    : List Nat -> Nat\n    = @ ? List:Nil -> 0\n        ? List:Cons (h * _) $ List:Cons (_ * List:Cons (_ * _)) -> h\n        ? List:Cons (_ * _) -> 1\n    ;\n;\n",
+			));
+			// ... while `Cons (h * _) $ Cons (_ * rest)` matches every non-empty list
+			fails(
+				&m(
+					"type List a = Nil + Cons (a * List a)\n;\nlet f\n    : List Nat -> Nat\n    = @ ? List:Nil -> 0\n        ? List:Cons (h * _) $ List:Cons (_ * rest) -> h\n        ? List:Cons (_ * _) -> 1\n    ;\n;\n",
+				),
+				"can never match",
+			);
+		});
+	}
+
+	#[test]
+	fn conjuncts_that_cannot_hold_together_are_rejected() {
+		run(|| {
+			fails(
+				&m(&format!(
+					"{OPT}let f\n    : Opt Nat -> Nat\n    = @ ? Opt:Val _ $ Opt:Nil -> 0\n        ? _ -> 1\n    ;\n;\n"
+				)),
+				"can never apply",
+			);
+			fails(
+				&m("let f\n    : Nat -> Nat\n    = @ ? 1 $ 2 -> 0\n        ? _ -> 1\n    ;\n;\n"),
+				"can never apply",
+			);
+		});
+	}
+
+	#[test]
+	fn a_variable_may_not_be_bound_by_two_conjuncts() {
+		run(|| {
+			fails(
+				&m("let f\n    : (Nat * Nat) -> Nat\n    = @ ? x $ (x * y) -> y ;\n;\n"),
+				"bound twice",
+			);
+		});
+	}
+
+	#[test]
+	fn a_conjunct_must_fit_the_type_of_the_value() {
+		run(|| {
+			fails(
+				&m("let f\n    : Nat -> Nat\n    = @ ? n $ (a * b) -> n ;\n;\n"),
+				"cannot match a value of type",
+			);
+		});
+	}
+
+	#[test]
+	fn the_alias_keeps_the_index_of_an_indexed_family() {
+		run(|| {
+			// `v` is the very vector that was split, so it still has type `Vec (S n) a`
+			ok(&m(&format!(
+				"{VEC}let same a n\n    : Vec (Nat:Succ n) a -> Vec (Nat:Succ n) a\n    = @ ? v $ Vec:Cons (x * _) -> v ;\n;\n"
+			)));
+			ok(&m(&format!(
+				"{VEC}let hd a n\n    : Vec (Nat:Succ n) a -> a\n    = @ ? v $ Vec:Cons (x * _) -> x ;\n;\n"
+			)));
+		});
+	}
+
+	#[test]
+	fn works_in_several_columns() {
+		run(|| {
+			ok(&m(
+				"let f\n    : Nat -> Nat -> Nat\n    = @ ? n $ 0, m -> m\n        ? n, m $ 1 -> n\n        ? _, _ -> 0\n    ;\n;\n",
+			));
+		});
+	}
+}

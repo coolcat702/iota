@@ -158,6 +158,8 @@ enum Token {
 	Question,
 	#[token("&")]
 	Amp,
+	#[token("$")]
+	Dollar,
 	#[token("@")]
 	At,
 	#[token("|=")]
@@ -238,6 +240,7 @@ impl fmt::Display for Token {
 			Token::Export => write!(f, "Keyword 'export'"),
 			Token::Question => write!(f, "Symbol '?'"),
 			Token::Amp => write!(f, "Symbol '&'"),
+			Token::Dollar => write!(f, "Symbol '$'"),
 			Token::At => write!(f, "Symbol '@'"),
 			Token::Models => write!(f, "Symbol '|='"),
 			Token::Colon => write!(f, "Symbol ':'"),
@@ -425,6 +428,7 @@ pub enum Pattern {
 	Product(Box<Spanned<Pattern>>, Box<Spanned<Pattern>>),
 	Left(Box<Spanned<Pattern>>),
 	Right(Box<Spanned<Pattern>>),
+	And(Vec<Spanned<Pattern>>),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1660,6 +1664,28 @@ impl Parser {
 
 	fn parse_pattern(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Pattern>> {
 		self.debug_print("parse pattern");
+		let first = self.parse_pattern_atom(registry)?;
+		if !self.next_is(&Token::Dollar) {
+			return Some(first);
+		}
+		let mut parts = vec![first];
+		while self.next_is(&Token::Dollar) {
+			self.eat(registry, &Token::Dollar)?;
+			parts.push(self.parse_pattern_atom(registry)?);
+		}
+		let span = Span::new(
+			self.source_id,
+			parts[0].span.start,
+			parts.last().map_or(parts[0].span.end, |p| p.span.end),
+		);
+		Some(Spanned {
+			item: Pattern::And(parts),
+			span,
+		})
+	}
+
+	fn parse_pattern_atom(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Pattern>> {
+		self.debug_print("parse pattern atom");
 		if self.nth_is(1, &Token::Colon) {
 			let Spanned {
 				item: ctor_name,
@@ -1674,10 +1700,11 @@ impl Parser {
 						| Token::Semi
 						| Token::RParen
 						| Token::Star
-						| Token::Plus,
+						| Token::Plus
+						| Token::Dollar,
 					span: _,
 				}) => None,
-				_ => Some(self.parse_pattern(registry)?),
+				_ => Some(self.parse_pattern_atom(registry)?),
 			};
 
 			return Some(Spanned {

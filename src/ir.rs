@@ -921,9 +921,45 @@ impl<'l> Lowerer<'l> {
 	/// column of the first row. The tests for one column are emitted once, as a
 	/// single `Case`; rows are *specialised* per constructor/literal rather than
 	/// re-tested.
-	fn compile_match<'a>(&mut self, cols: Vec<Col>, mut rows: Vec<Row<'a>>, ret_ty: &Ty) -> Expr {
+	fn compile_match<'a>(
+		&mut self,
+		mut cols: Vec<Col>,
+		mut rows: Vec<Row<'a>>,
+		ret_ty: &Ty,
+	) -> Expr {
 		if rows.is_empty() {
 			return self.fail_expr(ret_ty, "non-exhaustive pattern match");
+		}
+		// `p $ q $ ..` matches one value against several patterns: give the column one copy
+		// per conjunct (all naming the same scrutinee variable) and spread each row's
+		// conjuncts over them. A row without `$` gets `_` in the extra copies.
+		let mut j = 0;
+		while j < cols.len() {
+			let k = rows
+				.iter()
+				.map(|r| match &r.pats[j] {
+					Pattern::And(ps) => ps.len(),
+					_ => 1,
+				})
+				.max()
+				.unwrap_or(1);
+			if k > 1 {
+				let dup = cols[j].clone();
+				for _ in 1..k {
+					cols.insert(j + 1, dup.clone());
+				}
+				for row in rows.iter_mut() {
+					let mut parts: Vec<Pattern> = match &row.pats[j] {
+						Pattern::And(ps) => ps.iter().map(|p| p.item.clone()).collect(),
+						p => vec![p.clone()],
+					};
+					parts.resize(k, Pattern::Hole);
+					row.pats.splice(j..=j, parts);
+				}
+				// a conjunct may itself be a `$` pattern: look at this column again
+				continue;
+			}
+			j += 1;
 		}
 		for row in rows.iter_mut() {
 			for (j, p) in row.pats.iter_mut().enumerate() {
@@ -1012,6 +1048,10 @@ impl<'l> Lowerer<'l> {
 	fn head_of(&mut self, p: &Pattern, col_ty: &Ty) -> Head {
 		match p {
 			Pattern::Hole | Pattern::Variable(_) => Head::Wild,
+			Pattern::And(_) => {
+				self.err("internal error: a `$` pattern was not expanded into columns");
+				Head::Wild
+			}
 			Pattern::Literal(Literal::Nil) => {
 				Head::Ctor(self.lang.item(LangItem::ListNil).to_string(), None)
 			}

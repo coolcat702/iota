@@ -608,6 +608,11 @@ impl Checker {
 				self.pattern(b);
 			}
 			Pattern::Left(a) | Pattern::Right(a) => self.pattern(a),
+			Pattern::And(ps) => {
+				for p in ps {
+					self.pattern(p);
+				}
+			}
 		}
 	}
 }

@@ -216,6 +216,13 @@ fn check_binding(
 						p.span,
 					));
 				}
+				if matches!(p.item, Pattern::And(_)) {
+					cx.errors.push((
+						"a linear value cannot be bound to several patterns with `$`: that would duplicate it"
+							.to_string(),
+						p.span,
+					));
+				}
 				let mut vars = Vec::new();
 				pattern_vars(&p.item, &mut vars);
 				for v in vars {
@@ -288,6 +295,11 @@ fn pattern_vars(p: &Pattern, out: &mut Vec<String>) {
 			pattern_vars(&b.item, out);
 		}
 		Pattern::Left(a) | Pattern::Right(a) => pattern_vars(&a.item, out),
+		Pattern::And(ps) => {
+			for p in ps {
+				pattern_vars(&p.item, out);
+			}
+		}
 		_ => {}
 	}
 }

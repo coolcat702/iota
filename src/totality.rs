@@ -263,6 +263,11 @@ fn collect_smaller(p: &Pattern, out: &mut HashSet<String>) {
 			collect_smaller(&b.item, out);
 		}
 		Pattern::Left(a) | Pattern::Right(a) => collect_smaller(&a.item, out),
+		Pattern::And(ps) => {
+			for p in ps {
+				collect_smaller(&p.item, out);
+			}
+		}
 		_ => {}
 	}
 }
@@ -278,6 +283,11 @@ fn all_vars(p: &Pattern, out: &mut HashSet<String>) {
 			all_vars(&b.item, out);
 		}
 		Pattern::Left(a) | Pattern::Right(a) => all_vars(&a.item, out),
+		Pattern::And(ps) => {
+			for p in ps {
+				all_vars(&p.item, out);
+			}
+		}
 		_ => {}
 	}
 }

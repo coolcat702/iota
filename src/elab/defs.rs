@@ -208,6 +208,11 @@ fn pattern_vars(p: &Spanned<crate::parser::Pattern>, out: &mut Vec<String>) {
 			pattern_vars(a, out);
 			pattern_vars(b, out);
 		}
+		Pattern::And(ps) => {
+			for p in ps {
+				pattern_vars(p, out);
+			}
+		}
 		Pattern::Hole | Pattern::Literal(_) => {}
 	}
 }

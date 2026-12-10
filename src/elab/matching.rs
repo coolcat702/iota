@@ -47,6 +47,7 @@ pub enum PK {
 	Prod(Rc<P>, Rc<P>),
 	Left(Rc<P>),
 	Right(Rc<P>),
+	And(Vec<P>),
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +93,7 @@ fn pat_from_pattern(p: &Spanned<Pattern>) -> P {
 		}
 		Pattern::Left(a) => PK::Left(Rc::new(pat_from_pattern(a))),
 		Pattern::Right(a) => PK::Right(Rc::new(pat_from_pattern(a))),
+		Pattern::And(ps) => PK::And(ps.iter().map(pat_from_pattern).collect()),
 	};
 	P { k, span }
 }
@@ -133,8 +135,83 @@ fn vars_of(p: &P, out: &mut Vec<(String, Span)>) {
 			vars_of(a, out);
 			vars_of(b, out);
 		}
+		PK::And(ps) => {
+			for q in ps {
+				vars_of(q, out);
+			}
+		}
 		_ => {}
 	}
+}
+
+/// Rewrite a `p $ q $ ..` pattern at column `col` into an ordinary one. Each variable
+/// conjunct becomes an alias of the column (pushed on `binds`), `_` is dropped, and the
+/// remaining conjuncts are intersected (`meet_pk`). Splitting the column once, rather than
+/// once per conjunct, keeps the kernel's refinement of the scrutinee variable consistent.
+fn flatten_and(p: P, col: usize, binds: &mut Vec<(String, usize)>) -> ER<P> {
+	let PK::And(ps) = p.k else {
+		return Ok(p);
+	};
+	let mut acc: Option<P> = None;
+	for q in ps {
+		let q = flatten_and(q, col, binds)?;
+		match &q.k {
+			PK::Wild => {}
+			PK::Var(n) => binds.push((n.clone(), col)),
+			_ => {
+				acc = Some(match acc {
+					None => q,
+					Some(a) => meet_pk(a, q)?,
+				})
+			}
+		}
+	}
+	Ok(acc.unwrap_or(P {
+		k: PK::Wild,
+		span: p.span,
+	}))
+}
+
+/// The intersection of two refutable patterns for the same value. The sub-patterns of the
+/// result are `And`s, flattened when their own columns are reached.
+fn meet_pk(a: P, b: P) -> ER<P> {
+	let span = a.span;
+	let and = |x: &Rc<P>, y: &Rc<P>| {
+		Rc::new(P {
+			k: PK::And(vec![(**x).clone(), (**y).clone()]),
+			span: x.span,
+		})
+	};
+	let k = match (&a.k, &b.k) {
+		(PK::Prod(a1, a2), PK::Prod(b1, b2)) => PK::Prod(and(a1, b1), and(a2, b2)),
+		(PK::Left(x), PK::Left(y)) => PK::Left(and(x, y)),
+		(PK::Right(x), PK::Right(y)) => PK::Right(and(x, y)),
+		(PK::Ctor(n, x), PK::Ctor(m, y)) if n == m => PK::Ctor(
+			n.clone(),
+			match (x, y) {
+				(Some(x), Some(y)) => Some(and(x, y)),
+				(Some(s), None) | (None, Some(s)) => Some(s.clone()),
+				(None, None) => None,
+			},
+		),
+		(PK::Int(x), PK::Int(y)) if x == y => PK::Int(*x),
+		(PK::Float(x), PK::Float(y)) if x == y => PK::Float(*x),
+		(PK::Char(x), PK::Char(y)) if x == y => PK::Char(*x),
+		(PK::Ctor(n, _), PK::Ctor(m, _)) => {
+			return eerr(
+				b.span,
+				format!("no value matches both `{n}` and `{m}`: this clause can never apply"),
+			);
+		}
+		(PK::Int(_), PK::Int(_)) | (PK::Float(_), PK::Float(_)) | (PK::Char(_), PK::Char(_)) => {
+			return eerr(
+				b.span,
+				"no value is equal to both of these literals: this clause can never apply",
+			);
+		}
+		_ => return eerr(b.span, "these patterns cannot be combined with `$`"),
+	};
+	Ok(P { k, span })
 }
 
 fn is_hole(s: S) -> bool {
@@ -362,13 +439,22 @@ impl Elab {
 		&mut self,
 		cx: &Ctx,
 		cols: &[usize],
-		rows: Vec<Row>,
+		mut rows: Vec<Row>,
 		ret: &V,
 		st: &mut MState,
 		missing: &str,
 		span: Span,
 	) -> ER<T> {
 		self.k.tick()?;
+		// settle every `$` pattern before looking at which column to split
+		for row in rows.iter_mut() {
+			for j in 0..row.pats.len() {
+				if matches!(row.pats[j].k, PK::And(_)) {
+					let p = row.pats[j].clone();
+					row.pats[j] = flatten_and(p, cols[j], &mut row.binds)?;
+				}
+			}
+		}
 		let Some(first) = rows.first() else {
 			return eerr(span, format!("missing case: {missing}"));
 		};
@@ -386,7 +472,7 @@ impl Elab {
 				let _ = col;
 				self.split_data(cx, cols, j, &rows, ret, st, &pat, span)
 			}
-			PK::Wild | PK::Var(_) => unreachable!(),
+			PK::Wild | PK::Var(_) | PK::And(_) => unreachable!(),
 		}
 	}
 

@@ -1883,6 +1883,22 @@ impl<'r> Checker<'r> {
 			// no more cols, row is covered iff some row survived
 			return matrix.is_empty().then(Vec::new);
 		};
+		// `p $ q` in the first column: intersect the conjuncts into one pattern. A row whose
+		// conjuncts cannot all match one value covers nothing, so it is dropped
+		if matrix.iter().any(|r| matches!(r[0], Pattern::And(_))) {
+			let merged: Vec<Vec<Pattern>> = matrix
+				.iter()
+				.filter_map(|row| {
+					let mut row = row.clone();
+					if let Pattern::And(ps) = &row[0] {
+						let items: Vec<Pattern> = ps.iter().map(|p| p.item.clone()).collect();
+						row[0] = meet_patterns(&items)?;
+					}
+					Some(row)
+				})
+				.collect();
+			return self.find_uncovered(&merged, col_tys, env, span);
+		}
 		let mut ty0 = self.subst.apply(ty0);
 		if let Some((payload, _)) = self.sigma_expand(&ty0) {
 			ty0 = payload;
@@ -2202,6 +2218,16 @@ impl<'r> Checker<'r> {
 
 				v1.append(&mut v2);
 				v1
+			}
+
+			// `p $ q`: the same value is checked against every conjunct, and each contributes
+			// its own bindings
+			Pattern::And(ps) => {
+				let mut vars = Vec::new();
+				for p in ps {
+					vars.extend(self.check_pattern(p, expected, env));
+				}
+				vars
 			}
 
 			Pattern::Left(p) | Pattern::Right(p) => {
@@ -2622,6 +2648,63 @@ impl fmt::Display for MatchWitness {
 	}
 }
 
+/// The intersection of patterns that match the same value (`p $ q $ ..`), as one pattern.
+/// `None` when no value matches all of them, or when this check cannot tell (it then errs
+/// toward reporting a case as uncovered, never toward hiding one).
+fn meet_patterns(ps: &[Pattern]) -> Option<Pattern> {
+	let mut acc = Pattern::Hole;
+	for p in ps {
+		acc = meet_two(acc, p.clone())?;
+	}
+	Some(acc)
+}
+
+fn meet_two(a: Pattern, b: Pattern) -> Option<Pattern> {
+	let both = |x: Spanned<Pattern>, y: Spanned<Pattern>| {
+		let span = x.span;
+		Box::new(Spanned {
+			item: Pattern::And(vec![x, y]),
+			span,
+		})
+	};
+	match (a, b) {
+		(Pattern::Hole | Pattern::Variable(_), p) | (p, Pattern::Hole | Pattern::Variable(_)) => {
+			Some(p)
+		}
+		(Pattern::And(xs), p) | (p, Pattern::And(xs)) => {
+			let items: Vec<Pattern> = xs.iter().map(|x| x.item.clone()).collect();
+			meet_two(meet_patterns(&items)?, p)
+		}
+		(Pattern::Product(a1, a2), Pattern::Product(b1, b2)) => {
+			Some(Pattern::Product(both(*a1, *b1), both(*a2, *b2)))
+		}
+		(Pattern::Left(x), Pattern::Left(y)) => Some(Pattern::Left(both(*x, *y))),
+		(Pattern::Right(x), Pattern::Right(y)) => Some(Pattern::Right(both(*x, *y))),
+		(Pattern::Constructor(q1, x), Pattern::Constructor(q2, y))
+			if q1.item.0.last() == q2.item.0.last() =>
+		{
+			Some(Pattern::Constructor(q1, both(*x, *y)))
+		}
+		(
+			Pattern::Literal(Literal::Constructor(q1)),
+			Pattern::Literal(Literal::Constructor(q2)),
+		) if q1.0.last() == q2.0.last() => Some(Pattern::Literal(Literal::Constructor(q1))),
+		(Pattern::Literal(Literal::Int(x)), Pattern::Literal(Literal::Int(y))) if x == y => {
+			Some(Pattern::Literal(Literal::Int(x)))
+		}
+		(Pattern::Literal(Literal::Float(x)), Pattern::Literal(Literal::Float(y))) if x == y => {
+			Some(Pattern::Literal(Literal::Float(x)))
+		}
+		(Pattern::Literal(Literal::Char(x)), Pattern::Literal(Literal::Char(y))) if x == y => {
+			Some(Pattern::Literal(Literal::Char(x)))
+		}
+		(Pattern::Literal(Literal::Nil), Pattern::Literal(Literal::Nil)) => {
+			Some(Pattern::Literal(Literal::Nil))
+		}
+		_ => None,
+	}
+}
+
 fn pattern_ctor_name(p: &Pattern) -> Option<&str> {
 	match p {
 		Pattern::Literal(Literal::Constructor(q)) => q.0.last().map(|s| s.as_str()),
@@ -2805,6 +2888,11 @@ fn collect_pattern_binds(p: &Pattern, out: &mut HashSet<String>) {
 		}
 		Pattern::Constructor(_, p) => collect_pattern_binds(&p.item, out),
 		Pattern::Left(p) | Pattern::Right(p) => collect_pattern_binds(&p.item, out),
+		Pattern::And(ps) => {
+			for p in ps {
+				collect_pattern_binds(&p.item, out);
+			}
+		}
 	}
 }
 
