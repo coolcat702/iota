@@ -30,8 +30,7 @@ import std/search.iota
 
 # (col, row), row 0 at the top
 export Pt
-type Pt = Int * Int
-;
+type Pt = Int * Int;
 
 export CwEnemy
 type CwEnemy =
@@ -39,118 +38,89 @@ type CwEnemy =
   + EPatroller (Int * (Int * Int))     # path num, path pos, dir +1/-1
   + ETurret (Pt * (Int * (Int * Int))) # pos, facing 0-3, period, count
   + ERunner Pt
-  + ELeaper (Pt * (Int * Pt))          # pos, count, target
-;
+  + ELeaper (Pt * (Int * Pt));         # pos, count, target
 
-type CwStatus = Playing + Won + Dead String
-;
+type CwStatus = Playing + Won + Dead String;
 
 export CwAction
-type CwAction = AWait + AMove Int + ADash Int
-;
+type CwAction = AWait + AMove Int + ADash Int;
 
 # level definition
 export CwDef
 type CwDef =
     String            # name
-  * (String           # hint
-  * (Int              # par
-  * (List String      # map
-  * (List (Int * Int) # (period, count) for each turret in reading order
-  ))))
-;
+  * String            # hint
+  * Int               # par
+  * List String       # map
+  * List (Int * Int); # (period, count) for each turret in reading order
 
 export CwLevel
 type CwLevel =
-    String                # name
-  * (String               # hint
-  * (List String          # map
-  * (Pt                   # start
-  * (List (Pt * Int)      # plates (pos, group)
-  * (List (List Pt)       # patrol paths
-  * (List (Int * CwEnemy) # enemies w/ number for acting order
-  * Int                   # par
-  ))))))
-;
+    String               # name
+  * String               # hint
+  * List String          # map
+  * Pt                   # start
+  * List (Pt * Int)      # plates (pos, group)
+  * List (List Pt)       # patrol paths
+  * List (Int * CwEnemy) # enemies w/ number for acting order
+  * Int;                 # par
 
 export CwState
 type CwState =
-    Pt                    # player
-  * (List (Int * CwEnemy) # enemies
-  * (List (Pt * Int)      # bullets (pos, dir)
-  * (Int                  # turn
-  * (Int                  # dash cooldown
-  * CwStatus              # game status
-  ))))
-;
+    Pt                   # player
+  * List (Int * CwEnemy) # enemies
+  * List (Pt * Int)      # bullets (pos, dir)
+  * Int                  # turn
+  * Int                  # dash cooldown
+  * CwStatus;            # game status
 
 # ======================================================================================
 # Small helpers
 # ======================================================================================
 
 export nth_or
-let nth_or a
-    : a -> Int -> List a -> a
-    = @
-        ? d, _, []                 -> d
+let nth_or a : a -> Int -> List a -> a
+    = @ ? d, _, []                 -> d
         ? _, 0, List:Cons (x * _)  -> x
-        ? d, i, List:Cons (_ * xs) -> nth_or d (pred i) xs
-    ;
+        ? d, i, List:Cons (_ * xs) -> nth_or d (pred i) xs;
 ;
 
 export first_of
-let first_of a
-    : a -> List a -> a
-    = @ d, xs -> nth_or d 0 xs ;
-;
+let first_of a : a -> List a -> a
+    = flip nth_or 0;
 
 # ======================================================================================
 # Directions and positions: 0 up, 1 right, 2 down, 3 left
 # ======================================================================================
 
-let dir_x
-    : Int -> Int
-    = @
-        ? 1 -> 1
+let dir_x : Int -> Int
+    = @ ? 1 -> 1
         ? 3 -> -1
-        ? _ -> 0
-    ;
+        ? _ -> 0;
 ;
 
-let dir_y
-    : Int -> Int
-    = @
-        ? 0 -> -1
+let dir_y : Int -> Int
+    = @ ? 0 -> -1
         ? 2 -> 1
-        ? _ -> 0
-    ;
+        ? _ -> 0;
 ;
 
-let add_pt
-    : Pt -> Int -> Pt
-    = @ p, d -> (add (fst p) (dir_x d) * add (rst p) (dir_y d)) ;
+let add_pt : Pt -> Int -> Pt
+    = @? (px * py), d -> (add px (dir_x d) * add py (dir_y d));
 ;
 
-let opposite
-    : Int -> Int
-    = @ d -> mod (add d 2) 4 ;
-;
+let opposite : Int -> Int
+    = flip mod 4 ~ add 2;
 
 # steps between two places counting only up/down/left/right moves
-let dist
-    : Pt -> Pt -> Int
-    = fork (fork add) (comp2 abs < over sub fst) (comp2 abs < over sub rst)
-;
+let dist : Pt -> Pt -> Int
+    = fork (fork add) (comp2 abs < over sub fst) (comp2 abs < over sub rst);
 
-let adjacent
-    : Pt -> Pt -> Bool
-    = comp2 (eq 1) dist
-;
+let adjacent : Pt -> Pt -> Bool
+    = comp2 (eq 1) dist;
 
-let before
-    : Pt -> Pt -> Bool
-    = fork (fork or) (over ls rst) (fork (fork and) (over eq rst) (over ls fst))
-;
+let before : Pt -> Pt -> Bool
+    = fork (fork or) (over ls rst) (fork (fork and) (over eq rst) (over ls fst));
 
 # ======================================================================================
 # Reading a level
@@ -468,15 +438,14 @@ let build_cells
 
 let build_final
     : CwDef -> List (Pt * Char) -> List (List Pt) -> CwLevel
-    = @ d, cells, paths -> mk_level
-        (def_name d)
-        (def_hint d)
-        (map (map ground_of) (pad_rows < def_rows d))
+    = @? (name * hint * par * rows * turs), cells, paths -> mk_level
+        name hint
+        (map (map ground_of) (pad_rows rows))
         (first_of (0 * 0) (map fst < filter (eq '@' ~ rst) cells))
         (map (fork pair fst < plate_group ~ rst) < filter ((ls -1 ~ plate_group) ~ rst) cells)
         paths
-        (make_enemies paths (def_turrets d) 0 0 cells)
-        (def_par d)
+        (make_enemies paths turs 0 0 cells)
+        par
     ;
 ;
 

@@ -133,7 +133,7 @@ let describe
     = @ n, d, dashing -> Time:monotonic
         > bind < @ t0 ->
             return (solve (Engine:build d) dashing)
-            > bind < @ result ->
+            > bind < @result ->
                 Time:monotonic
                 > bind < @ t1 -> report n d dashing result (sub t1 t0) ;
             ;
@@ -141,19 +141,15 @@ let describe
     ;
 ;
 
-let report
-    : Int -> CwDef -> Bool -> (String * Int) -> Float -> IO Bool
-    = @ n, d, dashing, result, secs ->
-        cond (is_solution (fst result))
-            (println (flatten [show n, ". ", Engine:def_name d, cond dashing "" " [no dash]", ": ", show (len (fst result)), " turns (par ", show (Engine:def_par d), cond (par_ok d dashing (len (fst result))) ")" ") PAR IS WRONG", ", ", show secs, " s  ", fst result]) > then flush > then < return < par_ok d dashing < len < fst result)
-            (println (flatten [show n, ". ", Engine:def_name d, cond dashing "" " [no dash]", ": ", cond (eq (fst result) "limit") "UNSOLVED (gave up after 200000 states)" "UNSOLVABLE", ", ", show secs, " s"]) > then flush > then (return Bool:False))
+let report : Int -> CwDef -> Bool -> (String * Int) -> Float -> IO Bool
+    = @? n, d $ (name * _ * par * _), dashing, (r * _), secs ->
+        cond (is_solution r)
+            (println (flatten [show n, ". ", name, cond dashing "" " [no dash]", ": ", show (len r), " turns (par ", show par, cond (par_ok par dashing (len r)) ")" ") PAR IS WRONG", ", ", show secs, " s  ", r]) > then flush > then < return < par_ok par dashing < len r)
+            (println (flatten [show n, ". ", name, cond dashing "" " [no dash]", ": ", cond (eq r "limit") "UNSOLVED (gave up after 200000 states)" "UNSOLVABLE", ", ", show secs, " s"]) > then flush > then (return Bool:False))
       ;
-;
-
 # a level's par must be exactly the shortest solution (only checked for the normal game)
-let par_ok
-    : CwDef -> Bool -> Int -> Bool
-    = @ d, dashing, turns -> or (not dashing) (or (eq (Engine:def_par d) 0) (eq (Engine:def_par d) turns)) ;
+& par_ok : Int -> Bool -> Int -> Bool
+    = @par, dashing, turns -> or (not dashing) (or (eq par 0) (eq par turns));
 ;
 
 let is_solution
@@ -163,27 +159,20 @@ let is_solution
 
 let nth_def
     : Int -> CwDef
-    = @ n -> Engine:nth_or (Engine:first_of ("" * ("" * (0 * ([] * []))))  Levels:all) (pred n) Levels:all ;
+    = @ n -> Engine:nth_or (Engine:first_of ("" * ("" * (0 * ([] * []))))  Levels:all) (pred n) Levels:all;
 ;
 
 let run_all
     : Int -> List CwDef -> Bool -> IO Bool
-    = @ n, defs, dashing -> @
-        ? []                 -> return Bool:True
-        ? List:Cons (d * ds) ->
-            bind (@ ok -> bind (@ rest -> return (and ok rest) ;) (run_all (succ n) ds dashing) ;) (describe n d dashing)
-
-    ; defs
-    ;
+    = @ ? _, [], _                       -> return Bool:True
+        ? n, List:Cons (d * ds), dashing ->
+            bind (@ok -> bind (return ~ and ok) (run_all (succ n) ds dashing);) (describe n d dashing);
 ;
 
 # the same level with every character that `gone` accepts turned into plain floor
-let without
-    : (Char -> Bool) -> CwDef -> CwDef
-    = @ gone, d ->
-        (Engine:def_name d * (Engine:def_hint d * (Engine:def_par d *
-            (map (map (@ c -> cond (gone c) '.' c ;)) (Engine:def_rows d) * Engine:def_turrets d))))
-    ;
+let without : (Char -> Bool) -> CwDef -> CwDef
+    = @? gone, (name * hint * par * rows * turs) ->
+    (name * hint * par * (map (map (@c -> cond (gone c) '.' c;))) rows * turs);
 ;
 
 let is_enemy_or_path
@@ -220,29 +209,26 @@ let solution_turns
 # the turns it takes (or why it can't be done)
 let effect
     : Int -> Int -> String
-    = @ base, other -> cond (ls other 0) "impossible" (show other) ;
+    = @base, other -> cond (ls other 0) "impossible" (show other);
 ;
 
-let check_level
-    : Int -> CwDef -> IO Bool
+let check_level : Int -> CwDef -> IO Bool
     = @ n, d -> check_with n d < turns_of d ;
 ;
 
-let check_with
-    : Int -> CwDef -> Int -> IO Bool
-    = @ n, d, base ->
+let check_with : Int -> CwDef -> Int -> IO Bool
+    = @? n, d $ (name * _), base ->
         println (flatten [
             Str:pad_left 2 ' ' < show n,
             ". ",
-            Str:pad_right 18 ' ' < Engine:def_name d,
+            Str:pad_right 18 ' ' < name,
             Str:pad_left 4 ' ' < cond (ls base 0) "NONE" (show base),
             " turns | without: dash ", Str:pad_right 10 ' ' < effect base < turns_of_nodash d,
             " enemies ", Str:pad_right 10 ' ' < effect base < turns_of < without is_enemy_or_path d,
             " spikes ", Str:pad_right 10 ' ' < effect base < turns_of < without is_spike d,
             " gates ", effect base < turns_of < without is_gear d]) > then
-        flush > then <
-        return < gre base 0
-    ;
+        flush > then
+      < return < gre base 0;
 ;
 
 let check_all
