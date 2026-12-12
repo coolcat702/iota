@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::ffi::Foreign;
 use crate::ir::Side;
 use crate::lang::Intrinsic;
 use crate::parser::Span;
@@ -195,6 +196,11 @@ pub struct MProgram {
 	pub entry_ret: MTy,
 	pub list: Option<ListInfo>,
 	pub bool_ty: Option<BoolInfo>,
+	/// The `extern` declarations, indexed as `Intrinsic::Foreign`; `None` if unused.
+	pub foreign: Vec<Option<Foreign>>,
+	/// For each `callback` declaration, the declaration and the function that runs the Iota
+	/// closure: its parameters are the closure and the scalars of the callback's arguments.
+	pub callbacks: Vec<(usize, String)>,
 }
 
 fn fv_atom(a: &MAtom, s: &mut BTreeSet<Name>) {

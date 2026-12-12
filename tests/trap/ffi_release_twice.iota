@@ -1,0 +1,8 @@
+# releasing a callback twice stops the program
+module Main |=
+import std/ffi.iota
+extern "iota" "callback"
+let mk : (Int32 -> IO Int32) -> IO (FunPtr (Int32 -> IO Int32)) = _;
+let id : Int32 -> IO Int32 = @ x -> return x ;;
+let go : FunPtr (Int32 -> IO Int32) -> IO Unit = @ f -> FFI:release f > then < FFI:release f ;;
+let main : IO Unit = bind go (mk id);

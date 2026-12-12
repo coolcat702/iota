@@ -1,0 +1,6 @@
+# calling a null function pointer stops the program
+module Main |=
+import std/ffi.iota
+extern "iota" "call"
+let c : FunPtr (Int32 -> IO Int32) -> Int32 -> IO Int32 = _;
+let main : IO Unit = bind (@ r -> println r ;) (c FFI:null_fun 1);

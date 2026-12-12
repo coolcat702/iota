@@ -369,6 +369,15 @@ pub struct Binding {
 	pub typ: Spanned<Type>,
 	pub value: Option<Spanned<Expr>>,
 	pub with_clauses: Vec<Spanned<Binding>>,
+	/// `extern "library" "symbol"` before the `let`; `value` is then `None`
+	pub foreign: Option<ForeignLink>,
+}
+
+/// Where a foreign declaration is implemented.
+#[derive(Serialize, Debug, Clone)]
+pub struct ForeignLink {
+	pub lib: Spanned<String>,
+	pub symbol: Spanned<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -406,6 +415,8 @@ pub struct TypeHeader {
 	pub param_kinds: Vec<Option<KindAst>>,
 	pub param_quantities: Vec<Quantity>,
 	pub result_kind: Option<KindAst>,
+	/// `extern type T;`: a type with no values, naming what a foreign pointer points to
+	pub opaque: bool,
 }
 
 #[allow(unused)]
@@ -822,6 +833,8 @@ impl Parser {
 					span: Span::new(self.source_id, start.start, binding.span.end),
 				})
 			}
+			// `extern` is only special here, where an identifier is otherwise an error
+			Some(Token::Ident(word)) if word == "extern" => self.parse_extern(registry),
 			Some(Token::TypeKw) => self.parse_type_def(registry),
 			Some(Token::Class) => self.parse_class_def(registry).map(
 				|Spanned {
@@ -856,6 +869,71 @@ impl Parser {
 				None
 			}
 		}
+	}
+
+	/// `extern "library" "symbol" let name : Type = _;` or `extern type Name;`
+	fn parse_extern(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<TopLevel>> {
+		let start = self.span_at_pos();
+		self.skip();
+		if self.next_is(&Token::TypeKw) {
+			return self.parse_opaque_type(registry, start);
+		}
+		let mut string = |p: &mut Self, what: &str| match p.peek().cloned() {
+			Some(Spanned {
+				item: Token::StringLit(s),
+				span,
+			}) => {
+				p.skip();
+				Some(Spanned { item: s, span })
+			}
+			_ => {
+				let span = p.span_at_pos();
+				p.error(
+					registry,
+					&format!("Expected the {what} name as a string: extern \"library\" \"symbol\""),
+					span,
+				);
+				None
+			}
+		};
+		let lib = string(self, "library")?;
+		let symbol = string(self, "symbol")?;
+		let mut binding = self.parse_binding(registry, false, false)?;
+		if binding.item.value.is_some() || !binding.item.with_clauses.is_empty() {
+			self.error(
+				registry,
+				"a foreign declaration has no body: write `= _;`",
+				binding.item.name.span,
+			);
+			return None;
+		}
+		binding.item.foreign = Some(ForeignLink { lib, symbol });
+		Some(Spanned {
+			item: TopLevel::Binding(binding.item),
+			span: Span::new(self.source_id, start.start, binding.span.end),
+		})
+	}
+
+	fn parse_opaque_type(
+		&mut self,
+		registry: &mut SourceRegistry,
+		start: Span,
+	) -> Option<Spanned<TopLevel>> {
+		self.eat(registry, &Token::TypeKw)?;
+		let name = self.parse_qualified(registry)?;
+		let end = self.eat(registry, &Token::Semi)?.end;
+		let body = Spanned {
+			item: Type::Unit,
+			span: name.span,
+		};
+		let header = TypeHeader {
+			opaque: true,
+			..TypeHeader::default()
+		};
+		Some(Spanned {
+			item: TopLevel::TypeDef(name, Vec::new(), body, header),
+			span: Span::new(self.source_id, start.start, end),
+		})
 	}
 
 	fn parse_module(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<TopLevel>> {
@@ -956,6 +1034,7 @@ impl Parser {
 				typ: typ,
 				value,
 				with_clauses,
+				foreign: None,
 			},
 			span: Span::new(self.source_id, start.start, end),
 		})
@@ -2563,6 +2642,29 @@ mod unified_grammar {
 		};
 		assert!(matches!(f.item, Expr::Qualified(_)) && matches!(x.item, Expr::Hole));
 		assert!(matches!(val("f _ _"), Expr::App(..)));
+	}
+
+	#[test]
+	fn extern_names_a_library_and_symbol() {
+		let b = binding("extern \"raylib\" \"CloseWindow\" let close : IO Unit = _;");
+		let link = b.foreign.expect("a foreign declaration");
+		assert_eq!(link.lib.item, "raylib");
+		assert_eq!(link.symbol.item, "CloseWindow");
+		assert!(b.value.is_none());
+	}
+
+	#[test]
+	fn extern_type_is_opaque() {
+		let p = parse_src("module T |=\nextern type File;\n");
+		let TopLevel::Module(_, body) = &p.0[0].item else {
+			panic!("no module")
+		};
+		assert!(matches!(&body[0].item, TopLevel::TypeDef(_, _, _, h) if h.opaque));
+	}
+
+	#[test]
+	fn extern_is_still_an_identifier() {
+		assert_eq!(binding("let extern : Int = 1;").name.item, "extern");
 	}
 
 	#[test]

@@ -12,6 +12,8 @@
 #                                   header requires <text> to appear in the diagnostics.
 #   tests/trap/<name>.iota          must compile, then stop at run time with an error exit
 #                                   status (1..127).
+#   tests/ffi/*.iota                `extern` declarations against tests/ffi/ffitest.c, with
+#                                   `# out:` lines as in tests/pass.
 #
 # Usage: tests/run_tests.sh [path/to/iota] [filter]
 #   filter: only run tests whose path contains this text (e.g. `matching` or `fail/types`).
@@ -87,6 +89,43 @@ for f in tests/trap/*.iota; do
 	else
 		note "$f" "exit status $code (wanted a clean error exit, 1..127)"
 	fi
+done
+
+# the C library all of tests/ffi links against; files there without `# out:` lines are modules
+ffilib=
+for f in tests/ffi/*.iota; do
+	selected "$f" || continue
+	want=$(grep '^# out:' "$f" | sed 's/^# out: \{0,1\}//')
+	[ -n "$want" ] || continue
+	if [ -z "$ffilib" ]; then
+		if ! msg=$("${IOTA_CC:-clang}" -O2 -c tests/ffi/ffitest.c -o "$OUT/ffitest.o" 2>&1 &&
+			ar rcs "$OUT/libffitest.a" "$OUT/ffitest.o" 2>&1); then
+			note tests/ffi/ffitest.c "cannot build the test library"
+			echo "$msg" | head -5 | sed 's/^/        /'
+			break
+		fi
+		ffilib=built
+	fi
+	for mode in default aggressive; do
+		exe="$OUT/ffi_$(basename "$f" .iota).$mode"
+		flags=()
+		[ "$mode" = aggressive ] && flags=(--opt-mode aggressive)
+		if ! msg=$("$IOTA" "$f" -L "$OUT" -o "$exe" ${flags[@]+"${flags[@]}"} 2>&1); then
+			note "$f [$mode]" "does not compile"
+			echo "$msg" | head -5 | sed 's/^/        /'
+			continue
+		fi
+		got=$(timeout 20 "$exe" 2>&1)
+		code=$?
+		if [ $code -ne 0 ]; then
+			note "$f [$mode]" "exited with status $code"
+		elif [ "$got" != "$want" ]; then
+			note "$f [$mode]" "wrong output"
+			diff <(echo "$want") <(echo "$got") | head -6 | sed 's/^/        /'
+		else
+			pass=$((pass + 1))
+		fi
+	done
 done
 
 echo "passed: $pass, failed: $fail"

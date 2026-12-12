@@ -28,6 +28,7 @@ mod diag;
 mod dtt;
 mod elab;
 mod erase;
+mod ffi;
 mod ir;
 mod kind;
 mod kindcheck;
@@ -222,11 +223,21 @@ struct Cli {
 
 	#[arg(short = 'd', long, env = "IOTA_LD")]
 	ld: Option<String>,
+
+	/// Directory to search for the libraries named by `extern` declarations (repeatable)
+	#[arg(short = 'L', long, value_name = "DIR")]
+	lib_path: Vec<PathBuf>,
+
+	/// Extra argument for the linker command, e.g. an object file, `-lGL` or
+	/// `-Wl,-rpath,DIR` (repeatable)
+	#[arg(long, value_name = "ARG", allow_hyphen_values = true)]
+	link_arg: Vec<String>,
 }
 
 /// The standard library: `import file std/<name>.iota` falls back to these when the project
 /// has no such file of its own.
 const STD_FILES: &[(&str, &str)] = &[
+	("std/ffi.iota", include_str!("../std/ffi.iota")),
 	("std/str.iota", include_str!("../std/str.iota")),
 	("std/path.iota", include_str!("../std/path.iota")),
 	("std/fs.iota", include_str!("../std/fs.iota")),
@@ -577,7 +588,14 @@ fn run_cc(cli: &Cli, diag: &mut Diag, cmd: &mut Command, what: &str, hint: Optio
 	}
 }
 
-fn link(cli: &Cli, diag: &mut Diag, ll: &Path, exe: &Path) -> bool {
+fn link(
+	cli: &Cli,
+	diag: &mut Diag,
+	mir: &MProgram,
+	ll: &Path,
+	shim: Option<&Path>,
+	exe: &Path,
+) -> bool {
 	let t = Instant::now();
 	let Some(rt) = runtime_object(cli, diag) else {
 		return false;
@@ -607,15 +625,53 @@ fn link(cli: &Cli, diag: &mut Diag, ll: &Path, exe: &Path) -> bool {
 	}
 	let t_mod = t.elapsed();
 
+	// the wrappers of `extern` declarations
+	let shim_obj = shim.map(|src| (src, exe.with_extension("ffi.o")));
+	if let Some((src, out)) = &shim_obj {
+		let ok = run_cc(
+			cli,
+			diag,
+			Command::new(&cli.cc)
+				.arg(&cli.cc_opt)
+				.arg("-c")
+				.arg(src)
+				.arg("-o")
+				.arg(out),
+			"compiling the wrappers of the `extern` declarations",
+			None,
+		);
+		if !ok {
+			let _ = fs::remove_file(&obj);
+			return false;
+		}
+	}
+
 	// link
 	let t = Instant::now();
 	let mut cmd = Command::new(&cli.cc);
-	cmd.arg(&obj).arg(&rt).arg("-o").arg(exe).arg("-lm");
+	cmd.arg(&obj);
+	if let Some((_, o)) = &shim_obj {
+		cmd.arg(o);
+	}
+	cmd.arg(&rt).arg("-o").arg(exe);
+	for dir in &cli.lib_path {
+		cmd.arg("-L").arg(dir);
+	}
+	for lib in ffi::libraries(&mir.foreign) {
+		cmd.arg(format!("-l{lib}"));
+	}
+	cmd.args(&cli.link_arg).arg("-lm");
 	if let Some(ld) = &cli.ld {
 		cmd.arg(format!("-fuse-ld={}", ld));
 	}
-	let ok = run_cc(cli, diag, &mut cmd, "linking", None);
+	let hint = shim.map(|_| {
+		"check the library and symbol names in your `extern` declarations; add search directories with -L and further libraries with --link-arg"
+	});
+	let ok = run_cc(cli, diag, &mut cmd, "linking", hint);
 	let _ = fs::remove_file(&obj);
+	if let Some((_, o)) = &shim_obj {
+		let _ = fs::remove_file(o);
+	}
 	if !ok {
 		return false;
 	}
@@ -714,6 +770,26 @@ fn wrap_entry_args(program: &mut ir::IrProgram, entry: &str, lang: &Lang) -> Opt
 	Some(name)
 }
 
+/// Tell the rest of the compiler which `= _` bindings are foreign functions.
+fn register_foreign(
+	diag: &mut Diag,
+	lang: &mut Lang,
+	foreign: &Result<Vec<ffi::Foreign>, Vec<Diagnostic>>,
+) -> bool {
+	match foreign {
+		Ok(decls) => {
+			for (i, d) in decls.iter().enumerate() {
+				lang.add_foreign(&d.name, i as u16);
+			}
+			true
+		}
+		Err(ds) => {
+			diag.report_all(ds);
+			false
+		}
+	}
+}
+
 fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 	tyfun::set_fuel(cli.type_fuel);
 	if !cli.file.exists() {
@@ -742,7 +818,7 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 		},
 		None => ("<prelude>/lang.def".to_string(), LANG_DEF.to_string()),
 	};
-	let lang = match Lang::parse(&lang_src, &lang_name) {
+	let mut lang = match Lang::parse(&lang_src, &lang_name) {
 		Ok(l) => l,
 		Err(msgs) => {
 			for m in msgs {
@@ -820,6 +896,9 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 		return 1;
 	}
 
+	// the C signatures of `extern` declarations; reported after type errors
+	let foreign = ffi::collect(&combined.item);
+
 	let (generic, overloads, ti, entry) = if cli.legacy {
 		// 3. typecheck
 		let t = stage("typecheck");
@@ -830,6 +909,9 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 			return 1;
 		}
 		t.done(format!(" ({} top-level bindings)", typed.len()));
+		if !register_foreign(diag, &mut lang, &foreign) {
+			return 1;
+		}
 		if cli.type_debug {
 			for tb in &typed {
 				eprintln!(
@@ -873,6 +955,9 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 			return 1;
 		}
 		t.done(format!(" ({} definitions)", e.k.globals.len()));
+		if !register_foreign(diag, &mut lang, &foreign) {
+			return 1;
+		}
 		if cli.emit == Stage::Check {
 			return 0;
 		}
@@ -944,7 +1029,8 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 	// 7. backend
 	let t = stage("lower to MIR");
 	let lowered = guarded(diag, "lowering to MIR", || {
-		backend::lower::lower(&program, &ti, &lang, &entry)
+		let decls = foreign.as_deref().unwrap_or_default();
+		backend::lower::lower(&program, &ti, &lang, &entry, decls)
 	});
 	let mut mir = match lowered {
 		Some(Ok(m)) => m,
@@ -1036,15 +1122,33 @@ fn emit_native(cli: &Cli, diag: &mut Diag, mir: &MProgram) -> i32 {
 		None => return 1,
 	}
 	t.done(format!(" -> {}", ll.display()));
+	let shim = match ffi::shim(&mir.foreign) {
+		Some(src) => {
+			let path = exe.with_extension("ffi.c");
+			if let Err(e) = fs::write(&path, src) {
+				diag.error(
+					format!("cannot write {}: {}", path.display(), e),
+					None,
+					None,
+				);
+				return 1;
+			}
+			Some(path)
+		}
+		None => None,
+	};
 	if cli.emit == Stage::Llvm {
 		return 0;
 	}
 
 	// 8. link
 	let t = stage("link");
-	let linked = link(cli, diag, &ll, &exe);
+	let linked = link(cli, diag, mir, &ll, shim.as_deref(), &exe);
 	if !cli.keep_ll {
 		let _ = fs::remove_file(&ll);
+		if let Some(s) = &shim {
+			let _ = fs::remove_file(s);
+		}
 	}
 	if !linked {
 		return 1;

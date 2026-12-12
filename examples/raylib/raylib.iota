@@ -1,0 +1,57 @@
+module Raylib |=
+
+# A few bindings to raylib (https://www.raylib.com), as an example of `extern`.
+# Struct arguments are tuples in the order of the C fields.
+
+import std/ffi.iota
+
+export Color
+type Color = UInt8 * UInt8 * UInt8 * UInt8;
+
+export Vector2
+type Vector2 = Float32 * Float32;
+
+export ray_white
+let ray_white : Color = 245 * 245 * 245 * 255;
+
+export dark_gray
+let dark_gray : Color = 80 * 80 * 80 * 255;
+
+export maroon
+let maroon : Color = 190 * 33 * 55 * 255;
+
+export init_window
+extern "raylib" "InitWindow"
+let init_window : Int32 -> Int32 -> String -> IO Unit = _;
+
+export set_target_fps
+extern "raylib" "SetTargetFPS"
+let set_target_fps : Int32 -> IO Unit = _;
+
+export window_should_close
+extern "raylib" "WindowShouldClose"
+let window_should_close : IO Bool = _;
+
+export begin_drawing
+extern "raylib" "BeginDrawing"
+let begin_drawing : IO Unit = _;
+
+export end_drawing
+extern "raylib" "EndDrawing"
+let end_drawing : IO Unit = _;
+
+export clear_background
+extern "raylib" "ClearBackground"
+let clear_background : Color -> IO Unit = _;
+
+export draw_text
+extern "raylib" "DrawText"
+let draw_text : String -> Int32 -> Int32 -> Int32 -> Color -> IO Unit = _;
+
+export draw_circle_v
+extern "raylib" "DrawCircleV"
+let draw_circle_v : Vector2 -> Float32 -> Color -> IO Unit = _;
+
+export close_window
+extern "raylib" "CloseWindow"
+let close_window : IO Unit = _;

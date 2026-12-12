@@ -1,0 +1,162 @@
+# out: hello wörld 42
+# out: 5
+# out: -56 200 -25536 40000
+# out: -2 254 -1
+# out: 1 1405032704
+# out: 1 0
+# out: 1.25 6.5
+# out: False True
+# out: Blue Red Green
+# out: 6 ello 
+# out: 4321 10 11 12 255
+# out: 4 6
+# out: 4326.6 1 2 3 4 5 6
+# out: 3 True 0 0
+# out: 0 3
+# out: 3 7 14
+module Main |=
+
+import std/ffi.iota
+import bindings.iota
+
+let show_color : Color -> String
+    = @ ? (r * g * b * a) -> concat (show r) (concat " " (concat (show g) (concat " " (concat (show b) (concat " " (show a))))));
+;
+
+let pair : String -> String -> IO Unit
+    = @ a, b -> println (concat a (concat " " b)) ;
+;
+
+let narrow : IO Unit
+    = bind (@ a ->
+      bind (@ b ->
+      bind (@ c ->
+      bind (@ d -> pair (show a) (concat (show b) (concat " " (concat (show c) (concat " " (show d))))) ;)
+        (T:u16 40000);) (T:i16 40000);) (T:u8 200);) (T:i8 200)
+;
+
+let returns : IO Unit
+    = bind (@ a ->
+      bind (@ b ->
+      bind (@ c -> pair (show a) (concat (show b) (concat " " (show c))) ;)
+        T:ret_u32 ;) T:ret_u8 ;) T:ret_i8
+;
+
+let show2 : Int -> Int -> IO Unit
+    = @ a, b -> pair (show a) (show b) ;
+;
+
+let show_wide : Int64 -> IO Unit
+    = @ ? (hi * lo) -> show2 hi lo ;
+;
+
+# 1900000000 * 3 = 1 * 2^32 + 1405032704
+let wide : IO Unit
+    = bind show_wide (T:i64 (0 * 1900000000))
+;
+
+# carry from the low half into the high half
+let carry : IO Unit
+    = bind show_wide (T:u64 (0 * (sub 0 1)))
+;
+
+let floats : IO Unit
+    = bind (@ a ->
+      bind (@ b -> pair (show a) (show b) ;)
+        (T:f64 1.5 2.0 3) ;) (T:f32 2.5)
+;
+
+let bools : IO Unit
+    = bind (@ a ->
+      bind (@ b -> pair (show a) (show b) ;)
+        (T:invert Bool:False) ;) (T:invert Bool:True)
+;
+
+let channel_name : Channel -> String
+    = @ ? Channel:Red -> "Red"
+        ? Channel:Green -> "Green"
+        ? Channel:Blue -> "Blue";
+;
+
+let enums : IO Unit
+    = bind (@ a ->
+      bind (@ b ->
+      bind (@ c -> pair (channel_name a) (concat (channel_name b) (concat " " (channel_name c))) ;)
+        (T:next Channel:Red) ;) (T:next Channel:Blue) ;) (T:next Channel:Green)
+;
+
+let strings : IO Unit
+    = bind (@ n ->
+      bind (@ s ->
+      bind (@ e -> pair (show n) (concat s (concat " " e)) ;)
+        (T:skip "") ;) (T:skip "hello") ;) (T:length "wörld")
+;
+
+let colors : IO Unit
+    = bind (@ n ->
+      bind (@ c -> pair (show n) (show_color c) ;)
+        (T:make_color 10) ;) (T:color (1 * 2 * 3 * 4) 0)
+;
+
+let show_vector : Vector2 -> IO Unit
+    = @ ? (x * y) -> pair (show x) (show y) ;
+;
+
+let vectors : IO Unit
+    = bind show_vector (T:vadd (1.5 * 2.0) (2.5 * 4.0))
+;
+
+let show_camera : Float -> Camera -> IO Unit
+    = @ ? total, ((a * b) * (c * d) * e * f) ->
+        println (concat (show total) (concat " " (concat (show a) (concat " " (concat (show b)
+            (concat " " (concat (show c) (concat " " (concat (show d) (concat " " (concat (show e)
+            (concat " " (show f))))))))))))) ;
+;
+
+let cameras : IO Unit
+    = bind (@ c -> bind (@ total -> show_camera total c ;) (T:camera c) ;) T:make_camera
+;
+
+let show_mixed : Mixed -> IO Unit
+    = @ ? (d * flag * hi * lo) ->
+        println (concat (show d) (concat " " (concat (show flag) (concat " " (concat (show hi)
+            (concat " " (show lo))))))) ;
+;
+
+let mixed_calls : IO Unit
+    = bind show_mixed (T:mixed (1.5 * Bool:False * (sub 0 1) * (sub 0 1)))
+;
+
+# an action runs each time it is reached, and not before
+let ticking : IO Unit
+    = bind (@ before ->
+        T:tick > then (T:tick > then (T:tick > then
+        (bind (@ after -> pair (show before) (show after) ;) T:ticks))) ;)
+        T:ticks
+;
+
+let misc : IO Unit
+    = bind (@ a ->
+      bind (@ b ->
+      bind (@ c -> pair (show a) (concat (show b) (concat " " (show c))) ;)
+        (T:add_again 7 7) ;) (T:abs (sub 0 7)) ;) (T:add 1 2)
+;
+
+let main : IO Unit
+    = T:hello "wörld" 42 > then
+    < bind (@ n -> println n ;) (T:add 2 3) > then
+    < narrow > then
+    < returns > then
+    < wide > then
+    < carry > then
+    < floats > then
+    < bools > then
+    < enums > then
+    < strings > then
+    < colors > then
+    < vectors > then
+    < cameras > then
+    < mixed_calls > then
+    < ticking > then
+    < misc
+;

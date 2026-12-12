@@ -1,0 +1,9 @@
+# reading through a null pointer stops the program instead of crashing it
+module Main |=
+
+import std/ffi.iota
+
+extern "iota" "load"
+let load : Ptr Int32 -> IO Int32 = _;
+
+let main : IO Unit = bind println (load FFI:null) ;

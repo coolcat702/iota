@@ -1,0 +1,28 @@
+module Main |=
+
+# Needs raylib installed:
+#
+#     iota examples/raylib/hello.iota --run
+#     iota examples/raylib/hello.iota -L /path/to/raylib/lib --link-arg=-Wl,-rpath,/path/to/raylib/lib --run
+
+import raylib.iota
+
+let frame : IO Unit
+    = Raylib:begin_drawing > then
+    < Raylib:clear_background Raylib:ray_white > then
+    < Raylib:draw_text "Hello from Iota!" 190 180 40 Raylib:dark_gray > then
+    < Raylib:draw_circle_v (400.0 * 290.0) 40.0 Raylib:maroon > then
+    < Raylib:end_drawing
+;
+
+let game_loop : IO Unit
+    = bind (@close -> cond close (return unit) (then game_loop frame);)
+        Raylib:window_should_close
+;
+
+let main : IO Unit
+    = Raylib:init_window 800 450 "Hello from Iota" > then
+    < Raylib:set_target_fps 60 > then
+    < game_loop > then
+    < Raylib:close_window
+;

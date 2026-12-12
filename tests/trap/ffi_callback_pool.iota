@@ -1,0 +1,8 @@
+# more live callbacks than one declaration has room for stops the program
+module Main |=
+import std/ffi.iota
+extern "iota" "callback"
+let mk : (Int32 -> IO Int32) -> IO (FunPtr (Int32 -> IO Int32)) = _;
+let id : Int32 -> IO Int32 = @ x -> return x ;;
+let loop : Int -> IO Unit = @ n -> cond (eq n 40) (return unit) (then (loop (add n 1)) (mk id)) ;;
+let main : IO Unit = loop 0;

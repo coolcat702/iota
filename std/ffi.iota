@@ -1,0 +1,184 @@
+module FFI |=
+
+# Fixed-width types and pointers for `extern` declarations.
+#
+#     import std/ffi.iota
+#
+# To Iota these are plain aliases: an `Int8` is an `Int` and a `Float32` is a `Float`. In a
+# foreign declaration the name picks the C type. Values are cut to that width on the way to C,
+# and results are sign- or zero-extended on the way back.
+
+export Int8
+type Int8 = Int;
+
+export UInt8
+type UInt8 = Int;
+
+export Int16
+type Int16 = Int;
+
+export UInt16
+type UInt16 = Int;
+
+export Int32
+type Int32 = Int;
+
+# the same 32 bits as `Int`: values of 2^31 and above show as negative
+export UInt32
+type UInt32 = Int;
+
+# Iota has no 64-bit integer, so these are the two halves: `high * low`
+export Int64
+type Int64 = Int * Int;
+
+export UInt64
+type UInt64 = Int * Int;
+
+export Float32
+type Float32 = Float;
+
+export Float64
+type Float64 = Float;
+
+# ---- pointers ------------------------------------------------------------
+#
+# A `Ptr a` is the address of a C `a`; the two `Int`s are its high and low halves. The
+# parameter keeps handles of different kinds apart:
+#
+#     extern type File;
+#     extern "c" "fopen"
+#     let fopen : String -> String -> IO (Ptr File) = _;
+#
+# Nothing here is checked. A pointer that was freed, or that points outside its allocation,
+# crashes or corrupts the program, and so does a hand-made `Ptr:Address`. Nothing is freed
+# automatically: whoever the C library says owns an allocation has to release it.
+#
+# The helpers below are used qualified: `FFI:is_null p`, `FFI:using (...) body`.
+#
+# To read, write and allocate, declare the operation at the type you need. The library name
+# "iota" means the compiler does it itself, with the size and layout C would use:
+#
+#     extern "iota" "alloc"
+#     let alloc_int : Int -> IO (Ptr Int32) = _;      # zeroed, this many elements
+#     extern "iota" "load"
+#     let load_int : Ptr Int32 -> IO Int32 = _;
+#     extern "iota" "store"
+#     let store_int : Ptr Int32 -> Int32 -> IO Unit = _;
+#     extern "iota" "offset"
+#     let at_int : Ptr Int32 -> Int -> IO (Ptr Int32) = _;    # counted in elements
+
+export Ptr
+type Ptr a = Address (Int * Int);
+
+export null
+let null a
+    : Ptr a
+    = Ptr:Address (0 * 0)
+;
+
+export is_null
+let is_null a
+    : Ptr a -> Bool
+    = @ ? Ptr:Address (hi * lo) -> and (eq hi 0) (eq lo 0);
+;
+
+# do these two point to the same address?
+export same
+let same a
+    : Ptr a -> Ptr a -> Bool
+    = @ ? Ptr:Address (h * l), Ptr:Address (i * m) -> and (eq h i) (eq l m);
+;
+
+# for C functions that answer NULL when they fail
+export to_maybe
+let to_maybe a
+    : Ptr a -> Maybe (Ptr a)
+    = @ p -> cond (is_null p) Maybe:Nil (Maybe:Val p) ;
+;
+
+# C's `free`, for memory from `alloc`, `to_cstring` or `malloc`
+export free
+extern "c" "free"
+let free a : Ptr a -> IO Unit = _;
+
+# a copy of the string that stays until `free`d, for C functions that keep the pointer
+export to_cstring
+extern "iota" "cstring"
+let to_cstring : String -> IO (Ptr Int8) = _;
+
+# copies the NUL-terminated UTF-8 text at the pointer
+export from_cstring
+extern "iota" "string"
+let from_cstring : Ptr Int8 -> IO String = _;
+
+# `bracket acquire release body`: release what was acquired once the body has run. A program
+# that stops inside the body does not release it.
+export bracket
+let bracket r a b
+    : IO r -> (r -> IO a) -> (r -> IO b) -> IO b
+    = @ acquire, release, body ->
+        bind (@ x -> bind (@ y -> then (return y) (release x) ;) (body x) ;) acquire ;
+;
+
+# `bracket` for something that `free` releases
+export using
+let using a b
+    : IO (Ptr a) -> (Ptr a -> IO b) -> IO b
+    = @ acquire, body -> bracket acquire free body ;
+;
+
+# ---- function pointers and callbacks -------------------------------------
+#
+# A `FunPtr (a -> b -> IO r)` is the address of a C function of that type. One comes from C
+# (a result, a struct field or the address of a function, see below) or from `callback`.
+# Like `Ptr`, nothing checks it except that calling a null one stops the program.
+#
+# A function pointer to a C function is declared as a value, like a global:
+#
+#     extern "c" "abs" let abs_ptr : FunPtr (Int32 -> IO Int32) = _;
+#
+# and called through the operation `call`, declared at the type you need:
+#
+#     extern "iota" "call"
+#     let call_int : FunPtr (Int32 -> IO Int32) -> Int32 -> IO Int32 = _;
+#
+# `callback` turns an Iota function into a C function pointer, for C code that wants to call
+# back:
+#
+#     extern "iota" "callback"
+#     let compare_cb : (Ptr Int32 -> Ptr Int32 -> IO Int32) -> IO (FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32)) = _;
+#
+# The function is kept until it is `release`d, which any callback pointer can be. Each
+# `callback` declaration has room for 32 callbacks alive at once. A callback takes integers,
+# floats, enums, pointers, function pointers and structs (not a `String`: take a `Ptr Int8`
+# and use `from_cstring`) and returns `Unit`, an integer of at most 32 bits, a float or an
+# enum. It must be called on the thread that runs the program, and an Iota program that stops
+# inside a callback stops the whole program.
+
+export FunPtr
+type FunPtr a = Entry (Int * Int);
+
+export null_fun
+let null_fun a
+    : FunPtr a
+    = FunPtr:Entry (0 * 0)
+;
+
+export is_null_fun
+let is_null_fun a
+    : FunPtr a -> Bool
+    = @ ? FunPtr:Entry (hi * lo) -> and (eq hi 0) (eq lo 0);
+;
+
+# stop using a callback: its slot is free again, and the Iota function can be collected. C
+# must not call the pointer afterwards.
+export release
+extern "iota" "release"
+let release a : FunPtr a -> IO Unit = _;
+
+# `with_callback make f body`: make a callback for the duration of the body
+export with_callback
+let with_callback a b
+    : IO (FunPtr a) -> (FunPtr a -> IO b) -> IO b
+    = @ make, body -> bracket make release body ;
+;

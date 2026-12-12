@@ -39,6 +39,7 @@ Iota is well‑suited for:
 - [Error Handling](#error-handling)
 - [Monads](#monads)
 - [Input, Output and Files](#input-output-and-files)
+- [Foreign Functions](#foreign-functions)
 - [Standard Library](#standard-library)
 - [Examples](#examples)
 
@@ -397,8 +398,8 @@ variable, the compiler solves the constraints to the least solution, and levels 
 a signature become the definition's level parameters. Error messages hide them.
 
 ```
-let twice : Type -> Type = @ t -> (t * t) ;;
-let two_ints : twice Int = (1 * 2) ;
+let twice : Type -> Type = @t -> (t * t);;
+let two_ints : twice Int = (1 * 2);
 ```
 
 ### Numbers
@@ -415,8 +416,7 @@ A data type's header positions are _parameters_ or _indices_, decided by whether
 constructor result repeats them unchanged.
 
 ```
-type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a
-;
+type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a;
 
 let append a n m : Vec n a -> Vec m a -> Vec (Nat:add n m) a = @
     ? Vec:Nil, ys                -> ys ;
@@ -847,6 +847,173 @@ The conversions the standard library is built on are in the prelude: `ord : Char
 String and character literals accept `\n \t \r \0 \e \a \\ \' \"`, `\xHH` and `\u{H...}`, so
 `"\e[31m"` is the ANSI escape for red text.
 
+## Foreign Functions
+
+`extern "library" "symbol"` declares an Iota binding that is implemented by a C function:
+
+```iota
+module Main |=
+
+import std/ffi.iota
+
+extern "c" "abs"
+let c_abs : Int32 -> IO Int32 = _;
+
+extern "m" "cbrt"
+let cube_root : Float64 -> IO Float64 = _;
+
+let main : IO Unit = bind println (c_abs (sub 0 5)) ;
+```
+
+The result is always `IO t`, because the compiler cannot know what C code does. A function
+without arguments is just `IO t`.
+
+| Iota                                  | C                                         |
+| ------------------------------------- | ----------------------------------------- |
+| `Int`, `Int32`                        | `int32_t`                                 |
+| `Int8`, `UInt8`, `Int16`, `UInt16`    | `int8_t` ... `uint16_t`                   |
+| `UInt32`                              | `uint32_t`                                |
+| `Int64`, `UInt64` (`high * low`)      | `int64_t`, `uint64_t`                     |
+| `Float`, `Float64`                    | `double`                                  |
+| `Float32`                             | `float`                                   |
+| `Bool`                                | `bool`                                    |
+| a type with only nullary constructors | `int32_t`: 0, 1, ... in declaration order |
+| `String`                              | `const char *` (UTF-8)                    |
+| `a * b * c`                           | `struct { A a; B b; C c; }` by value      |
+| `Ptr a`                               | `A *`                                     |
+| `IO Unit` (result)                    | `void`                                    |
+
+The fixed-width names come from `import std/ffi.iota`. To Iota they are plain aliases of `Int`,
+`Float` and `Int * Int`. C's own `int`, `long`, `size_t` and so on are stupid and differ between
+platforms for some reason, so pick the type with the width the header really means on your target.
+
+- **Structs** are tuples in field order. A parenthesised pair is a nested struct,
+  `(Float32 * Float32) * Float32`; one in the _last_ position is merged into the outer struct,
+  because `a * (b * c)` and `a * b * c` are the same type. Arrays, unions and packed structs
+  are not supported.
+- **Strings** passed to C are temporary copies, freed when the call returns, so C must not keep
+  the pointer or write through it. A NUL character ends the string. A returned string is copied
+  and the original is not freed; returning `NULL` stops the program.
+
+### Pointers and handles
+
+`Ptr a`, from `std/ffi.iota`, is a C pointer. `extern type Name;` declares a type with no
+values, for what C keeps to itself, so that handles of different kinds cannot be mixed up:
+
+```iota
+module Main |=
+
+import std/ffi.iota
+
+extern type File;
+
+extern "c" "fopen"
+let fopen : String -> String -> IO (Ptr File) = _;
+extern "c" "fputs"
+let fputs : String -> Ptr File -> IO Int32 = _;
+extern "c" "fclose"
+let fclose : Ptr File -> IO Int32 = _;
+
+let write : Ptr File -> IO Unit
+    = @ file -> cond (FFI:is_null file)
+        (println "cannot open the file")
+        (fputs "hello\n" file > then (fclose file > then (return unit))) ;
+;
+
+let main : IO Unit = bind write (fopen "/tmp/hello.txt" "w") ;
+```
+
+The compiler reads, writes and allocates memory itself when the library name is `"iota"`. The
+size and layout are C's, for any type in the table above, structs included:
+
+| Symbol      | Declare it as                | Does                                                     |
+| ----------- | ---------------------------- | -------------------------------------------------------- |
+| `"alloc"`   | `Int -> IO (Ptr t)`          | zeroed memory for that many `t`; release with `FFI:free` |
+| `"load"`    | `Ptr t -> IO t`              | read                                                     |
+| `"store"`   | `Ptr t -> t -> IO Unit`      | write                                                    |
+| `"offset"`  | `Ptr t -> Int -> IO (Ptr t)` | the address that many elements further on                |
+| `"string"`  | `Ptr a -> IO String`         | copy NUL-terminated UTF-8 (`FFI:from_cstring`)           |
+| `"cstring"` | `String -> IO (Ptr a)`       | a copy that C may keep (`FFI:to_cstring`)                |
+
+An out-parameter such as `sqlite3 **` is a `Ptr (Ptr Db)`: allocate one slot, pass it, `load`
+the result. `std/ffi.iota` also has `FFI:null`, `FFI:is_null`, `FFI:same`, `FFI:to_maybe`,
+`FFI:free`, and `FFI:using` and `FFI:bracket`, which release something after a function has
+used it.
+
+**Ownership is yours to track.** Nothing is freed automatically. Using a pointer after it was
+freed, or beyond its allocation, is undefined behaviour; only null is detected. Iota's
+fixed-width names are aliases, so the type checker does not tell `Ptr Int8` from `Ptr Int32`.
+
+A declaration that does not match the real C function is undefined behaviour: the compiler
+trusts it. Memory corruption and crashes are the likely results.
+
+### Globals, function pointers and callbacks
+
+A declaration with no arrow and no `IO` is the _address_ of a C variable or function: a
+`Ptr t` for a variable, a `FunPtr (a -> IO b)` for a function. Read and write the variable
+through the pointer with the memory operations.
+
+```
+extern "c" "environ" let environ : Ptr (Ptr Int8) = _;
+extern "c" "abs"     let abs_ptr : FunPtr (Int32 -> IO Int32) = _;
+
+extern "iota" "call"
+let call_int : FunPtr (Int32 -> IO Int32) -> Int32 -> IO Int32 = _;    # call_int abs_ptr (sub 0 5)
+```
+
+`call` calls a function pointer at the type you declare (it must match the pointer's); a null
+one stops the program. To give C an Iota function, declare `callback`, which takes the
+function and returns a pointer to a C function that runs it:
+
+```
+extern "iota" "callback"
+let make_cmp : (Ptr Int32 -> Ptr Int32 -> IO Int32)
+            -> IO (FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32)) = _;
+extern "c" "qsort"
+let qsort : Ptr Int32 -> UInt64 -> UInt64 -> FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32) -> IO Unit = _;
+
+# FFI:with_callback make release-after-the-body
+FFI:with_callback (make_cmp compare) (@ cmp -> qsort xs (0 * 4) (0 * 4) cmp ;)   # size_t is a UInt64: high * low
+```
+
+An Iota function is never passed to C directly. A callback lives until `FFI:release`, and each
+`callback` declaration has room for 32 at once (each is a small C trampoline). A callback can
+take integers, floats, enums, `Bool`, pointers, function pointers and structs, and return
+`Unit`, an integer of at most 32 bits, a float or an enum; it cannot take a `String` (take a
+`Ptr Int8` and use `FFI:from_cstring`). It must run on the program's own thread.
+
+### Variadic functions
+
+The variadic part of a C function is a `List a` at the end of the parameters, where `a` is a
+type whose constructors each carry one C value:
+
+```
+type Arg = AInt Int32 + AUInt UInt32 + AChar Char + ALong Int64 + ADouble Float64
+         + AStr String + APtr (Ptr Int8);
+
+extern "c" "printf" let printf : String -> List Arg -> IO Int32 = _;
+
+printf "%d %c %s %.2f\n" [Arg:AInt 7, Arg:AChar 'x', Arg:AStr "hi", Arg:ADouble 2.5]
+```
+
+Integers are passed as 64-bit and floats as `double`, as C's default promotions would, so `%d`
+and `%ld` both work; a `Char` is its code point. At most 8 arguments per call, and at least one
+fixed parameter before the list. Nothing checks the arguments against the format string.
+
+### Linking
+
+Libraries named by declarations the program uses are linked with `-l<library>` (`"c"` and `"m"`
+are always there). `-L DIR` adds a search directory and `--link-arg ARG` passes anything else to
+the linker. A shared library outside the system paths also has to be found at run time:
+
+```
+iota examples/raylib/hello.iota -L $RAYLIB/lib --link-arg=-Wl,-rpath,$RAYLIB/lib --run
+```
+
+The compiler writes a small C wrapper for each used declaration and compiles it with `--cc`,
+which takes care of the platform ABI. `--emit llvm` leaves it next to the `.ll` file as
+`<name>.ffi.c`; compile and link it along with the module.
+
 ## Standard Library
 
 The library lives in `std/` and is embedded in the compiler. Import what you need; nothing is
@@ -856,7 +1023,7 @@ loaded otherwise:
 import std/str.iota
 import std/hashmap.iota
 
-let main : IO Unit = println (Str:to_upper "hello") ;
+let main : IO Unit = println (Str:to_upper "hello");
 ```
 
 A module's functions are called `Module:name` (or `import Module:name as name`). Types, classes and
@@ -865,6 +1032,7 @@ path takes precedence over the embedded one.
 
 | Import             | Module    | What it has                                                                                                                                                                                                                             |
 | ------------------ | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `std/ffi.iota`     | `FFI`     | fixed-width types, pointers and function pointers for [`extern` declarations](#foreign-functions)                                                                                                                                       |
 | `std/str.iota`     | `Str`     | `split`, `split_str`, `lines`, `words`, `join`, `trim`, `replace`, `starts_with`, `ends_with`, `contains`, `find`, `pad_left`/`pad_right`, `to_upper`/`to_lower`, `repeat`, `parse_int`, `parse_float`, and the ASCII character classes |
 | `std/path.iota`    | `Path`    | `join`, `basename`, `dirname`, `extension`, `stem`, `with_extension`, `normalize`, `components`, `is_absolute` (pure string work, POSIX `/` paths)                                                                                      |
 | `std/fs.iota`      | `Fs`      | `list_dir`, `create_dir`, `create_dir_all`, `remove`, `rename`, `copy_file`, `current_dir`, `canonicalize`, `file_size`, `modified_time`, `read_lines`, `write_lines`                                                                   |

@@ -57,6 +57,7 @@ use inkwell::values::{
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 
 use crate::diag::Diagnostic;
+use crate::ffi::{CTy, wrapper_name};
 use crate::ir::Side;
 use crate::lang::Intrinsic;
 
@@ -122,6 +123,29 @@ struct St<'ctx> {
 	func: FunctionValue<'ctx>,
 	vals: HashMap<Name, BasicValueEnum<'ctx>>,
 	tys: HashMap<Name, MTy>,
+}
+
+/// The scalars a value of C type `c` is passed as, in order.
+fn scalar_kinds(c: &CTy, out: &mut Vec<CTy>) {
+	match c {
+		CTy::Struct(fields) => fields.iter().for_each(|f| scalar_kinds(f, out)),
+		CTy::Int64 { .. } | CTy::Ptr(_) | CTy::Fun(_) => out.extend([
+			CTy::Int {
+				bits: 32,
+				signed: true,
+			},
+			CTy::Int {
+				bits: 32,
+				signed: false,
+			},
+		]),
+		// the token of the argument frame
+		CTy::Va(_) => out.push(CTy::Int {
+			bits: 32,
+			signed: true,
+		}),
+		other => out.push(other.clone()),
+	}
 }
 
 pub struct CodeGen<'ctx, 'p> {
@@ -1929,10 +1953,161 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 				let (from_f, _) = self.list_helpers();
 				self.call(from_f, &[buf, n]).unwrap()
 			}
+			Foreign(i) => self.foreign_call(st, ty, i as usize, &a),
 			IoReturn | IoBind | SumLeft | SumRight | UnitVal => {
 				unreachable!("{:?} is synthesized by lower.rs, not a primitive", p)
 			}
 		}
+	}
+
+	/// Call the C wrapper of foreign declaration `i` (see `ffi.rs`) with the scalar
+	/// arguments `a`, and build the Iota result of type `ty`.
+	fn foreign_call(
+		&mut self,
+		st: &mut St<'ctx>,
+		ty: &MTy,
+		i: usize,
+		a: &[BasicValueEnum<'ctx>],
+	) -> BasicValueEnum<'ctx> {
+		let decl = self.prog.foreign[i]
+			.as_ref()
+			.expect("a used foreign declaration")
+			.clone();
+		let i32t = self.ctx.i32_type();
+		let i64t = self.ctx.i64_type();
+		let f64t = self.ctx.f64_type();
+		let ptr = self.ptr_ty();
+		let mut kinds = Vec::new();
+		decl.params.iter().for_each(|p| scalar_kinds(p, &mut kinds));
+		let mut cargs: Vec<BasicValueEnum<'ctx>> = Vec::new();
+		let mut ptys: Vec<BasicMetadataTypeEnum<'ctx>> = Vec::new();
+		for (kind, v) in kinds.iter().zip(a) {
+			let (v, t): (BasicValueEnum<'ctx>, BasicMetadataTypeEnum<'ctx>) = match kind {
+				CTy::F32 | CTy::F64 => (*v, f64t.into()),
+				CTy::Str => {
+					let to_sb = self.to_sb_helper();
+					(self.call(to_sb, &[*v]).unwrap(), ptr.into())
+				}
+				// a closure: the callback pool keeps the reference this call was given
+				CTy::Callback(_) => (*v, ptr.into()),
+				CTy::Enum { .. } => (
+					ok!(self
+						.b
+						.build_int_z_extend_or_bit_cast(v.into_int_value(), i32t, ""))
+					.into(),
+					i32t.into(),
+				),
+				_ => (*v, i32t.into()),
+			};
+			cargs.push(v);
+			ptys.push(t);
+		}
+		let name = wrapper_name(i);
+		match &decl.ret {
+			CTy::Unit => {
+				let f = self.rt(&name, None, &ptys);
+				self.call(f, &cargs);
+				self.unit()
+			}
+			CTy::F32 | CTy::F64 => {
+				let f = self.rt(&name, Some(f64t.into()), &ptys);
+				self.call(f, &cargs).unwrap()
+			}
+			CTy::Int { .. } | CTy::Enum { .. } => {
+				let f = self.rt(&name, Some(i32t.into()), &ptys);
+				let r = self.call(f, &cargs).unwrap().into_int_value();
+				let want = self.lty(ty).into_int_type();
+				ok!(self.b.build_int_truncate_or_bit_cast(r, want, "")).into()
+			}
+			CTy::Str => {
+				let len = self.entry_alloca(st.func, i64t.into());
+				cargs.push(len.into());
+				ptys.push(ptr.into());
+				let f = self.rt(&name, Some(ptr.into()), &ptys);
+				let buf = self.call(f, &cargs).unwrap();
+				let n = ok!(self.b.build_load(i64t, len, ""));
+				let (from_f, _) = self.list_helpers();
+				self.call(from_f, &[buf, n]).unwrap()
+			}
+			CTy::Callback(_) | CTy::Va(_) => unreachable!("not a result"),
+			compound @ (CTy::Struct(_) | CTy::Int64 { .. } | CTy::Ptr(_) | CTy::Fun(_)) => {
+				let mut leaves = Vec::new();
+				scalar_kinds(compound, &mut leaves);
+				let slots = i64t.array_type(leaves.len() as u32);
+				let out = self.entry_alloca(st.func, slots.into());
+				cargs.push(out.into());
+				ptys.push(ptr.into());
+				let f = self.rt(&name, None, &ptys);
+				self.call(f, &cargs);
+				self.foreign_result(compound, ty, out, &mut 0)
+			}
+		}
+	}
+
+	/// Rebuild a struct, pointer or 64-bit result from the slots the wrapper filled.
+	fn foreign_result(
+		&mut self,
+		c: &CTy,
+		t: &MTy,
+		out: PointerValue<'ctx>,
+		next: &mut u64,
+	) -> BasicValueEnum<'ctx> {
+		if let Some(ctor) = c.address_ctor() {
+			let did = Self::data_id(t);
+			let payload = self.ctor_pty(did, 0);
+			let address = CTy::Int64 { signed: false };
+			let address = self.foreign_result(&address, &payload, out, next);
+			return self.build_ctor(did, ctor, Some(address));
+		}
+		let fields: &[CTy] = match c {
+			CTy::Struct(fields) => fields,
+			CTy::Int64 { .. } => &[
+				CTy::Int {
+					bits: 32,
+					signed: true,
+				},
+				CTy::Int {
+					bits: 32,
+					signed: false,
+				},
+			],
+			leaf => {
+				let i64t = self.ctx.i64_type();
+				let slot = unsafe {
+					ok!(self
+						.b
+						.build_in_bounds_gep(i64t, out, &[self.i64c(*next)], ""))
+				};
+				*next += 1;
+				return match leaf {
+					CTy::F32 | CTy::F64 => {
+						ok!(self.b.build_load(self.ctx.f64_type(), slot, ""))
+					}
+					_ => {
+						let v = ok!(self.b.build_load(i64t, slot, "")).into_int_value();
+						let want = self.lty(t).into_int_type();
+						ok!(self.b.build_int_truncate(v, want, "")).into()
+					}
+				};
+			}
+		};
+		let MTy::Prod(x, y) = t else {
+			unreachable!("a foreign struct is a product")
+		};
+		let (x, y) = ((**x).clone(), (**y).clone());
+		let first = self.foreign_result(&fields[0], &x, out, next);
+		let rest = if fields.len() == 2 {
+			self.foreign_result(&fields[1], &y, out, next)
+		} else {
+			self.foreign_result(&CTy::Struct(fields[1..].to_vec()), &y, out, next)
+		};
+		let first = self.wrap(first, &x);
+		let rest = self.wrap(rest, &y);
+		let pair = self.lty(t).into_struct_type().get_undef();
+		let pair = ok!(self.b.build_insert_value(pair, first, 0, ""));
+		ok!(self.b.build_insert_value(pair, rest, 1, ""))
+			.into_struct_value()
+			.into()
 	}
 
 	/// emit in a loop instead of recursion in case a function has a really long let chain
@@ -2299,6 +2474,98 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 		self.expr(&mut st, &f.body);
 	}
 
+	/// `iota_cb<decl>`, called by the C trampolines: takes the closure of a callback and the
+	/// scalars of its arguments, and returns its scalar result.
+	fn emit_callback_entry(&mut self, decl: usize, func: &str) {
+		let d = self.prog.foreign[decl]
+			.clone()
+			.expect("a used foreign declaration");
+		let CTy::Callback(sig) = &d.params[0] else {
+			unreachable!("a callback declaration")
+		};
+		let mf = self
+			.prog
+			.funcs
+			.iter()
+			.find(|f| f.name == func)
+			.expect("the callback function");
+		let i32t = self.ctx.i32_type();
+		let f64t = self.ctx.f64_type();
+		let mut cparams: Vec<BasicMetadataTypeEnum<'ctx>> = vec![self.ptr_ty().into()];
+		for (_, t) in &mf.params[1..] {
+			cparams.push(if matches!(t.inner(), MTy::Float) {
+				f64t.into()
+			} else {
+				i32t.into()
+			});
+		}
+		let cret: Option<BasicTypeEnum<'ctx>> = match &sig.ret {
+			CTy::Unit => None,
+			CTy::F32 | CTy::F64 => Some(f64t.into()),
+			_ => Some(i32t.into()),
+		};
+		let fty = match cret {
+			Some(r) => r.fn_type(&cparams, false),
+			None => self.ctx.void_type().fn_type(&cparams, false),
+		};
+		let fv = self.m.add_function(&format!("iota_cb{decl}"), fty, None);
+		let e = self.new_bb(fv, "entry");
+		self.b.position_at_end(e);
+		let target = self.fns[func];
+		let (ptys, borrowed, rty) = (
+			mf.params.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+			mf.borrowed.clone(),
+			mf.ret.clone(),
+		);
+		let mut vals = Vec::new();
+		for (k, pt) in ptys.iter().enumerate() {
+			let raw = fv.get_nth_param(k as u32).unwrap();
+			let inner = pt.inner().clone();
+			let v: BasicValueEnum<'ctx> = match &inner {
+				MTy::Float | MTy::Fn(..) => raw,
+				other => {
+					let want = self.lty(other).into_int_type();
+					ok!(self.b.build_int_truncate_or_bit_cast(raw.into_int_value(), want, "")).into()
+				}
+			};
+			// the callback pool keeps its own reference to the closure
+			if k == 0 && !borrowed[0] {
+				self.dup(v, &inner);
+			}
+			vals.push(if pt.is_susp() { self.wrap(v, &inner) } else { v });
+		}
+		let r = self.fast_call(target, &vals);
+		for (k, pt) in ptys.iter().enumerate() {
+			if borrowed[k] {
+				if k == 0 {
+					continue;
+				}
+				self.drop_v(vals[k], pt);
+			}
+		}
+		let r = match (&rty, r) {
+			(MTy::Susp(inner), Some(r)) => {
+				let inner = (**inner).clone();
+				let force = self.force_fn(&inner);
+				self.call(force, &[r])
+			}
+			(_, r) => r,
+		};
+		match (&sig.ret, r) {
+			(CTy::Unit, _) => {
+				ok!(self.b.build_return(None));
+			}
+			(CTy::F32 | CTy::F64, Some(r)) => {
+				ok!(self.b.build_return(Some(&r)));
+			}
+			(_, Some(r)) => {
+				let r = ok!(self.b.build_int_z_extend_or_bit_cast(r.into_int_value(), i32t, ""));
+				ok!(self.b.build_return(Some(&r)));
+			}
+			(_, None) => unreachable!("a callback result"),
+		}
+	}
+
 	pub fn generate(mut self) -> Module<'ctx> {
 		let prog = self.prog;
 		for f in &prog.funcs {
@@ -2357,6 +2624,25 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 			let rt = f.ret.clone();
 			self.dup(r, &rt); // cache keeps its own permanent reference
 			ok!(self.b.build_return(Some(&r)));
+			self.drain();
+		}
+
+		// the C-ABI functions the trampolines call: `iota_cb<i>(closure, scalars...)`
+		if !prog.callbacks.is_empty() {
+			let ptr = self.ptr_ty();
+			let drop = self
+				.m
+				.add_function("iota_ffi_drop_clo", self.ctx.void_type().fn_type(&[ptr.into()], false), None);
+			let e = self.new_bb(drop, "entry");
+			self.b.position_at_end(e);
+			let clo = drop.get_nth_param(0).unwrap();
+			let fnty = MTy::Fn(Box::new(MTy::Unit), Box::new(MTy::Unit));
+			self.drop_v(clo, &fnty);
+			ok!(self.b.build_return(None));
+			self.drain();
+		}
+		for (decl, func) in &prog.callbacks {
+			self.emit_callback_entry(*decl, func);
 			self.drain();
 		}
 

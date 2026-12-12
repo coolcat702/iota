@@ -18,6 +18,7 @@ use crate::typechecker::Ty;
 use crate::types::{TypeInfo, spine};
 
 use super::mir::*;
+use crate::ffi::{CTy, Foreign, PTR_CTOR, VaAlt};
 
 #[derive(Clone)]
 struct Pap {
@@ -57,6 +58,11 @@ struct Frame {
 
 type Pre = Vec<(String, MTy, MValue)>;
 
+const INT: CTy = CTy::Int {
+	bits: 32,
+	signed: true,
+};
+
 fn wrap_pre(pre: Pre, tail: MExpr) -> MExpr {
 	pre.into_iter()
 		.rev()
@@ -70,6 +76,11 @@ struct L<'a> {
 	externs: HashMap<&'a str, &'a Extern>,
 	datas: Vec<DataDef>,
 	data_ix: HashMap<String, DataId>,
+	decls: &'a [Foreign],
+	foreign: Vec<Option<Foreign>>,
+	/// the `callback` declarations and the Iota function each one enters through
+	callbacks: Vec<(usize, String)>,
+	va_begin: Option<usize>,
 	out: Vec<MFunc>,
 	errors: Vec<Diagnostic>,
 }
@@ -79,8 +90,13 @@ pub fn lower(
 	ti: &TypeInfo,
 	lang: &Lang,
 	entry: &str,
+	decls: &[Foreign],
 ) -> Result<MProgram, Vec<Diagnostic>> {
 	let mut l = L {
+		decls,
+		foreign: vec![None; decls.len()],
+		callbacks: Vec::new(),
+		va_begin: None,
 		ti,
 		lang,
 		funcs: prog
@@ -194,6 +210,8 @@ impl<'a> L<'a> {
 			entry_ret,
 			list,
 			bool_ty,
+			foreign: std::mem::take(&mut self.foreign),
+			callbacks: std::mem::take(&mut self.callbacks),
 		})
 	}
 
@@ -337,6 +355,412 @@ impl<'a> L<'a> {
 		Ok(MTy::Data(id))
 	}
 
+	/// Fill in the run time tags of the enums in a C type laid out as `t`.
+	fn resolve_tags(&mut self, c: &mut CTy, t: &MTy) -> Result<(), String> {
+		match (c, t) {
+			(CTy::Enum { ctors, tags, .. }, MTy::Data(id)) => {
+				let d = &self.datas[*id];
+				*tags = ctors
+					.iter()
+					.map(|n| d.tag_of(n).ok_or("a foreign enum does not match its type"))
+					.collect::<Result<_, _>>()?;
+			}
+			(CTy::Struct(fields), t) => {
+				let mut t = t;
+				let n = fields.len();
+				for (k, f) in fields.iter_mut().enumerate() {
+					if k + 1 == n {
+						self.resolve_tags(f, t)?;
+					} else {
+						let MTy::Prod(x, y) = t else {
+							return Err("a foreign struct does not match its type".into());
+						};
+						self.resolve_tags(f, x)?;
+						t = y;
+					}
+				}
+			}
+			(CTy::Enum { .. }, _) => return Err("a foreign enum does not match its type".into()),
+			_ => {}
+		}
+		Ok(())
+	}
+
+	/// Split the argument `v : t` into the scalars the wrapper takes.
+	fn flatten(
+		&mut self,
+		c: &mut CTy,
+		v: MAtom,
+		t: &MTy,
+		pre: &mut Pre,
+		args: &mut Vec<MAtom>,
+	) -> Result<(), String> {
+		self.resolve_tags(c, t)?;
+		// a pointer is the constructor of `Ptr` around the two halves of the address
+		let (v, t) = match (&*c, t) {
+			(CTy::Ptr(_) | CTy::Fun(_), MTy::Data(id)) => {
+				let payload = self.datas[*id]
+					.ctors
+					.first()
+					.and_then(|c| c.payload.clone())
+					.ok_or("a foreign pointer does not match its type")?;
+				let name = format!("p{}", pre.len());
+				pre.push((
+					name.clone(),
+					payload.clone(),
+					MValue::Unwrap(v, c.address_ctor().unwrap_or(PTR_CTOR).to_string()),
+				));
+				(MAtom::Var(name), payload)
+			}
+			(CTy::Ptr(_) | CTy::Fun(_), _) => {
+				return Err("a foreign pointer does not match its type".into());
+			}
+			_ => (v, t.clone()),
+		};
+		let fields: &mut [CTy] = match c {
+			CTy::Struct(fields) => fields,
+			CTy::Int64 { .. } | CTy::Ptr(_) | CTy::Fun(_) => &mut [
+				CTy::Int {
+					bits: 32,
+					signed: true,
+				},
+				CTy::Int {
+					bits: 32,
+					signed: false,
+				},
+			],
+			_ => {
+				args.push(v);
+				return Ok(());
+			}
+		};
+		let (mut v, mut t) = (v, t);
+		let n = fields.len();
+		for (k, f) in fields.iter_mut().enumerate() {
+			if k + 1 == n {
+				self.flatten(f, v.clone(), &t, pre, args)?;
+				break;
+			}
+			let MTy::Prod(x, y) = t else {
+				return Err("a foreign struct does not match its type".into());
+			};
+			let fst = format!("p{}", pre.len());
+			pre.push((
+				fst.clone(),
+				(*x).clone(),
+				MValue::Proj(v.clone(), Side::Fst),
+			));
+			let rst = format!("p{}", pre.len());
+			pre.push((rst.clone(), (*y).clone(), MValue::Proj(v, Side::Rst)));
+			self.flatten(f, MAtom::Var(fst), &x, pre, args)?;
+			v = MAtom::Var(rst);
+			t = *y;
+		}
+		Ok(())
+	}
+
+	/// The MIR function that a trampoline enters: it takes the closure and the scalars of the
+	/// callback's arguments, builds the Iota arguments, runs the action and returns the
+	/// scalar result.
+	fn callback_entry(&mut self, i: usize, c: &mut CTy, clo: &MTy) -> Result<(), String> {
+		let CTy::Callback(sig) = c else {
+			unreachable!("checked by the caller")
+		};
+		// `a -> b -> Unit -> r`, where the `Unit ->` is the world
+		let mut chain = vec![clo.clone()];
+		let mut ptys = Vec::new();
+		let mut t = clo.clone();
+		for _ in 0..sig.params.len() {
+			let MTy::Fn(a, b) = t else {
+				return Err("a callback does not match its type".into());
+			};
+			ptys.push(*a);
+			t = *b;
+			chain.push(t.clone());
+		}
+		let MTy::Fn(_, r) = t else {
+			return Err("a callback does not match its type".into());
+		};
+		let rty = *r;
+		for (c, t) in sig.params.iter_mut().zip(&ptys) {
+			self.resolve_tags(c, t)?;
+		}
+		self.resolve_tags(&mut sig.ret, &rty)?;
+
+		let mut leaves = Vec::new();
+		let mut pre = Vec::new();
+		let mut atoms = Vec::new();
+		for (c, t) in sig.params.iter().zip(&ptys) {
+			atoms.push(self.rebuild(c, t, &mut leaves, &mut pre)?);
+		}
+		let mut body = MExpr::Ret(MAtom::Var("r".into()));
+		let mut lets: Vec<(String, MTy, MValue)> = Vec::new();
+		let mut f = MAtom::Var("clo".into());
+		for (k, arg) in atoms.iter().enumerate() {
+			let name = format!("c{}", k + 1);
+			lets.push((
+				name.clone(),
+				chain[k + 1].clone(),
+				MValue::Apply(f, arg.clone()),
+			));
+			f = MAtom::Var(name);
+		}
+		lets.push(("r".into(), rty.clone(), MValue::Apply(f, MAtom::Unit)));
+		for (n, t, v) in lets.into_iter().rev() {
+			body = MExpr::Let(n, t, v, Box::new(body));
+		}
+		let body = wrap_pre(pre, body);
+		let mut params = vec![("clo".to_string(), clo.clone())];
+		params.extend(leaves);
+		let name = format!("iota.callback.{i}");
+		self.out.push(MFunc {
+			name: name.clone(),
+			borrowed: vec![false; params.len()],
+			params,
+			ret: rty,
+			caf: false,
+			body,
+			span: None,
+		});
+		self.callbacks.push((i, name));
+		Ok(())
+	}
+
+	/// An Iota value of type `t` and C type `c`, made from new parameters that take its
+	/// scalars (in the order `scalar_kinds` gives).
+	fn rebuild(
+		&mut self,
+		c: &CTy,
+		t: &MTy,
+		leaves: &mut Vec<(String, MTy)>,
+		pre: &mut Pre,
+	) -> Result<MAtom, String> {
+		let leaf = |leaves: &mut Vec<(String, MTy)>, t: &MTy| {
+			let n = format!("s{}", leaves.len());
+			leaves.push((n.clone(), t.clone()));
+			MAtom::Var(n)
+		};
+		let mismatch = || "a callback argument does not match its type".to_string();
+		match c {
+			CTy::Int64 { .. } => {
+				let MTy::Prod(x, y) = t else {
+					return Err(mismatch());
+				};
+				let (hi, lo) = (leaf(leaves, x), leaf(leaves, y));
+				let n = format!("v{}", pre.len());
+				pre.push((n.clone(), t.clone(), MValue::Pair(hi, lo)));
+				Ok(MAtom::Var(n))
+			}
+			CTy::Ptr(_) | CTy::Fun(_) => {
+				let MTy::Data(id) = t else {
+					return Err(mismatch());
+				};
+				let payload = self.datas[*id]
+					.ctors
+					.first()
+					.and_then(|c| c.payload.clone())
+					.ok_or_else(mismatch)?;
+				let MTy::Prod(x, y) = &payload else {
+					return Err(mismatch());
+				};
+				let (hi, lo) = (leaf(leaves, x), leaf(leaves, y));
+				let pair = format!("v{}", pre.len());
+				pre.push((pair.clone(), payload.clone(), MValue::Pair(hi, lo)));
+				let n = format!("v{}", pre.len());
+				pre.push((
+					n.clone(),
+					t.clone(),
+					MValue::Ctor {
+						ctor: c.address_ctor().unwrap_or(PTR_CTOR).to_string(),
+						payload: Some(MAtom::Var(pair)),
+					},
+				));
+				Ok(MAtom::Var(n))
+			}
+			CTy::Struct(fields) => {
+				let MTy::Prod(x, y) = t else {
+					return Err(mismatch());
+				};
+				let first = self.rebuild(&fields[0], x, leaves, pre)?;
+				let rest = if fields.len() == 2 {
+					self.rebuild(&fields[1], y, leaves, pre)?
+				} else {
+					self.rebuild(&CTy::Struct(fields[1..].to_vec()), y, leaves, pre)?
+				};
+				let n = format!("v{}", pre.len());
+				pre.push((n.clone(), t.clone(), MValue::Pair(first, rest)));
+				Ok(MAtom::Var(n))
+			}
+			_ => Ok(leaf(leaves, t)),
+		}
+	}
+
+	/// A new foreign operation of the runtime's own, which no source declares.
+	fn synth(&mut self, symbol: &str, params: Vec<CTy>, ret: CTy) -> Intrinsic {
+		let d = Foreign {
+			name: format!("iota:{symbol}"),
+			lib: "iota".into(),
+			symbol: symbol.into(),
+			params,
+			ret,
+			global: false,
+		};
+		self.foreign.push(Some(d));
+		Intrinsic::Foreign((self.foreign.len() - 1) as u16)
+	}
+
+	/// Push the arguments of a variadic call into the C frame, in order, and return (an atom
+	/// for) the token that depends on all of them. Each push takes the previous one's token,
+	/// so they happen in list order whenever the token is demanded.
+	fn variadic_frame(
+		&mut self,
+		i: usize,
+		alts: &[VaAlt],
+		list: &MTy,
+		arg: MAtom,
+		pre: &mut Pre,
+	) -> Result<MAtom, String> {
+		let walker = self.va_walker(i, alts, list)?;
+		let begin = match self.va_begin {
+			Some(b) => b,
+			None => {
+				let Intrinsic::Foreign(b) = self.synth("va_begin", vec![], INT) else {
+					unreachable!()
+				};
+				self.va_begin = Some(b as usize);
+				b as usize
+			}
+		};
+		let b = format!("va{}", pre.len());
+		pre.push((
+			b.clone(),
+			MTy::Int,
+			MValue::Prim(Intrinsic::Foreign(begin as u16), vec![]),
+		));
+		let f = format!("va{}", pre.len());
+		pre.push((
+			f.clone(),
+			MTy::Int,
+			MValue::Call {
+				func: walker,
+				args: vec![arg, MAtom::Var(b)],
+			},
+		));
+		Ok(MAtom::Var(f))
+	}
+
+	/// `walk(list, frame)`: pushes each element of the list and returns the last token.
+	fn va_walker(&mut self, i: usize, alts: &[VaAlt], list: &MTy) -> Result<String, String> {
+		let name = format!("iota.va.{i}");
+		let bad = || "a variadic list does not match its type".to_string();
+		let MTy::Data(lid) = list else {
+			return Err(bad());
+		};
+		let cons = self.datas[*lid]
+			.ctors
+			.iter()
+			.find(|c| c.payload.is_some())
+			.cloned()
+			.ok_or_else(bad)?;
+		let nil = self.datas[*lid]
+			.ctors
+			.iter()
+			.find(|c| c.payload.is_none())
+			.cloned()
+			.ok_or_else(bad)?;
+		let MTy::Prod(elem, _) = cons.payload.clone().ok_or_else(bad)? else {
+			return Err(bad());
+		};
+		let MTy::Data(eid) = *elem else {
+			return Err(bad());
+		};
+		let cell = cons.payload.clone().ok_or_else(bad)?;
+		let mut arms = Vec::new();
+		for alt in alts {
+			let payload = self.datas[eid]
+				.ctors
+				.iter()
+				.find(|c| c.name == alt.ctor)
+				.and_then(|c| c.payload.clone())
+				.ok_or_else(bad)?;
+			let mut leaf = alt.ty.clone();
+			let mut pre = vec![(
+				"y".to_string(),
+				payload.clone(),
+				MValue::Unwrap(MAtom::Var("h".into()), alt.ctor.clone()),
+			)];
+			let mut args = vec![MAtom::Var("f".into())];
+			self.flatten(
+				&mut leaf,
+				MAtom::Var("y".into()),
+				&payload,
+				&mut pre,
+				&mut args,
+			)?;
+			let Intrinsic::Foreign(k) = self.synth("va_push", vec![INT, leaf], INT) else {
+				unreachable!()
+			};
+			let tail = MExpr::Let(
+				"nf".into(),
+				MTy::Int,
+				MValue::Prim(Intrinsic::Foreign(k), args),
+				Box::new(MExpr::Let(
+					"r".into(),
+					MTy::Int,
+					MValue::Call {
+						func: name.clone(),
+						args: vec![MAtom::Var("t".into()), MAtom::Var("nf".into())],
+					},
+					Box::new(MExpr::Ret(MAtom::Var("r".into()))),
+				)),
+			);
+			arms.push(MArm {
+				pat: MPat::Ctor(alt.ctor.clone()),
+				body: wrap_pre(pre, tail),
+			});
+		}
+		let by_ctor = MExpr::Case(MAtom::Var("h".into()), arms);
+		let on_cons = MExpr::Let(
+			"p".into(),
+			cell,
+			MValue::Unwrap(MAtom::Var("l".into()), cons.name.clone()),
+			Box::new(MExpr::Let(
+				"h".into(),
+				(*elem).clone(),
+				MValue::Proj(MAtom::Var("p".into()), Side::Fst),
+				Box::new(MExpr::Let(
+					"t".into(),
+					list.clone(),
+					MValue::Proj(MAtom::Var("p".into()), Side::Rst),
+					Box::new(by_ctor),
+				)),
+			)),
+		);
+		let body = MExpr::Case(
+			MAtom::Var("l".into()),
+			vec![
+				MArm {
+					pat: MPat::Ctor(nil.name),
+					body: MExpr::Ret(MAtom::Var("f".into())),
+				},
+				MArm {
+					pat: MPat::Ctor(cons.name),
+					body: on_cons,
+				},
+			],
+		);
+		self.out.push(MFunc {
+			name: name.clone(),
+			params: vec![("l".into(), list.clone()), ("f".into(), MTy::Int)],
+			borrowed: vec![false, false],
+			ret: MTy::Int,
+			caf: false,
+			body,
+			span: None,
+		});
+		Ok(name)
+	}
+
 	fn extern_fn(&mut self, x: &Extern) -> Result<(), String> {
 		let op = x
 			.intrinsic
@@ -396,6 +820,44 @@ impl<'a> L<'a> {
 				};
 				let args = (0..params.len()).map(a).collect();
 				action(params.clone(), ret_r(res, MValue::Prim(op, args)))
+			}
+			// Like a runtime primitive, but the C function takes scalars: structs and 64-bit
+			// integers are taken apart here, so that strictness analysis and reference
+			// counting see ordinary projections.
+			Foreign(i) => {
+				let mut decl = self.decls[i as usize].clone();
+				// the address of a C variable or function
+				if decl.global {
+					self.foreign[i as usize] = Some(decl);
+					ret_r(ret.clone(), MValue::Prim(op, vec![]))
+				} else {
+					let res = match &ret {
+						MTy::Fn(_, b) => (**b).clone(),
+						_ => MTy::Unit,
+					};
+					let mut pre = Vec::new();
+					let mut args = Vec::new();
+					for (k, c) in decl.params.iter_mut().enumerate() {
+						let t = params[k].1.clone();
+						match c {
+							CTy::Callback(_) => {
+								self.callback_entry(i as usize, c, &t)?;
+								args.push(a(k));
+							}
+							CTy::Va(alts) => {
+								let alts = alts.clone();
+								let frame =
+									self.variadic_frame(i as usize, &alts, &t, a(k), &mut pre)?;
+								args.push(frame);
+							}
+							_ => self.flatten(c, a(k), &t, &mut pre, &mut args)?,
+						}
+					}
+					self.resolve_tags(&mut decl.ret, &res)?;
+					self.foreign[i as usize] = Some(decl);
+					let call = ret_r(res, MValue::Prim(op, args));
+					action(params.clone(), wrap_pre(pre, call))
+				}
 			}
 			IoReturn => action(vec![("a0".into(), params[0].1.clone())], MExpr::Ret(a(0))),
 			IoBind => {

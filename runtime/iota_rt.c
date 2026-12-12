@@ -245,6 +245,37 @@ static char *sb_cstr(StrBuf *b) {
 	return sb_take(b, NULL, 0);
 }
 
+/* ---- helpers for the generated wrappers of `extern` declarations ---------- */
+
+/* A temporary NUL-terminated UTF-8 copy of an Iota string, which is released. An embedded
+ * NUL ends the string as far as C is concerned. */
+char *rt_ffi_cstr(StrBuf *b) {
+	return sb_cstr(b);
+}
+void rt_ffi_free(char *s) {
+	free(s);
+}
+/* Zeroed memory for `n` values of `size` bytes, to be released with C's `free`. */
+void *rt_ffi_alloc(int32_t n, uint64_t size) {
+	if (n < 0) rt_fail("iota: allocation of a negative number of elements");
+	void *p = calloc(n ? (size_t)n : 1, (size_t)size);
+	if (!p) rt_fail("iota: out of memory");
+	return p;
+}
+/* Catches the one bad pointer that can be recognized. */
+void *rt_ffi_deref(void *p) {
+	if (!p) rt_fail("iota: load or store through a null pointer");
+	return p;
+}
+/* Copies a C string returned by a foreign function. C keeps ownership of the original. */
+uint32_t *rt_ffi_string(const char *s, uint64_t *len) {
+	if (!s) rt_fail("iota: tried to read a String from a null pointer");
+	size_t n = strlen(s);
+	uint32_t *out = rt_buf_alloc(n ? n : 1);
+	*len = utf8_decode((const unsigned char *)s, n, out);
+	return out;
+}
+
 /* Writes all of `s` to the file descriptor, retrying on EINTR and short writes. */
 static void write_all(int fd, const char *s, size_t n) {
 	size_t off = 0;
@@ -294,18 +325,31 @@ static uint32_t *status_empty(uint64_t *len) {
 
 /* error kinds; keep in sync with `IOError` in std/io.iota */
 enum { E_OK = 0, E_NOT_FOUND = 1, E_PERMISSION = 2, E_EXISTS = 3, E_IS_DIR = 4, E_NOT_DIR = 5,
-       E_NOT_EMPTY = 6, E_INVALID = 7, E_OTHER = 8, E_UNEXPECTED_EOF = 9 };
+       E_NOT_EMPTY = 6, E_INVALID = 7, E_OTHER = 8, E_UNEXPECTED_EOF = 9
+     };
 
 static int err_kind(int e) {
 	switch (e) {
-	case ENOENT: return E_NOT_FOUND;
-	case EACCES: case EPERM: case EROFS: return E_PERMISSION;
-	case EEXIST: return E_EXISTS;
-	case EISDIR: return E_IS_DIR;
-	case ENOTDIR: return E_NOT_DIR;
-	case ENOTEMPTY: return E_NOT_EMPTY;
-	case EINVAL: case ENAMETOOLONG: case ELOOP: return E_INVALID;
-	default: return E_OTHER;
+	case ENOENT:
+		return E_NOT_FOUND;
+	case EACCES:
+	case EPERM:
+	case EROFS:
+		return E_PERMISSION;
+	case EEXIST:
+		return E_EXISTS;
+	case EISDIR:
+		return E_IS_DIR;
+	case ENOTDIR:
+		return E_NOT_DIR;
+	case ENOTEMPTY:
+		return E_NOT_EMPTY;
+	case EINVAL:
+	case ENAMETOOLONG:
+	case ELOOP:
+		return E_INVALID;
+	default:
+		return E_OTHER;
 	}
 }
 static uint32_t *status_errno(int e, uint64_t *len) {
@@ -724,7 +768,8 @@ int32_t rt_rng_seed(void) {
 
 #define KEY_BASE 0x110000
 enum { K_UP = 1, K_DOWN, K_RIGHT, K_LEFT, K_HOME, K_END, K_INSERT, K_DELETE, K_PGUP, K_PGDN,
-       K_F1 = 16, K_RESIZE = 255 };
+       K_F1 = 16, K_RESIZE = 255
+     };
 
 static struct termios term_orig;
 static int term_have_orig, term_is_raw;
@@ -857,14 +902,25 @@ static int32_t decode_escape(void) {
 	if (b == 'O') { /* SS3: F1..F4, and arrows in application mode */
 		int c = next_byte_within(25);
 		switch (c) {
-		case 'A': return KEY_BASE + K_UP;
-		case 'B': return KEY_BASE + K_DOWN;
-		case 'C': return KEY_BASE + K_RIGHT;
-		case 'D': return KEY_BASE + K_LEFT;
-		case 'H': return KEY_BASE + K_HOME;
-		case 'F': return KEY_BASE + K_END;
-		case 'P': case 'Q': case 'R': case 'S': return KEY_BASE + K_F1 + (c - 'P');
-		default: return K_SKIP;
+		case 'A':
+			return KEY_BASE + K_UP;
+		case 'B':
+			return KEY_BASE + K_DOWN;
+		case 'C':
+			return KEY_BASE + K_RIGHT;
+		case 'D':
+			return KEY_BASE + K_LEFT;
+		case 'H':
+			return KEY_BASE + K_HOME;
+		case 'F':
+			return KEY_BASE + K_END;
+		case 'P':
+		case 'Q':
+		case 'R':
+		case 'S':
+			return KEY_BASE + K_F1 + (c - 'P');
+		default:
+			return K_SKIP;
 		}
 	}
 	if (b != '[') {
@@ -884,26 +940,54 @@ static int32_t decode_escape(void) {
 	}
 	if (np < 4) params[np++] = cur < 0 ? 0 : cur;
 	switch (c) {
-	case 'A': return KEY_BASE + K_UP;
-	case 'B': return KEY_BASE + K_DOWN;
-	case 'C': return KEY_BASE + K_RIGHT;
-	case 'D': return KEY_BASE + K_LEFT;
-	case 'H': return KEY_BASE + K_HOME;
-	case 'F': return KEY_BASE + K_END;
+	case 'A':
+		return KEY_BASE + K_UP;
+	case 'B':
+		return KEY_BASE + K_DOWN;
+	case 'C':
+		return KEY_BASE + K_RIGHT;
+	case 'D':
+		return KEY_BASE + K_LEFT;
+	case 'H':
+		return KEY_BASE + K_HOME;
+	case 'F':
+		return KEY_BASE + K_END;
 	case '~':
 		switch (params[0]) {
-		case 1: case 7: return KEY_BASE + K_HOME;
-		case 2: return KEY_BASE + K_INSERT;
-		case 3: return KEY_BASE + K_DELETE;
-		case 4: case 8: return KEY_BASE + K_END;
-		case 5: return KEY_BASE + K_PGUP;
-		case 6: return KEY_BASE + K_PGDN;
-		case 11: case 12: case 13: case 14: case 15: return KEY_BASE + K_F1 + (params[0] - 11);
-		case 17: case 18: case 19: case 20: case 21: return KEY_BASE + K_F1 + 5 + (params[0] - 17);
-		case 23: case 24: return KEY_BASE + K_F1 + 10 + (params[0] - 23);
-		default: return K_SKIP;
+		case 1:
+		case 7:
+			return KEY_BASE + K_HOME;
+		case 2:
+			return KEY_BASE + K_INSERT;
+		case 3:
+			return KEY_BASE + K_DELETE;
+		case 4:
+		case 8:
+			return KEY_BASE + K_END;
+		case 5:
+			return KEY_BASE + K_PGUP;
+		case 6:
+			return KEY_BASE + K_PGDN;
+		case 11:
+		case 12:
+		case 13:
+		case 14:
+		case 15:
+			return KEY_BASE + K_F1 + (params[0] - 11);
+		case 17:
+		case 18:
+		case 19:
+		case 20:
+		case 21:
+			return KEY_BASE + K_F1 + 5 + (params[0] - 17);
+		case 23:
+		case 24:
+			return KEY_BASE + K_F1 + 10 + (params[0] - 23);
+		default:
+			return K_SKIP;
 		}
-	default: return K_SKIP;
+	default:
+		return K_SKIP;
 	}
 }
 
@@ -990,7 +1074,9 @@ uint32_t *rt_proc_run(StrBuf *spec, StrBuf *input, int32_t mode, uint64_t *len) 
 	int out_p[2] = {-1, -1}, err_p[2] = {-1, -1}, in_p[2] = {-1, -1}, exec_p[2];
 	if (pipe(exec_p) != 0 || (capture && (pipe(out_p) != 0 || pipe(in_p) != 0 || (mode == 0 && pipe(err_p) != 0)))) {
 		int e = errno;
-		free(argv); free(sp); free(in);
+		free(argv);
+		free(sp);
+		free(in);
 		return status_errno(e, len);
 	}
 	fcntl(exec_p[1], F_SETFD, FD_CLOEXEC);
@@ -999,7 +1085,9 @@ uint32_t *rt_proc_run(StrBuf *spec, StrBuf *input, int32_t mode, uint64_t *len) 
 	pid_t pid = fork();
 	if (pid < 0) {
 		int e = errno;
-		free(argv); free(sp); free(in);
+		free(argv);
+		free(sp);
+		free(in);
 		return status_errno(e, len);
 	}
 	if (pid == 0) {
@@ -1026,7 +1114,8 @@ uint32_t *rt_proc_run(StrBuf *spec, StrBuf *input, int32_t mode, uint64_t *len) 
 	/* did exec fail? */
 	int child_err = 0;
 	ssize_t er;
-	do er = read(exec_p[0], &child_err, sizeof child_err); while (er < 0 && errno == EINTR);
+	do er = read(exec_p[0], &child_err, sizeof child_err);
+	while (er < 0 && errno == EINTR);
 	close(exec_p[0]);
 
 	Bytes out = {0}, err = {0};
@@ -1040,14 +1129,32 @@ uint32_t *rt_proc_run(StrBuf *spec, StrBuf *input, int32_t mode, uint64_t *len) 
 		int in_fd = in_p[1], out_fd = out_p[0], err_fd = mode == 0 ? err_p[0] : -1;
 		/* a blocking write of a big input would stall while the child waits for us to read */
 		fcntl(in_fd, F_SETFL, fcntl(in_fd, F_GETFL) | O_NONBLOCK);
-		if (in_n == 0) { close(in_fd); in_fd = -1; }
+		if (in_n == 0) {
+			close(in_fd);
+			in_fd = -1;
+		}
 		unsigned char tmp[8192];
 		while (in_fd >= 0 || out_fd >= 0 || err_fd >= 0) {
 			struct pollfd p[3];
 			int np = 0, which[3];
-			if (in_fd >= 0) { p[np] = (struct pollfd){in_fd, POLLOUT, 0}; which[np++] = 0; }
-			if (out_fd >= 0) { p[np] = (struct pollfd){out_fd, POLLIN, 0}; which[np++] = 1; }
-			if (err_fd >= 0) { p[np] = (struct pollfd){err_fd, POLLIN, 0}; which[np++] = 2; }
+			if (in_fd >= 0) {
+				p[np] = (struct pollfd) {
+					in_fd, POLLOUT, 0
+				};
+				which[np++] = 0;
+			}
+			if (out_fd >= 0) {
+				p[np] = (struct pollfd) {
+					out_fd, POLLIN, 0
+				};
+				which[np++] = 1;
+			}
+			if (err_fd >= 0) {
+				p[np] = (struct pollfd) {
+					err_fd, POLLIN, 0
+				};
+				which[np++] = 2;
+			}
 			if (poll(p, (nfds_t)np, -1) < 0) {
 				if (errno == EINTR) continue;
 				break;
@@ -1058,7 +1165,10 @@ uint32_t *rt_proc_run(StrBuf *spec, StrBuf *input, int32_t mode, uint64_t *len) 
 					ssize_t w = write(in_fd, in + woff, in_n - woff);
 					if (w > 0) woff += (size_t)w;
 					if (w < 0 && errno != EINTR && errno != EAGAIN) woff = in_n; /* the child stopped reading */
-					if (woff >= in_n) { close(in_fd); in_fd = -1; }
+					if (woff >= in_n) {
+						close(in_fd);
+						in_fd = -1;
+					}
 				}
 				else {
 					int fd = which[i] == 1 ? out_fd : err_fd;
@@ -1066,7 +1176,8 @@ uint32_t *rt_proc_run(StrBuf *spec, StrBuf *input, int32_t mode, uint64_t *len) 
 					if (r > 0) bytes_add(which[i] == 1 ? &out : &err, tmp, (size_t)r);
 					else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
 						close(fd);
-						if (which[i] == 1) out_fd = -1; else err_fd = -1;
+						if (which[i] == 1) out_fd = -1;
+						else err_fd = -1;
 					}
 				}
 			}
@@ -1083,9 +1194,12 @@ uint32_t *rt_proc_run(StrBuf *spec, StrBuf *input, int32_t mode, uint64_t *len) 
 	}
 	int st = 0;
 	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-	free(argv); free(sp); free(in);
+	free(argv);
+	free(sp);
+	free(in);
 	if (er > 0) {
-		free(out.d); free(err.d);
+		free(out.d);
+		free(err.d);
 		return status_errno(child_err, len); /* could not start the program */
 	}
 	int code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 255;
@@ -1119,8 +1233,10 @@ uint32_t *rt_proc_run(StrBuf *spec, StrBuf *input, int32_t mode, uint64_t *len) 
 	res[k++] = 0;
 	for (uint64_t i = 0; i < on; i++) res[k++] = o[i];
 	for (uint64_t i = 0; i < en; i++) res[k++] = e[i];
-	rt_free(o); rt_free(e);
-	free(out.d); free(err.d);
+	rt_free(o);
+	rt_free(e);
+	free(out.d);
+	free(err.d);
 	*len = total;
 	return res;
 }

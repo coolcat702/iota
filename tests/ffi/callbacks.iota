@@ -1,0 +1,144 @@
+module Main |=
+
+import std/ffi.iota
+
+extern type Counter;
+
+type Channel = Red + Green + Blue;
+type Vector2 = Float32 * Float32;
+
+# ---- globals ----
+extern "ffitest" "t_answer"
+let answer_at : Ptr Int32 = _;
+extern "ffitest" "t_add"
+let add_ptr : FunPtr (Int32 -> Int32 -> IO Int32) = _;
+
+extern "iota" "load"
+let load_int : Ptr Int32 -> IO Int32 = _;
+extern "iota" "store"
+let store_int : Ptr Int32 -> Int32 -> IO Unit = _;
+extern "iota" "alloc"
+let alloc_int : Int -> IO (Ptr Int32) = _;
+extern "iota" "offset"
+let int_at : Ptr Int32 -> Int -> IO (Ptr Int32) = _;
+
+# ---- calling function pointers ----
+extern "iota" "call"
+let call_add : FunPtr (Int32 -> Int32 -> IO Int32) -> Int32 -> Int32 -> IO Int32 = _;
+extern "ffitest" "t_get_add"
+let get_add : IO (FunPtr (Int32 -> Int32 -> IO Int32)) = _;
+
+# ---- callbacks ----
+extern "iota" "callback"
+let make_unary : (Int32 -> IO Int32) -> IO (FunPtr (Int32 -> IO Int32)) = _;
+extern "ffitest" "t_apply"
+let apply : FunPtr (Int32 -> IO Int32) -> Int32 -> IO Int32 = _;
+
+extern "iota" "callback"
+let make_cmp : (Ptr Int32 -> Ptr Int32 -> IO Int32) -> IO (FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32)) = _;
+extern "ffitest" "t_sort"
+let sort : Ptr Int32 -> Int32 -> FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32) -> IO Unit = _;
+
+extern "iota" "callback"
+let make_fold : (Float64 -> Channel -> Vector2 -> Int64 -> Ptr Counter -> IO Float64)
+    -> IO (FunPtr (Float64 -> Channel -> Vector2 -> Int64 -> Ptr Counter -> IO Float64)) = _;
+extern "ffitest" "t_fold"
+let fold : FunPtr (Float64 -> Channel -> Vector2 -> Int64 -> Ptr Counter -> IO Float64) -> Int32 -> IO Float64 = _;
+
+extern "iota" "callback"
+let make_pick : (Channel -> Bool -> IO Channel) -> IO (FunPtr (Channel -> Bool -> IO Channel)) = _;
+extern "ffitest" "t_pick"
+let pick : FunPtr (Channel -> Bool -> IO Channel) -> Channel -> IO Channel = _;
+
+extern "iota" "callback"
+let make_each : (Int32 -> IO Unit) -> IO (FunPtr (Int32 -> IO Unit)) = _;
+extern "ffitest" "t_each"
+let each : FunPtr (Int32 -> IO Unit) -> Int32 -> IO Unit = _;
+
+# ---- variadics ----
+type Arg = AInt Int32 + AUInt UInt32 + AChar Char + ALong Int64 + ADouble Float64 + AStr String + APtr (Ptr Int8) + AEnum Channel;
+extern "ffitest" "t_vfmt"
+let printf : String -> List Arg -> IO Int32 = _;
+
+let line : List String -> IO Unit
+    = @ xs -> println (foldr (@ a, rest -> cond (eq (len rest) 0) a (concat a (concat " " rest)) ;) "" xs) ;
+;
+
+let globals : IO Unit
+    = bind (@ p ->
+      bind (@ v -> println v ;) (load_int p) > then
+      < store_int p 50 > then
+      < bind (@ w -> println w ;) (load_int p) ;) (return answer_at) > then
+    < bind (@ r -> println r ;) (call_add add_ptr 20 22) > then
+    < bind (@ f -> bind (@ r -> println r ;) (call_add f 1 2) ;) get_add
+;
+
+let triple : Int32 -> IO Int32 = @ x -> return (mul x 3) ;;
+let use_triple : FunPtr (Int32 -> IO Int32) -> IO Unit
+    = @ f -> bind (@ r -> println r ;) (apply f 14) ;
+;
+
+let by_value : Ptr Int32 -> Ptr Int32 -> IO Int32
+    = @ a, b -> bind (@ x -> bind (@ y -> return (sub y x) ;) (load_int b) ;) (load_int a) ;
+;
+let fill : Ptr Int32 -> IO Unit
+    = @ xs -> store_int xs 5 >
+        then < bind (@ p -> store_int p 1 ;) (int_at xs 1) > then
+        < bind (@ p -> store_int p 4 ;) (int_at xs 2) > then
+        < bind (@ p -> store_int p 3 ;) (int_at xs 3) ;
+;
+let show_all : Ptr Int32 -> Int -> IO Unit
+    = @ xs, i -> cond (eq i 4) (return unit)
+        (bind (@ p -> bind (@ v -> then (show_all xs (add i 1)) (print (concat (show v) " ")) ;) (load_int p) ;) (int_at xs i)) ;
+;
+let sorted : Ptr Int32 -> FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32) -> IO Unit
+    = @ xs, cmp -> fill xs > then < sort xs 4 cmp > then < show_all xs 0 > then < println "end" ;
+;
+let sort_with : Ptr Int32 -> IO Unit
+    = @ xs -> FFI:with_callback (make_cmp by_value) (sorted xs) ;
+;
+
+let lo_of : Int64 -> Int = @ ? (h * l) -> l ;;
+let is_blue : Channel -> Bool = @ ? Channel:Blue -> Bool:True ? _ -> Bool:False ;;
+let folder : Float64 -> Channel -> Vector2 -> Int64 -> Ptr Counter -> IO Float64
+    = @ acc, c, v, id, p -> return (add acc (add (fst v) (cond (FFI:is_null p) (int_to_float (lo_of id)) 0.0))) ;
+;
+let next : Channel -> Bool -> IO Channel
+    = @ ? Channel:Red, b -> return Channel:Green
+        ? Channel:Green, b -> return Channel:Blue
+        ? Channel:Blue, b -> return Channel:Red ;
+;
+let announce : Int32 -> IO Unit = @ i -> println (concat "tick " (show i)) ;;
+
+let callbacks : IO Unit
+    = FFI:with_callback (make_unary triple) use_triple > then
+    < FFI:using (alloc_int 4) sort_with > then
+    < FFI:with_callback (make_fold folder) (@ f -> bind (@ r -> println r ;) (fold f 4) ;) > then
+    < FFI:with_callback (make_pick next) (@ f -> bind (@ r -> println (is_blue r) ;) (pick f Channel:Green) ;) > then
+    < FFI:with_callback (make_each announce) (@ f -> each f 3 ;)
+;
+
+let variadics : IO Unit
+    = bind (@ n -> println n ;) (printf "%d %u %c|%s|%.2f\n" [Arg:AInt (sub 0 5), Arg:AUInt (sub 0 1), Arg:AChar 'x', Arg:AStr "str", Arg:ADouble 2.5]) > then
+    < bind (@ n -> println n ;) (printf "%lld %s\n" [Arg:ALong (1 * 5), Arg:AStr "wide"]) > then
+    < bind (@ n -> println n ;) (printf "none\n" [])
+;
+
+let main : IO Unit = globals > then < callbacks > then < variadics ;
+# out: 42
+# out: 50
+# out: 42
+# out: 3
+# out: 42
+# out: 5 4 3 1 end
+# out: 34
+# out: True
+# out: tick 0
+# out: tick 1
+# out: tick 2
+# out: -5 4294967295 x|str|2.50
+# out: 25
+# out: 4294967301 wide
+# out: 16
+# out: none
+# out: 5

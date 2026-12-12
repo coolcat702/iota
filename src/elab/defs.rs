@@ -844,6 +844,10 @@ impl Elab {
 			return Ok(());
 		}
 		let names: Vec<String> = params.iter().map(|p| p.item.clone()).collect();
+		// `extern type T;`: a data type without constructors
+		if header.opaque {
+			return self.elab_data(&tname, &names, &[], header, span);
+		}
 		if let Type::Match(clauses) = &body.item {
 			return self.elab_type_function(name, params, clauses, header, span);
 		}

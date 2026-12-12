@@ -41,6 +41,8 @@ macro_rules! intrinsics {
 			$($variant,)*
 			/// An effectful runtime primitive from `rtprims::TABLE` (by index).
 			Rt(u8),
+			/// An `extern` declaration, by its index in `ffi::collect`.
+			Foreign(u16),
 		}
 		#[allow(unused)]
 		impl Intrinsic {
@@ -48,6 +50,7 @@ macro_rules! intrinsics {
 				match self {
 					$(Intrinsic::$variant => $key,)*
 					Intrinsic::Rt(i) => crate::rtprims::get(i).key,
+					Intrinsic::Foreign(_) => "foreign",
 				}
 			}
 			fn from_key(k: &str) -> Option<Intrinsic> {
@@ -174,6 +177,12 @@ impl Lang {
 
 	pub fn item(&self, i: LangItem) -> &str {
 		&self.items[&i]
+	}
+
+	/// Record that `canonical` is implemented by foreign declaration `i`.
+	pub fn add_foreign(&mut self, canonical: &str, i: u16) {
+		self.intrinsics
+			.insert(canonical.to_string(), Intrinsic::Foreign(i));
 	}
 
 	/// The prelude binding implemented by intrinsic `canonical`, if it is one.
