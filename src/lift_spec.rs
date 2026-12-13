@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ir::{Arm, Atom, Expr, Function, IrProgram, Name, Value, fn_chain, peel_fn};
+use crate::ir::{Arm, Atom, CasePat, Expr, Function, IrProgram, Name, Value, fn_chain, peel_fn};
 use crate::optimize::{expr_size, expr_vars, flatten, rebuild, referenced_globals};
 use crate::parser::{Literal, Span};
 use crate::typechecker::Ty;
@@ -49,6 +49,28 @@ pub(crate) fn collect_fn_tys(f: &Function) -> HashMap<Name, Ty> {
 	m
 }
 
+/// the variables an expression applies `unwrap` to, lambda bodies included
+fn unwrapped_vars(e: &Expr, out: &mut HashSet<Name>) {
+	match e {
+		Expr::Halt(_) => {}
+		Expr::Case(_, arms) => {
+			for a in arms {
+				unwrapped_vars(&a.body, out);
+			}
+		}
+		Expr::Let(_, _, v, rest) => {
+			match v {
+				Value::Unwrap(Atom::Var(n)) => {
+					out.insert(n.clone());
+				}
+				Value::Lambda(_, _, b) => unwrapped_vars(b, out),
+				_ => {}
+			}
+			unwrapped_vars(rest, out);
+		}
+	}
+}
+
 // Lambda lifting
 
 /// Returns true if anything was lifted. New fns appended, and
@@ -66,7 +88,16 @@ pub fn lambda_lift(program: &mut IrProgram, counter: &Cell<u64>) -> bool {
 		let span = funcs[i].span;
 		let body = std::mem::replace(&mut funcs[i].body, dummy_body());
 		let mut created: Vec<Function> = Vec::new();
-		let body = lift_expr(body, &tys, &owner, span, counter, &mut taken, &mut created);
+		let body = lift_expr(
+			body,
+			&tys,
+			&owner,
+			span,
+			counter,
+			&mut taken,
+			&mut created,
+			&mut Vec::new(),
+		);
 		funcs[i].body = body;
 		if !created.is_empty() {
 			any = true;
@@ -86,6 +117,7 @@ fn lift_expr(
 	counter: &Cell<u64>,
 	taken: &mut HashSet<String>,
 	out: &mut Vec<Function>,
+	known: &mut Vec<(Name, String)>,
 ) -> Expr {
 	let (binds, tail) = flatten(e);
 	let mut new_binds: Binds = Vec::with_capacity(binds.len());
@@ -102,7 +134,7 @@ fn lift_expr(
 				let free_tys: Option<Vec<Ty>> = free.iter().map(|n| tys.get(n).cloned()).collect();
 				let Some(free_tys) = free_tys else {
 					// a captured variable we cannot type: keep the closure, but lift inside it
-					let nb = lift_expr(*body, tys, owner, span, counter, taken, out);
+					let nb = lift_expr(*body, tys, owner, span, counter, taken, out, known);
 					new_binds.push((x, ty, Value::Lambda(p, pty, Box::new(nb))));
 					continue;
 				};
@@ -113,6 +145,31 @@ fn lift_expr(
 					name.push('_');
 				}
 				taken.insert(name.clone());
+
+				// `unwrap x` is only meaningful where the constructor of `x` is known, and a
+				// lifted body is no longer inside the `case` that established it: repeat the
+				// match (one arm) at the top of the new function
+				let mut body = *body;
+				let mut unwrapped = HashSet::new();
+				unwrapped_vars(&body, &mut unwrapped);
+				let mut wrap: Vec<(Name, String)> = Vec::new();
+				for v in &free {
+					if unwrapped.contains(v) {
+						if let Some((_, c)) = known.iter().rev().find(|(n, _)| n == v) {
+							wrap.push((v.clone(), c.clone()));
+						}
+					}
+				}
+				for (v, c) in wrap.into_iter().rev() {
+					body = Expr::Case(
+						Atom::Var(v),
+						vec![Arm {
+							pat: CasePat::Ctor(c),
+							body,
+						}],
+					);
+				}
+				let body = Box::new(body);
 
 				let (_, ret) = peel_fn(&ty, 1);
 				let mut params: Vec<(Name, Ty)> = free.iter().cloned().zip(free_tys).collect();
@@ -154,15 +211,29 @@ fn lift_expr(
 	}
 
 	let tail = match tail {
-		Expr::Case(s, arms) => Expr::Case(
-			s,
-			arms.into_iter()
-				.map(|arm| Arm {
-					pat: arm.pat,
-					body: lift_expr(arm.body, tys, owner, span, counter, taken, out),
-				})
-				.collect(),
-		),
+		Expr::Case(s, arms) => {
+			let s_atom = s.clone();
+			Expr::Case(
+				s,
+				arms.into_iter()
+					.map(|arm| {
+						let pushed = match (&s_atom, &arm.pat) {
+							(Atom::Var(v), CasePat::Ctor(c)) => {
+								known.push((v.clone(), c.clone()));
+								true
+							}
+							_ => false,
+						};
+						let body =
+							lift_expr(arm.body, tys, owner, span, counter, taken, out, known);
+						if pushed {
+							known.pop();
+						}
+						Arm { pat: arm.pat, body }
+					})
+					.collect(),
+			)
+		}
 		other => other,
 	};
 	rebuild(new_binds, tail)
@@ -571,5 +642,65 @@ impl<'a> Spec<'a> {
 			span: func.span,
 		});
 		Some(name)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn named(n: &str) -> Ty {
+		Ty::Named(n.into())
+	}
+
+	/// `case a of Spin -> let f = \u. (let p = unwrap a in p) in f 0`
+	/// The lifted lambda unwraps `a`, so it has to repeat the match that tells which
+	/// constructor `a` is.
+	#[test]
+	fn a_lifted_lambda_keeps_the_constructor_its_unwrap_depends_on() {
+		let act = named("Act");
+		let lam = Value::Lambda(
+			"u".into(),
+			Ty::Int,
+			Box::new(Expr::Let(
+				"p".into(),
+				Ty::Int,
+				Value::Unwrap(Atom::Var("a".into())),
+				Box::new(Expr::Halt(Atom::Var("p".into()))),
+			)),
+		);
+		let fn_ty = Ty::Fn(Box::new(Ty::Int), Box::new(Ty::Int));
+		let body = Expr::Case(
+			Atom::Var("a".into()),
+			vec![Arm {
+				pat: CasePat::Ctor("Act:Spin".into()),
+				body: Expr::Let(
+					"f".into(),
+					fn_ty.clone(),
+					lam,
+					Box::new(Expr::Halt(Atom::Var("f".into()))),
+				),
+			}],
+		);
+		let mut program = IrProgram {
+			functions: vec![Function {
+				name: "g".into(),
+				params: vec![("a".into(), act.clone())],
+				ret: fn_ty.clone(),
+				ty: Ty::Fn(Box::new(act), Box::new(fn_ty)),
+				body,
+				span: Span::new(0, 0, 0),
+			}],
+			externs: vec![],
+		};
+		assert!(lambda_lift(&mut program, &Cell::new(0)));
+		let lifted = &program.functions[1];
+		match &lifted.body {
+			Expr::Case(Atom::Var(v), arms) => {
+				assert_eq!(v, "a");
+				assert!(matches!(&arms[0].pat, CasePat::Ctor(c) if c == "Act:Spin"));
+			}
+			other => panic!("expected a match on `a`, got {other:?}"),
+		}
 	}
 }
