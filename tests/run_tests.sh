@@ -12,6 +12,7 @@
 #                                   header requires <text> to appear in the diagnostics.
 #   tests/trap/<name>.iota          must compile, then stop at run time with an error exit
 #                                   status (1..127).
+#   tests/lang/*.iota               implicit parameters and inferred types, with `# out:` lines
 #   tests/ffi/*.iota                `extern` declarations against tests/ffi/ffitest.c, with
 #                                   `# out:` lines as in tests/pass.
 #
@@ -111,6 +112,33 @@ for f in tests/ffi/*.iota; do
 		flags=()
 		[ "$mode" = aggressive ] && flags=(--opt-mode aggressive)
 		if ! msg=$("$IOTA" "$f" -L "$OUT" -o "$exe" ${flags[@]+"${flags[@]}"} 2>&1); then
+			note "$f [$mode]" "does not compile"
+			echo "$msg" | head -5 | sed 's/^/        /'
+			continue
+		fi
+		got=$(timeout 20 "$exe" 2>&1)
+		code=$?
+		if [ $code -ne 0 ]; then
+			note "$f [$mode]" "exited with status $code"
+		elif [ "$got" != "$want" ]; then
+			note "$f [$mode]" "wrong output"
+			diff <(echo "$want") <(echo "$got") | head -6 | sed 's/^/        /'
+		else
+			pass=$((pass + 1))
+		fi
+	done
+done
+
+# language features: implicit parameters, inferred types, types defined with `let`
+for f in tests/lang/*.iota; do
+	selected "$f" || continue
+	want=$(grep '^# out:' "$f" | sed 's/^# out: \{0,1\}//')
+	[ -n "$want" ] || continue
+	for mode in default aggressive; do
+		exe="$OUT/lang_$(basename "$f" .iota).$mode"
+		flags=()
+		[ "$mode" = aggressive ] && flags=(--opt-mode aggressive)
+		if ! msg=$("$IOTA" "$f" -o "$exe" ${flags[@]+"${flags[@]}"} 2>&1); then
 			note "$f [$mode]" "does not compile"
 			echo "$msg" | head -5 | sed 's/^/        /'
 			continue

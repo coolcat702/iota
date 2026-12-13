@@ -277,6 +277,53 @@ impl Elab {
 			.collect()
 	}
 
+	/// The unsolved metavariables in `t`, once each, in order of appearance (solved ones are
+	/// looked through): with the number of binders it sits under in `t` and its arguments (as
+	/// variable indices) at its first occurrence, `None` if they are not all variables.
+	fn unsolved_in(
+		&mut self,
+		t: &T,
+		out: &mut Vec<(usize, Option<(usize, Vec<usize>)>)>,
+		inner: usize,
+		depth: u32,
+	) {
+		if depth > 200 {
+			return;
+		}
+		let (head, args) = spine_t(t);
+		if let Term::Meta(m) = &*head {
+			match self.k.metas[*m].sol.clone() {
+				Some(sol) => {
+					if let Ok(st) = self.k.quote(0, &sol) {
+						self.unsolved_in(&st, out, inner, depth + 1);
+					}
+				}
+				None => {
+					if !out.iter().any(|(x, _)| x == m) {
+						let vars: Option<Vec<usize>> = args
+							.iter()
+							.map(|a| match &**a {
+								Term::Var(i) => Some(*i),
+								_ => None,
+							})
+							.collect();
+						out.push((*m, vars.map(|v| (inner, v))));
+					}
+				}
+			}
+			for a in &args {
+				self.unsolved_in(a, out, inner, depth);
+			}
+			return;
+		}
+		let ar = self.arity_table();
+		let fc = arity_fn(&ar);
+		map_children(t, inner, &fc, &mut |c, d| {
+			self.unsolved_in(c, out, d, depth);
+			c.clone()
+		});
+	}
+
 	fn unsolved(&self, m: usize) -> ElabError {
 		let mut e = ElabError::new("cannot infer this: a metavariable is left unsolved")
 			.help("add a type annotation, or an explicit argument");
@@ -565,6 +612,12 @@ impl Elab {
 			let r = self.elab_binding_with(b, &key, span, &extra);
 			self.local_defs.truncate(lmark);
 			match r {
+				Err(e) if e.generalize.is_some() => {
+					let n = e.generalize.unwrap_or(0);
+					self.generalize.insert(key.clone(), n);
+					self.discard_created(cmark);
+					self.reset_transient();
+				}
 				Err(e) if !e.needs.is_empty() => {
 					let mut added = false;
 					for n in &e.needs {
@@ -583,10 +636,14 @@ impl Elab {
 					self.discard_created(cmark);
 					return Err(e);
 				}
-				Ok(()) => return Ok(extra),
+				Ok(()) => {
+					self.generalize.remove(&key);
+					return Ok(extra);
+				}
 			}
 		}
 		self.discard_created(cmark);
+		self.generalize.remove(&key);
 		eerr(span, "too many inferred constraints")
 	}
 
@@ -679,8 +736,42 @@ impl Elab {
 		}
 		self.elab_with_clauses(b, &key, span)?;
 		let mut kinds = Vec::new();
+		// an unannotated function whose type has unsolved parts: implicit type parameters
+		// for them (see the end of the body check below), which may pick up class constraints
+		let infer_type = matches!(b.typ.item, Type::Hole)
+			&& matches!(
+				b.value.as_ref().map(|v| &v.item),
+				Some(Expr::Fn(..) | Expr::Match(..))
+			);
+		let ngen = if infer_type {
+			self.generalize.get(&key).copied().unwrap_or(0)
+		} else {
+			0
+		};
+		let mut constraints = b.constraints.clone();
+		let mut gen_names = Vec::new();
+		for j in 0..ngen {
+			let taken = |n: &str| constraints.iter().any(|c| c.item.type_var.item == n);
+			let name = ('a'..='z')
+				.map(String::from)
+				.find(|n| !taken(n))
+				.unwrap_or_else(|| format!("t{j}"));
+			constraints.push(Spanned {
+				item: Constraint {
+					type_var: Spanned {
+						item: name.clone(),
+						span: b.name.span,
+					},
+					class_names: Vec::new(),
+					quantity: Quantity::Zero,
+					kind: None,
+				},
+				span: b.name.span,
+			});
+			gen_names.push(name);
+		}
 		let (cx, infos) =
-			self.elab_binders_from(&Ctx::new(vec![]), &b.constraints, &mut kinds, extra)?;
+			self.elab_binders_from(&Ctx::new(vec![]), &constraints, &mut kinds, extra)?;
 		let (sig_inner, _) = self.infer_sort(&cx, S::T(&b.typ))?;
 		let _n = infos.len();
 		let binder_kinds: Vec<Binder> = infos.iter().map(|i| i.kind).collect();
@@ -703,7 +794,37 @@ impl Elab {
 				self.self_refs.push((0, binder_kinds.clone()));
 				let bt = self.check(&cx2, S::E(e), &sig_val2);
 				self.self_refs.pop();
-				let bt = self.eta_expand(&cx2, &bt?, &sig_val2)?;
+				let bt = bt?;
+				if infer_type {
+					// the type metavariables left in the type become the new parameters
+					let mut left = Vec::new();
+					let sig_now = self.k.quote(cx2.depth(), &sig_val2)?;
+					self.unsolved_in(&sig_now, &mut left, 0, 0);
+					if ngen == 0 && !left.is_empty() {
+						// only a metavariable that stands for a type of the outer context
+						if left.iter().all(|(_, v)| v.is_some()) {
+							let mut err = ElabError::new("generalizing");
+							err.generalize = Some(left.len());
+							return Err(err);
+						}
+					}
+					for (j, (m, occ)) in left.iter().take(ngen).enumerate() {
+						let (inner, vars) = occ.clone().unwrap_or_default();
+						// unified where the occurrence is, so its arguments are in scope
+						let d = cx2.depth() + inner;
+						let spine = vars
+							.iter()
+							.map(|i| crate::dtt::nbe::Elim::App(crate::dtt::nbe::var(d - 1 - i)))
+							.collect();
+						let mv: V = Rc::new(Value::Neutral(Head::Meta(*m), spine));
+						let level = 1 + infos
+							.iter()
+							.position(|i| i.name == gen_names[j])
+							.unwrap_or(0);
+						self.unify(d, &mv, &crate::dtt::nbe::var(level))?;
+					}
+				}
+				let bt = self.eta_expand(&cx2, &bt, &sig_val2)?;
 				let lam = lam_chain(&infos, bt);
 				let ar = self.arity_table();
 				Some(subst(&lam, 0, &Term::global(&key, vec![]), &arity_fn(&ar)))
@@ -1181,8 +1302,7 @@ impl Elab {
 					.chars()
 					.next()
 					.is_some_and(|c| c.is_lowercase() || c == '_')
-					&& !bound_param
-					&& f != tname
+					&& !bound_param && f != tname
 					&& self.lookup(&f).is_none();
 				if !auto {
 					continue;

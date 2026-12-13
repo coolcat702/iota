@@ -560,7 +560,13 @@ pub fn parse(
 		Some(program) => {
 			#[cfg(test)]
 			dump_ast(registry.filename(source_id), &program);
-			Ok(program)
+			let mut diags = Vec::new();
+			exports_need_types(&program.0, &mut diags);
+			if diags.is_empty() {
+				Ok(program)
+			} else {
+				Err(diags)
+			}
 		}
 		None => {
 			if parser.diags.is_empty() {
@@ -569,6 +575,41 @@ pub fn parse(
 					.push(Diagnostic::error("the file could not be parsed", None));
 			}
 			Err(parser.diags)
+		}
+	}
+}
+
+/// An exported binding is part of the module's interface, so its type is written out: a
+/// change to its body must not silently change what importers see.
+fn exports_need_types(items: &[Spanned<TopLevel>], diags: &mut Vec<Diagnostic>) {
+	let exported: Vec<&str> = items
+		.iter()
+		.filter_map(|it| match &it.item {
+			TopLevel::Export(q) => q.0.last().map(String::as_str),
+			_ => None,
+		})
+		.collect();
+	for it in items {
+		match &it.item {
+			TopLevel::Module(_, body) => exports_need_types(body, diags),
+			TopLevel::Binding(b)
+				if matches!(b.typ.item, Type::Hole) && exported.contains(&b.name.item.as_str()) =>
+			{
+				diags.push(
+					Diagnostic::error(
+						format!(
+							"`{}` is exported, so its type must be written out",
+							b.name.item
+						),
+						Some(b.name.span),
+					)
+					.with_help(format!(
+						"add `: Type` after the name: `let {} : ... = ...`",
+						b.name.item
+					)),
+				);
+			}
+			_ => {}
 		}
 	}
 }
@@ -826,6 +867,9 @@ impl Parser {
 					span: Span::new(self.source_id, start.start, item.span.end),
 				})
 			}
+			// `let Vec (n : Nat) a : Type = ...`: a type is a definition like any other, named
+			// with a capital
+			Some(Token::Let) if self.let_defines_type() => self.parse_type_def(registry),
 			Some(Token::Let) => {
 				let binding = self.parse_binding(registry, false, false)?;
 				Some(Spanned {
@@ -989,7 +1033,15 @@ impl Parser {
 
 		let typ = if self.next_is(&Token::Colon) {
 			self.eat(registry, &Token::Colon)?;
-			self.parse_type(registry)?
+			// `: [n : Nat] -> [a : Type] -> ...` binds the same implicit parameters as
+			// `let f (n : Nat) (a : Type) : ...`
+			self.parse_signature(registry, &mut constraints)?
+		} else if !in_class_context && self.next_is(&Token::Eq) {
+			// no annotation: the type is inferred from the body
+			Spanned {
+				item: Type::Hole,
+				span: name.span,
+			}
 		} else {
 			Spanned {
 				item: Type::Var(name.item.clone()),
@@ -1193,6 +1245,38 @@ impl Parser {
 
 	// does the token stream after a binder's `:` look like a kind that is not just a class
 	// name? (`Type`, `K -> K`, `( ... )`). A lone `Nat` / `Eqable` stays a class_names entry.
+	/// At `let`: is this `let Name params : Type = ...`, the definition of a type? A capital
+	/// is not enough (the prelude has `let I a : a -> a`): the signature must end in `Type`.
+	fn let_defines_type(&self) -> bool {
+		let tok = |i: usize| self.peek_at(i).map(|t| &t.item);
+		if !matches!(tok(1), Some(Token::Ident(n)) if n.starts_with(|c: char| c.is_uppercase())) {
+			return false;
+		}
+		let mut i = 2;
+		let mut depth = 0usize;
+		loop {
+			match tok(i) {
+				Some(Token::LParen | Token::LBracket) => depth += 1,
+				Some(Token::RParen | Token::RBracket) => depth = depth.saturating_sub(1),
+				Some(Token::Colon) if depth == 0 => break,
+				Some(Token::Eq | Token::Semi) | None => return false,
+				_ => {}
+			}
+			i += 1;
+		}
+		i += 1;
+		while matches!(tok(i), Some(Token::LBracket)) {
+			while !matches!(tok(i), Some(Token::RBracket) | None) {
+				i += 1;
+			}
+			i += 1;
+			if matches!(tok(i), Some(Token::Arrow)) {
+				i += 1;
+			}
+		}
+		matches!(tok(i), Some(Token::Ident(n)) if n == "Type")
+	}
+
 	fn starts_explicit_kind(&self) -> bool {
 		match self.peek().map(|t| &t.item) {
 			Some(Token::LParen) => true,
@@ -1202,6 +1286,31 @@ impl Parser {
 	}
 
 	// kind ::= atom ('->' kind)?      atom ::= 'Type' | DataName | '(' kind ')'
+	/// `[x : K] ->` at the start of a signature: an implicit parameter of kind `K`.
+	fn parse_implicit_binder(
+		&mut self,
+		registry: &mut SourceRegistry,
+	) -> Option<Spanned<Constraint>> {
+		let begin = self.eat(registry, &Token::LBracket)?.start;
+		// a type or kind parameter is erased; any other is passed at run time unless `0` says
+		// otherwise (the elaborator erases the first kind whatever is written)
+		let quantity = self.parse_quantity_prefix();
+		let var = self.parse_ident(registry)?;
+		self.eat(registry, &Token::Colon)?;
+		let kind = self.parse_kind(registry)?;
+		self.eat(registry, &Token::RBracket)?;
+		self.eat(registry, &Token::Arrow)?;
+		Some(Spanned {
+			item: Constraint {
+				type_var: var,
+				class_names: Vec::new(),
+				quantity,
+				kind: Some(kind),
+			},
+			span: Span::new(self.source_id, begin, self.pos),
+		})
+	}
+
 	fn parse_kind(&mut self, registry: &mut SourceRegistry) -> Option<KindAst> {
 		let tok = self.peek()?.clone();
 		let left = match tok.item {
@@ -1246,10 +1355,8 @@ impl Parser {
 					| Token::FloatLit(_)
 					| Token::StringLit(_)
 					| Token::CharLit(_)
-					| Token::Nil
-					| Token::LBracket
-					| Token::LParen
-					| Token::At
+					| Token::Nil | Token::LBracket
+					| Token::LParen | Token::At
 					| Token::Underscore
 			)
 		) {
@@ -1275,10 +1382,8 @@ impl Parser {
 					| Token::FloatLit(_)
 					| Token::StringLit(_)
 					| Token::CharLit(_)
-					| Token::Nil
-					| Token::LBracket
-					| Token::LParen
-					| Token::At
+					| Token::Nil | Token::LBracket
+					| Token::LParen | Token::At
 					| Token::Underscore
 			)
 		) || (op == InfixOp::Product && self.next_is(&Token::Tilde))
@@ -1566,7 +1671,10 @@ impl Parser {
 		let mut span1 = span0;
 
 		let mut segments = vec![first];
-		while self.next_is(&Token::Colon) {
+		// `Vec : [n : Nat] -> Type` is a name and a signature, `Nat:Succ` a qualified name
+		while self.next_is(&Token::Colon)
+			&& !matches!(self.peek_at(1).map(|t| &t.item), Some(Token::LBracket))
+		{
 			self.eat(registry, &Token::Colon)?;
 			let tok1 = self.peek()?.clone();
 			span1 = tok1.span;
@@ -1941,6 +2049,45 @@ impl Parser {
 		self.parse_type_arrow_rest(registry, left)
 	}
 
+	/// whether the next tokens are `[x : K]` or `[0 x : K]`
+	fn at_implicit_binder(&self) -> bool {
+		self.next_is(&Token::LBracket) && {
+			let q = usize::from(self.is_quantity_literal(1));
+			matches!(self.peek_at(1 + q).map(|t| &t.item), Some(Token::Ident(_)))
+				&& self.nth_is(2 + q, &Token::Colon)
+		}
+	}
+
+	/// The type of a binding. `[x : K] ->` may appear anywhere along its arrow spine, not only
+	/// first: the kind `K` is closed, and implicit arguments are never written at a use, so a
+	/// binder is the same parameter wherever it stands and is hoisted into `constraints`.
+	/// (A binder inside parentheses is a different, higher-rank, thing and is not accepted.)
+	fn parse_signature(
+		&mut self,
+		registry: &mut SourceRegistry,
+		constraints: &mut Vec<Spanned<Constraint>>,
+	) -> Option<Spanned<Type>> {
+		let mut parts = Vec::new();
+		loop {
+			while self.at_implicit_binder() {
+				constraints.push(self.parse_implicit_binder(registry)?);
+			}
+			parts.push(self.parse_type_sum(registry)?);
+			if !self.next_is(&Token::Arrow) {
+				break;
+			}
+			self.eat(registry, &Token::Arrow)?;
+		}
+		let mut t = parts.pop()?;
+		while let Some(l) = parts.pop() {
+			t = Spanned {
+				span: Span::new(self.source_id, l.span.start, t.span.end),
+				item: Type::Fn(Box::new(l), Box::new(t)),
+			};
+		}
+		Some(t)
+	}
+
 	fn parse_type_arrow_rest(
 		&mut self,
 		registry: &mut SourceRegistry,
@@ -2252,7 +2399,11 @@ impl Parser {
 
 	fn parse_type_def(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<TopLevel>> {
 		self.debug_print("parse type def");
-		let start = self.eat(registry, &Token::TypeKw)?.start;
+		let start = if self.next_is(&Token::Let) {
+			self.eat(registry, &Token::Let)?.start
+		} else {
+			self.eat(registry, &Token::TypeKw)?.start
+		};
 		let name = self.parse_qualified(registry)?;
 
 		let mut params = Vec::new();
@@ -2271,6 +2422,13 @@ impl Parser {
 		}
 		if self.next_is(&Token::Colon) {
 			self.eat(registry, &Token::Colon)?;
+			// `: [n : Nat] -> [a : Type] -> Type`: the parameters again, in the signature
+			while self.next_is(&Token::LBracket) {
+				let c = self.parse_implicit_binder(registry)?;
+				header.param_kinds.push(Self::kind_of_binder(&c.item));
+				header.param_quantities.push(Quantity::Omega);
+				params.push(c.item.type_var);
+			}
 			header.result_kind = Some(self.parse_kind(registry)?);
 		}
 		self.eat(registry, &Token::Eq)?;
@@ -2660,6 +2818,87 @@ mod unified_grammar {
 			panic!("no module")
 		};
 		assert!(matches!(&body[0].item, TopLevel::TypeDef(_, _, _, h) if h.opaque));
+	}
+
+	#[test]
+	fn implicit_binders_in_a_signature_are_parameters() {
+		let b = binding("let pair : [a : Type] -> [0 n : Nat] -> a -> a = @ x -> x ;;");
+		let names: Vec<&str> = b
+			.constraints
+			.iter()
+			.map(|c| c.item.type_var.item.as_str())
+			.collect();
+		assert_eq!(names, ["a", "n"]);
+		assert_eq!(b.constraints[0].item.kind, Some(KindAst::Type));
+		assert_eq!(
+			b.constraints[1].item.kind,
+			Some(KindAst::Data("Nat".into()))
+		);
+		// `[a : Type]` is erased by the elaborator whatever is written; `0` erases the other kinds
+		assert_eq!(b.constraints[1].item.quantity, Quantity::Zero);
+		let relevant = binding("let f : [n : Nat] -> Nat = @ x -> n ;;");
+		assert_eq!(relevant.constraints[0].item.quantity, Quantity::Omega);
+		assert!(matches!(b.typ.item, Type::Fn(..)));
+	}
+
+	#[test]
+	fn implicit_binders_may_follow_explicit_arguments() {
+		let b = binding("let f : a -> [n : Nat] -> [0 m : Nat] -> n = @ x -> x ;;");
+		let names: Vec<&str> = b
+			.constraints
+			.iter()
+			.map(|c| c.item.type_var.item.as_str())
+			.collect();
+		assert_eq!(names, ["n", "m"]);
+		assert!(matches!(b.typ.item, Type::Fn(..)));
+	}
+
+	#[test]
+	fn let_defines_a_type_like_type_does() {
+		let defs = |src: &str| match &parse_src(src).0[0].item {
+			TopLevel::Module(_, body) => body.clone(),
+			_ => panic!("a module"),
+		};
+		let shape = |src: &str| match &defs(src)[0].item {
+			TopLevel::TypeDef(n, ps, _, h) => (
+				n.item.0.join(":"),
+				ps.iter().map(|p| p.item.clone()).collect::<Vec<_>>(),
+				h.param_kinds.clone(),
+				h.result_kind.clone(),
+			),
+			other => panic!("a type definition, got {other:?}"),
+		};
+		let old = shape("module T |=\ntype Vec (n : Nat) a : Type = Nil : Vec 0 a;\n");
+		assert_eq!(
+			old,
+			shape("module T |=\nlet Vec (n : Nat) a : Type = Nil : Vec 0 a;\n")
+		);
+		assert_eq!(
+			old.0.clone(),
+			shape("module T |=\nlet Vec : [n : Nat] -> [a : Type] -> Type = Nil : Vec 0 a;\n").0
+		);
+		// a capital alone does not make a type: the prelude has `let I a : a -> a`
+		assert!(matches!(
+			&defs("module T |=\nlet I a : a -> a = @ x -> x ;;\n")[0].item,
+			TopLevel::Binding(_)
+		));
+		// `Name : [`, a signature, is not a qualified name
+		assert!(matches!(
+			&defs("module T |=\nlet C : Type = R + G;\n")[0].item,
+			TopLevel::TypeDef(..)
+		));
+	}
+
+	#[test]
+	fn a_missing_annotation_is_inferred() {
+		let b = binding("let s = \"hello\";");
+		assert!(matches!(b.typ.item, Type::Hole));
+	}
+
+	#[test]
+	fn an_exported_binding_needs_its_type() {
+		assert!(!parses("module M |=\nexport s\nlet s = 1;\n"));
+		assert!(parses("module M |=\nexport s\nlet s : Int = 1;\n"));
 	}
 
 	#[test]

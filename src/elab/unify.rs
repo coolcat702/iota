@@ -149,6 +149,15 @@ impl Elab {
 				}
 				Ok(())
 			}
+			// offset arithmetic: `?n + 1 =?= Succ k`, `?n + 3 =?= k + 2`, `?n + 2 =?= 5`: cancel what
+			// the sides share and unify what is left
+			_ if (self.k.is_add(a) || self.k.is_add(b))
+				&& self.k.is_arith(a)
+				&& self.k.is_arith(b)
+				&& self.offset_unify(d, a, b)? =>
+			{
+				Ok(())
+			}
 			// arithmetic cancellation: Succ ?n =?= 3, ?n + 2 =?= 5
 			(Value::Lit(Lit::Nat(n)), Value::Con(c, 1, _, args))
 			| (Value::Con(c, 1, _, args), Value::Lit(Lit::Nat(n)))
@@ -170,6 +179,21 @@ impl Elab {
 				self.unfold_unify(d, a, b)
 			}
 			_ => self.finish_conv(d, a, b),
+		}
+	}
+
+	/// Cancel the monomials the two sides of a Nat equation share and unify the remainders.
+	/// `false` if the equation is not of the simple shape (nothing was done then).
+	fn offset_unify(&mut self, d: usize, a: &V, b: &V) -> ER<bool> {
+		use crate::dtt::conv::NatRes;
+		match self.k.nat_residual(d, a, b)? {
+			None => Ok(false),
+			Some(NatRes::Equal) => Ok(true),
+			Some(NatRes::Clash) => Err(self.mismatch(d, a, b)),
+			Some(NatRes::Residual(x, y)) => {
+				self.unify(d, &x, &y)?;
+				Ok(true)
+			}
 		}
 	}
 

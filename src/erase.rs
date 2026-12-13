@@ -893,10 +893,36 @@ impl<'a> Er<'a> {
 			// scrutinee is this constructor. Solving a variable refines it for the branch, so the
 			// types below (and `tr`) see the types the branch is checked at.
 			let mark = self.e.k.refinements.len();
+			// erased fields that a relevant index pins down (`Succ n'` against a runtime `n`):
+			// (field, runtime Nat variable, predecessors to take)
+			let mut forced: Vec<(usize, String, usize)> = Vec::new();
 			let possible = {
 				let d = self.e.k.datas[data].clone();
 				let (_, cidx) = crate::dtt::Kernel::split_args(&d, &res_args);
 				let (_, sidx) = crate::dtt::Kernel::split_args(&d, &args);
+				for (c, s) in cidx.iter().zip(sidx.iter()) {
+					let mut depth = 0;
+					let mut c = self.fo(c)?;
+					let s = self.fo(s)?;
+					while let Value::Con(n, 1, _, a) = &*c.clone() {
+						if &**n != "Nat" || a.len() != 1 {
+							break;
+						}
+						depth += 1;
+						c = self.fo(&a[0])?;
+					}
+					if let (Value::Neutral(Head::Var(f), e1), Value::Neutral(Head::Var(sl), e2)) =
+						(&*c, &*s)
+					{
+						if e1.is_empty() && e2.is_empty() && *f >= base && *f < base + nf {
+							if let Some(Ent::Rt(x)) = self.locs.get(*sl).map(|l| l.ent.clone()) {
+								if depth > 0 {
+									forced.push((*f - base, x, depth));
+								}
+							}
+						}
+					}
+				}
 				let mut u = k2s(self.e.k.unify_all(base + nf, &cidx, &sidx))?;
 				if matches!(u, crate::dtt::conv::Unif::Ok) {
 					if let Some(xl) = xlevel {
@@ -1002,6 +1028,33 @@ impl<'a> Er<'a> {
 					}
 				}
 			}
+			// recover an erased index field from the relevant index it is forced by
+			for (fi, x, depth) in &forced {
+				if kinds[*fi] == Bk::Rt {
+					continue;
+				}
+				let int = Ty::Int;
+				let sub = self.builtin_extern(
+					"Int:sub",
+					Ty::Fn(
+						Box::new(int.clone()),
+						Box::new(Ty::Fn(Box::new(int.clone()), Box::new(int.clone()))),
+					),
+				);
+				let t1 = self.fresh("pred_f");
+				pre.push((
+					t1.clone(),
+					Ty::Fn(Box::new(int.clone()), Box::new(int.clone())),
+					IrValue::App(sub, Atom::Var(x.clone())),
+				));
+				let p = self.fresh("forced");
+				pre.push((
+					p.clone(),
+					int,
+					IrValue::App(Atom::Var(t1), Atom::Lit(Literal::Int(*depth as i32))),
+				));
+				self.locs[base + *fi].ent = Ent::Rt(p);
+			}
 			let body = self.lower_body(&b.body, exp);
 			self.pop_locals(nf);
 			self.e.k.refinements.truncate(mark);
@@ -1074,7 +1127,10 @@ impl<'a> Er<'a> {
 				let loc = self.locs[l].clone();
 				match loc.ent {
 					Ent::Rt(n) => Ok((Atom::Var(n), loc.ty)),
-					Ent::Erased => Err("an erased variable is used at run time".into()),
+					Ent::Erased => Err("an erased variable is used at run time: it exists only in types, like the index of a \
+						 pattern. A `[x : K]` parameter that is passed it here is passed at run time; write `[0 x : K]` \
+						 to erase it"
+					.into()),
 					Ent::Dict(_) => Err("a dictionary is used as a value".into()),
 				}
 			}

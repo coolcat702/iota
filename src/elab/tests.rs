@@ -471,6 +471,35 @@ mod unifier {
 	}
 
 	#[test]
+	fn offset_arithmetic_cancels_shared_terms() {
+		run(|| {
+			let mut e = Elab::new();
+			let nt = nat(&mut e);
+			let cx = Ctx::new(vec![]).bind("k", nt, Qty::Many);
+			let k = var(0);
+			// ?n + 1 =?= Succ k  ==>  ?n = k
+			let (_, n) = e.fresh_meta(&cx);
+			let sum = e.k.prim(Prim::NatAdd, n.clone(), lit_nat(1u32)).unwrap();
+			let sk = succ(&mut e, k.clone());
+			e.unify(1, &sum, &sk).unwrap();
+			let f = e.k.force(&n).unwrap();
+			assert!(e.k.try_conv(1, &f, &k));
+			// ?m + 2 =?= k + 3  ==>  ?m = k + 1
+			let (_, m) = e.fresh_meta(&cx);
+			let l = e.k.prim(Prim::NatAdd, m.clone(), lit_nat(2u32)).unwrap();
+			let r = e.k.prim(Prim::NatAdd, k.clone(), lit_nat(3u32)).unwrap();
+			e.unify(1, &l, &r).unwrap();
+			let f = e.k.force(&m).unwrap();
+			let want = e.k.prim(Prim::NatAdd, k.clone(), lit_nat(1u32)).unwrap();
+			assert!(e.k.try_conv(1, &f, &want));
+			// ?p + 1 =?= 0 has no solution
+			let (_, p) = e.fresh_meta(&cx);
+			let s1 = e.k.prim(Prim::NatAdd, p, lit_nat(1u32)).unwrap();
+			assert!(e.unify(1, &s1, &lit_nat(0u32)).is_err());
+		});
+	}
+
+	#[test]
 	fn first_order_approximation_is_not_used_against_a_flexible_head() {
 		run(|| {
 			let mut e = Elab::new();
@@ -1893,4 +1922,24 @@ mod and_patterns {
 			));
 		});
 	}
+}
+
+#[test]
+fn an_unannotated_function_is_generalized() {
+	run(|| {
+		// each use picks its own type
+		ok("module Main |=\n\
+			let ident = @ x -> x ;;\n\
+			let compose = @ f, g, x -> f (g x) ;;\n\
+			let a : Nat = ident 3\n;\n\
+			let b : Bool = ident Bool:True\n;\n\
+			let c : Nat = compose ident ident 2\n;\n");
+		// its type is what the body makes it, not more general
+		fails(
+			"module Main |=\n\
+			let inc = @ x -> Nat:Succ x ;;\n\
+			let bad : Bool = inc 1\n;\n",
+			"mismatch",
+		);
+	});
 }

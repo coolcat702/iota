@@ -78,7 +78,7 @@ Define a function using the type `T -> U`. A function value is defined with `@x 
 # let f = λx.M
 let f
     : Int -> Int
-    =@ x -> mul 2 x;
+    = @x -> mul 2 x;
 ;
 ```
 
@@ -416,7 +416,7 @@ A data type's header positions are _parameters_ or _indices_, decided by whether
 constructor result repeats them unchanged.
 
 ```
-type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a;
+let Vec (n : Nat) a : Type = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a;
 
 let append a n m : Vec n a -> Vec m a -> Vec (Nat:add n m) a = @
     ? Vec:Nil, ys                -> ys ;
@@ -431,6 +431,59 @@ let head a n : Vec (Nat:Succ n) a -> a = @
 Type parameters stay implicit (`a`, `n`, `m` above) and are inferred by unification.
 `(n : Nat) -> T` takes a real `Nat` value; `(0 n : Nat) -> T` is erased, and callers do not
 pass it. `(n : Nat) * T` is a dependent pair; `(0 n : Nat) * T` erases the first component.
+
+A type is defined with `let` like anything else: a capitalized name whose signature ends in
+`Type`. The parameters may be in the header or, as binders, in the signature; both mean
+the same, and `type Vec ... = ...` is the older spelling of the first:
+
+```
+let Vec (n : Nat) a : Type = ...
+let Vec : [n : Nat] -> [a : Type] -> Type = ...
+```
+
+In a type definition the binders are the type's parameters and indices, written out in
+full at each use (`Vec 3 Int`); only functions take them implicitly.
+
+Implicit parameters can also be written as binders in the signature. These two
+mean the same:
+
+```
+let append a n m : Vec n a -> Vec m a -> Vec (Nat:add n m) a = ...
+let append : [n : Nat] -> [m : Nat] -> [a : Type] -> Vec n a -> Vec m a -> Vec (Nat:add n m) a = ...
+```
+
+A `[x : K]` binder is solved by unification at each use, like the type variables of the first
+form. A type or kind parameter (`[a : Type]`) is erased. Any other is _relevant_: it is a value
+passed at run time, read off the types at the call site, so `natlen : [n : Nat] -> Vec n a -> Nat`
+can return its `n`. Write `[0 n : Nat]` to erase it. A relevant implicit must be computable where
+it is passed. An index that a pattern pins down is recovered at run time from the relevant index
+it matches: in `append`, matching `Cons` against a relevant `n` binds the hidden `n'` as `n - 1`,
+so the recursive call has its `n`. Only `Nat` successor patterns are recovered this way; an index
+the patterns do not determine from a relevant one is still an error (erase it with `[0 n : Nat]`).
+
+How implicit arguments are solved: by higher-order pattern unification (`?m x y =?= t` with
+distinct variables), with pruning of metavariables that mention variables out of scope,
+intersection for flex-flex problems (`?m x y =?= ?m y x`), first-order approximation against rigid
+heads (`?f a =?= List Int`), and postponement of constraints that are not decidable yet (retried
+as more is solved). Index arithmetic is solved by _offset unification_: both sides are read as
+polynomials, what they share is cancelled, and the remainder is unified, so `?n + 1 =?= Succ k`
+gives `?n = k`, `?m + 2 =?= k + 3` gives `?m = k + 1`, and `0 =?= n + 1` is impossible. The same
+rule decides which constructors a match on `Vec (n + 1) a` can have. Equations such as
+`?n + ?m =?= 5` have no unique solution and wait until one side is known.
+
+A binder may stand anywhere along the arrow spine of a signature, not only first:
+`let f : [a : Type] -> a -> [n : Nat] -> Vec n a -> Nat`. Since a kind is closed and implicit
+arguments are never written at a use, the binder means the same wherever it stands. It is
+hoisted to the front, so it may also be used in the types to its left. A binder inside
+parentheses (`([n : Nat] -> ...) -> ...`, a higher-rank type) is not accepted.
+
+A top-level `let` may leave out its type when the body determines it: `let s = "hello";`,
+`let inc = @ x -> add x 1 ;;`. When the body is a function (`@ x -> ...` or `@ ? ...`), whatever
+type is still unknown afterwards becomes an implicit type parameter, so `let ident = @ x -> x ;;`
+works at every type, like `let ident a : a -> a`. Other values are not generalized, so
+`let xs = [];` is an error until its type is fixed. Class constraints on such a parameter are
+inferred too (`let sh = @ x -> show x ;;` takes any showable `x`). An `export`ed binding
+always needs its type written.
 
 ### Pattern matching on indexed families
 

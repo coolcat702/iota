@@ -1,0 +1,64 @@
+module Main |=
+
+# a type defined with `let`; its parameters may be written in the signature
+let Vec (n : Nat) a : Type = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a;
+let Pairs : [n : Nat] -> [a : Type] -> Type = PNil : Pairs 0 a + PCons ((a * a) * Pairs n a) : Pairs (Nat:Succ n) a;
+
+# implicit binders: erased, solved by unification
+let pair : [a : Type] -> [b : Type] -> a -> b -> (a * b) = @ x, y -> x * y ;;
+let head : [n : Nat] -> [a : Type] -> Vec (Nat:Succ n) a -> a = @ ? Vec:Cons (x * _) -> x ;;
+let append : [n : Nat] -> [m : Nat] -> [a : Type] -> Vec n a -> Vec m a -> Vec (Nat:add n m) a = @
+    ? Vec:Nil, ys -> ys
+    ? Vec:Cons (x * xs), ys -> Vec:Cons (x * append xs ys)
+;;
+
+# a relevant implicit: its value is passed at run time, here read off the type
+let natlen : [n : Nat] -> [a : Type] -> Vec n a -> Nat = @ v -> n ;;
+let rep a : (n : Nat) -> a -> Vec n a = @
+    ? Nat:Zero, x -> Vec:Nil
+    ? Nat:Succ m, x -> Vec:Cons (x * rep m x)
+;;
+let replicate : [n : Nat] -> [a : Type] -> a -> Vec n a = @ x -> rep n x ;;
+
+# no annotations: inferred, and generalized when the body is a function
+let greeting = "hello";
+let inc = @ x -> add x 1 ;;
+let twice = @ f, x -> f (f x) ;;
+let sh = @ x -> show x ;;
+
+let two : Vec 2 Nat = Vec:Cons (1 * Vec:Cons (2 * Vec:Nil));
+let five : Vec 5 Nat = replicate 9;
+let four : Vec 4 Nat = replicate 4;
+
+# implicit binders anywhere along the signature
+let sizes : [a : Type] -> Vec 2 a -> [n : Nat] -> Vec n a -> Nat = @ u, v -> n ;;
+
+# offset arithmetic in indices: `n + 1` against `Succ k`, `n + 2` against `k + 3`
+let hd : [0 n : Nat] -> Vec (Nat:add n 1) Nat -> Nat = @ ? Vec:Cons (x * xs) -> x ;;
+let tl2 : [0 n : Nat] -> Vec (Nat:add n 2) Nat -> Vec n Nat = @ ? Vec:Cons (x * Vec:Cons (y * ys)) -> ys ;;
+let from_succ : [0 k : Nat] -> Vec (Nat:Succ k) Nat -> Nat = @ v -> hd v ;;
+let drop2 : [0 k : Nat] -> Vec (Nat:add k 3) Nat -> Vec (Nat:add k 1) Nat = @ v -> tl2 v ;;
+
+let main : IO Unit =
+    println (fst (pair 3 "x")) > then
+    < println (head (append two five)) > then
+    < println (natlen (append two five)) > then
+    < println (natlen four) > then
+    < println greeting > then
+    < println (sizes two five) > then
+    < println (from_succ two) > then
+    < println (natlen (drop2 five)) > then
+    < println (twice inc 1) > then
+    < println (concat (sh 7) (sh "s"))
+;
+
+# out: 3
+# out: 1
+# out: 7
+# out: 4
+# out: hello
+# out: 5
+# out: 1
+# out: 3
+# out: 3
+# out: 7s

@@ -50,6 +50,9 @@ pub struct ElabError {
 	/// definition needs this constraint (variable, class), which is inferred by elaborating
 	/// it again with the constraint in its header
 	pub needs: Vec<(String, Name)>,
+	/// an unannotated definition whose type has this many unsolved type metavariables: it is
+	/// elaborated again with that many implicit type parameters, which they become
+	pub generalize: Option<usize>,
 }
 
 pub type ER<X> = Result<X, ElabError>;
@@ -62,6 +65,7 @@ impl ElabError {
 			help: None,
 			kind: ErrKind::General,
 			needs: Vec::new(),
+			generalize: None,
 		}
 	}
 	pub fn at(mut self, span: Span) -> ElabError {
@@ -205,6 +209,8 @@ pub struct Elab {
 	/// definitions being elaborated, as variables: (context level, binder kinds), so a
 	/// recursive reference inserts implicit arguments like any other reference
 	pub self_refs: Vec<(usize, Vec<Binder>)>,
+	/// per definition key: how many type parameters to add to an unannotated definition
+	pub generalize: HashMap<String, usize>,
 	pub classes: HashMap<Name, ClassInfo>,
 	/// the dictionary globals of each class, in declaration order (first match wins)
 	pub instances: HashMap<Name, Vec<Name>>,
@@ -237,6 +243,7 @@ impl Elab {
 			cur_span: None,
 			aliases: Vec::new(),
 			self_refs: Vec::new(),
+			generalize: HashMap::new(),
 			classes: HashMap::new(),
 			instances: HashMap::new(),
 			goals: Vec::new(),

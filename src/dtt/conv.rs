@@ -19,6 +19,16 @@ use std::rc::Rc;
 type Mono = Vec<usize>;
 type Poly = BTreeMap<Mono, BigUint>;
 
+/// What is left of an equation between Nat expressions once what both sides share is cancelled
+pub enum NatRes {
+	/// the sides are equal
+	Equal,
+	/// the sides can never be equal
+	Clash,
+	/// equal exactly when these two (simpler) values are
+	Residual(V, V),
+}
+
 /// Outcome of unifying two values for a `Split` branch
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unif {
@@ -282,13 +292,86 @@ impl Kernel {
 		Ok(())
 	}
 
-	fn is_arith(&self, v: &V) -> bool {
+	/// a sum or product that is stuck
+	pub fn is_add(&self, v: &V) -> bool {
+		matches!(
+			&**v,
+			Value::Neutral(Head::Prim(Prim::NatAdd | Prim::NatMul), sp) if sp.len() == 2
+		)
+	}
+
+	pub fn is_arith(&self, v: &V) -> bool {
 		match &**v {
 			Value::Lit(Lit::Nat(_)) => true,
 			Value::Con(n, 1, _, a) => &**n == "Nat" && a.len() == 1,
 			Value::Neutral(Head::Prim(Prim::NatAdd | Prim::NatMul), sp) => sp.len() == 2,
 			_ => false,
 		}
+	}
+
+	/// Offset unification: read both sides as polynomials, cancel the monomials they share
+	/// (`n + 3 = k + 2` leaves `n + 1 = k`), and rebuild what is left when each side is a
+	/// literal, an atom, or an atom plus a literal. `None` if it is not so simple.
+	pub fn nat_residual(&mut self, lvl: usize, a: &V, b: &V) -> Res<Option<NatRes>> {
+		let mut atoms: Vec<V> = Vec::new();
+		let mut pa = self.to_poly(lvl, a, &mut atoms)?;
+		let mut pb = self.to_poly(lvl, b, &mut atoms)?;
+		let keys: Vec<Mono> = pa.keys().filter(|k| pb.contains_key(*k)).cloned().collect();
+		for k in keys {
+			let m = pa[&k].clone().min(pb[&k].clone());
+			for p in [&mut pa, &mut pb] {
+				let e = p.get_mut(&k).expect("a shared monomial");
+				*e -= &m;
+				if e.is_zero() {
+					p.remove(&k);
+				}
+			}
+		}
+		let konst = |p: &Poly| p.get(&Vec::new()).cloned().unwrap_or_default();
+		// a side that is zero cannot equal one that is at least 1
+		for (x, y) in [(&pa, &pb), (&pb, &pa)] {
+			if x.is_empty() && !konst(y).is_zero() {
+				return Ok(Some(NatRes::Clash));
+			}
+		}
+		if pa.is_empty() && pb.is_empty() {
+			return Ok(Some(NatRes::Equal));
+		}
+		// `atom + k` (or `k`): the shape of an index
+		let shape = |p: &Poly| -> Option<(Option<usize>, BigUint)> {
+			let mut at = None;
+			let mut c = BigUint::zero();
+			for (m, n) in p {
+				if m.is_empty() {
+					c = n.clone();
+				} else if m.len() == 1 && n == &BigUint::from(1u32) && at.is_none() {
+					at = Some(m[0]);
+				} else {
+					return None;
+				}
+			}
+			Some((at, c))
+		};
+		let (Some((aa, ca)), Some((ab, cb))) = (shape(&pa), shape(&pb)) else {
+			return Ok(None);
+		};
+		if aa.is_none() && ab.is_none() {
+			return Ok(Some(NatRes::Clash));
+		}
+		let m = ca.clone().min(cb.clone());
+		let build = |at: Option<usize>, c: BigUint| -> V {
+			let c = super::nbe::lit_nat(c);
+			match at {
+				None => c,
+				Some(i) if c.is_zero_lit() => atoms[i].clone(),
+				Some(i) => Rc::new(Value::Neutral(
+					Head::Prim(Prim::NatAdd),
+					vec![Elim::App(atoms[i].clone()), Elim::App(c)],
+				)),
+			}
+		};
+		let (l, r) = (build(aa, ca - &m), build(ab, cb - &m));
+		Ok(Some(NatRes::Residual(l, r)))
 	}
 
 	fn conv_nat(&mut self, lvl: usize, a: &V, b: &V) -> Res<()> {
@@ -585,6 +668,20 @@ impl Kernel {
 					Ok(Unif::Clash)
 				}
 			}
+			// offset arithmetic: `n + 1 = Succ m`, `0 = n + 1`, `n + 2 = k + 1`
+			_ if (self.is_add(&a) || self.is_add(&b)) && self.is_arith(&a) && self.is_arith(&b) => {
+				match self.nat_residual(lvl, &a, &b)? {
+					Some(NatRes::Equal) => Ok(Unif::Ok),
+					Some(NatRes::Clash) => Ok(Unif::Clash),
+					Some(NatRes::Residual(x, y)) => self.unify(lvl, &x, &y),
+					None => {
+						let (sa, sb) = (self.show(lvl, &a, &[]), self.show(lvl, &b, &[]));
+						Ok(Unif::Stuck(format!(
+							"cannot decide whether `{sa}` and `{sb}` are equal"
+						)))
+					}
+				}
+			}
 			(Value::Lit(Lit::Nat(n)), Value::Con(c, 1, _, args))
 			| (Value::Con(c, 1, _, args), Value::Lit(Lit::Nat(n)))
 				if &**c == "Nat" && args.len() == 1 =>
@@ -693,6 +790,16 @@ impl Kernel {
 			_ => {}
 		}
 		Ok(found)
+	}
+}
+
+trait ZeroLit {
+	fn is_zero_lit(&self) -> bool;
+}
+
+impl ZeroLit for V {
+	fn is_zero_lit(&self) -> bool {
+		matches!(&**self, Value::Lit(Lit::Nat(n)) if n.is_zero())
 	}
 }
 

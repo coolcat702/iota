@@ -44,7 +44,6 @@ export Bool
 type Bool = False + True
 ;
 
-# TODO actually do something with this
 export Nat
 type Nat = Zero + Succ Nat
 ;
