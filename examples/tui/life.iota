@@ -53,7 +53,7 @@ let neighbours : Cell -> World
 ;
 
 let count : World -> Cell -> Int
-    = fork2 (comp2 len filter) (flip member) neighbours;
+    = fork2 (len ~ filter) (flip member) neighbours;
 
 let survives : Bool -> Int -> Bool
     = @alive, n ->
@@ -239,10 +239,10 @@ let handle_key : Int -> World -> Int -> Int -> Int -> Int -> String -> String ->
             loop g w vx vy cx cy "" ""
 
         ? Key:Ctrl _ ->
-            return unit
+            return Unit:Unit
 
         ? Key:Eof ->
-            return unit
+            return Unit:Unit
 
         ? Key:Resize ->
             print Ansi:clear_screen > then <
@@ -297,7 +297,7 @@ let command : Int -> World -> Int -> Int -> Int -> Int -> List String -> IO Unit
 
 let single : Int -> World -> Int -> Int -> Int -> Int -> String -> IO Unit
     = @g, w, vx, vy, cx, cy, a ->
-        cond (eq a "q") (return unit)
+        cond (eq a "q") (return Unit:Unit)
       < cond (eq a "c") (loop 0 [] vx vy cx cy "" "World cleared.")
       < cond (eq a "g") (loop 0 glider vx vy cx cy "" "Glider loaded.")
       < cond (eq a "p") (loop 0 pentomino vx vy cx cy "" "R-pentomino loaded.")

@@ -514,8 +514,8 @@ let win_key : Int -> Int -> CwLevel -> CwState -> Int -> Key -> IO Bool
 # throws away keys pressed during an animation (a closed input is not a key to throw away)
 let drain : IO Unit
     = Term:poll_key > bind < @
-        ? Maybe:Nil   -> return unit
-        ? Maybe:Val k -> cond (is_eof k) (return unit) drain
+        ? Maybe:Nil   -> return Unit:Unit
+        ? Maybe:Val k -> cond (is_eof k) (return Unit:Unit) drain
     ;
 ;
 
@@ -649,7 +649,7 @@ let main_choice : Int -> List Int -> IO Unit
     = @ ? 0, progress -> play_from (first_unfinished progress) progress
         ? 1, progress -> level_select progress
         ? 2, progress -> how_to_play > then (main_menu progress)
-        ? _, _ -> return unit;
+        ? _, _ -> return Unit:Unit;
 ;
 
 let level_select : List Int -> IO Unit
@@ -688,7 +688,7 @@ let text_page : List String -> IO Unit
         clear > then
       < show_lines (@ cols, rows -> append (banner cols) (block cols lines) ;) > then
         Term:read_key > then
-      < return unit
+      < return Unit:Unit
     ;
 ;
 

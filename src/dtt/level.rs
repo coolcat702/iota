@@ -224,15 +224,27 @@ pub fn solve(cs: &[LevelConstraint]) -> Result<HashMap<u32, Level>, String> {
 impl Level {
 	/// replace the inference variables that have a solution; others stay variables
 	pub fn subst_solved(&self, sol: &HashMap<u32, Level>) -> Level {
+		self.subst_solved_except(sol, None)
+	}
+
+	/// `subst_solved`, leaving the variable `skip` alone even if it has a solution
+	pub fn subst_solved_except(&self, sol: &HashMap<u32, Level>, skip: Option<u32>) -> Level {
 		let mut out = Level::konst(self.c);
 		for (v, k) in &self.vars {
 			let part = match v {
-				LVar::Meta(m) if sol.contains_key(m) => sol[m].add(*k),
+				LVar::Meta(m) if Some(*m) != skip && sol.contains_key(m) => sol[m].add(*k),
 				_ => Level::var(*v).add(*k),
 			};
 			out = out.max(&part);
 		}
 		out
+	}
+
+	/// is there an inference variable with a solution to substitute
+	fn has_solved(&self, sol: &HashMap<u32, Level>) -> bool {
+		self.vars
+			.keys()
+			.any(|v| matches!(v, LVar::Meta(m) if sol.contains_key(m)))
 	}
 
 	pub fn metas(&self) -> Vec<u32> {
@@ -253,7 +265,13 @@ impl Level {
 /// was solved in terms of one that was solved later reads as its final value
 fn apply(l: &Level, sol: &HashMap<u32, Level>) -> Level {
 	let mut cur = l.clone();
-	for _ in 0..64 {
+	// a chain of solutions `?a := ?b + 1, ?b := ?c, ...` takes one step per link, and a long
+	// string literal makes a chain as long as the string; so allow as many steps as there are
+	// solutions (a chain cannot be longer), and never fewer than before
+	for _ in 0..sol.len().max(64) {
+		if !cur.has_solved(sol) {
+			break;
+		}
 		let next = cur.subst_solved(sol);
 		if next == cur {
 			break;
@@ -269,8 +287,17 @@ fn apply(l: &Level, sol: &HashMap<u32, Level>) -> Level {
 /// (not `0`, and not a second independent parameter). A constraint raises the variable named
 /// on its right; an upper bound on a variable below a constant is satisfied by choosing 0.
 pub fn solve_open(cs: &[LevelConstraint]) -> Result<HashMap<u32, Level>, String> {
+	solve_open_progress(cs, &mut |_| {})
+}
+
+/// `solve_open`, calling `progress(round)` at the start of every round (for `--elaborate-debug`)
+pub fn solve_open_progress(
+	cs: &[LevelConstraint],
+	progress: &mut dyn FnMut(usize),
+) -> Result<HashMap<u32, Level>, String> {
 	let mut sol: HashMap<u32, Level> = HashMap::new();
-	for _round in 0..10_000 {
+	for round in 0..10_000 {
+		progress(round);
 		let mut changed = false;
 		for c in cs {
 			let lhs = apply(&c.lhs, &sol);
@@ -333,9 +360,9 @@ pub fn solve_open(cs: &[LevelConstraint]) -> Result<HashMap<u32, Level>, String>
 				let snapshot = sol.clone();
 				let mut moved = false;
 				for (m, l) in snapshot.iter() {
-					let mut others = snapshot.clone();
-					others.remove(m);
-					let n = l.subst_solved(&others);
+					// a solution is not substituted into itself (and the map is not copied
+					// per entry: that made this sweep quadratic in the number of solutions)
+					let n = l.subst_solved_except(&snapshot, Some(*m));
 					if n != *l {
 						sol.insert(*m, n);
 						moved = true;

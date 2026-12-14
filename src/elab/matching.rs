@@ -506,6 +506,17 @@ impl Elab {
 		let r = r.and_then(|t| {
 			// constraints left over from this branch cannot be retried outside it
 			self.retry_postponed().map_err(|e| e.at(row.rhs.span()))?;
+			// an arity (`f ~ g`) that this branch's types settle, or leave open and so mean `1`,
+			// is decided here: it cannot be retried outside the branch
+			for default_one in [false, true] {
+				while self.postponed.len() > pm
+					&& self
+						.narrow_postponed(default_one, pm)
+						.map_err(|e| e.at(row.rhs.span()))?
+				{
+					self.retry_postponed().map_err(|e| e.at(row.rhs.span()))?;
+				}
+			}
 			if self.postponed.len() > pm {
 				return eerr(
 					row.rhs.span(),

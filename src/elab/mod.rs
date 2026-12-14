@@ -16,6 +16,7 @@ pub mod defs;
 pub mod expr;
 pub mod matching;
 pub mod termutil;
+pub mod trace;
 pub mod unify;
 
 #[cfg(test)]
@@ -221,12 +222,19 @@ pub struct Elab {
 	pub mono_levels: bool,
 	/// `&` definitions in scope: name as written -> the global it was lifted to
 	pub local_defs: Vec<(String, String)>,
+	/// definitions whose `&` definitions are being elaborated together with them, as one group of
+	/// mutually recursive definitions (so the definition itself must not elaborate them again)
+	pub clause_families: std::collections::HashSet<String>,
+	/// how many groups of mutually recursive definitions are being elaborated (nested)
+	pub group_depth: usize,
 	/// the definitions the current item registered, so a failed or retried item can drop them
 	pub created: Vec<String>,
 	/// every definition that elaborated, kept for the totality pass
 	pub all_created: Vec<String>,
 	/// whether constructor `(data, index)` has an explicit field (and so a sub-pattern)
 	pub ctor_fields: HashMap<(Name, usize), bool>,
+	/// `-e` / `--elaborate-debug`: progress output (see `trace.rs`); `None` costs nothing
+	pub trace: Option<trace::Trace>,
 }
 
 impl Elab {
@@ -253,12 +261,36 @@ impl Elab {
 			type_metas: Default::default(),
 			solving_final: false,
 			import_aliases: Default::default(),
+			clause_families: Default::default(),
+			group_depth: 0,
 			created: Vec::new(),
 			all_created: Vec::new(),
 			ctor_fields: HashMap::new(),
+			trace: None,
 		};
 		e.install_builtins();
 		e
+	}
+
+	/// turn on `--elaborate-debug` output; `sources` are the loaded files, by `Span::source_id`
+	pub fn enable_trace(&mut self, sources: impl IntoIterator<Item = (String, String)>) {
+		let mut t = trace::Trace::new();
+		t.set_sources(sources);
+		self.trace = Some(t);
+	}
+
+	/// one trace line; the message is only built when tracing
+	pub fn tlog(&self, msg: impl FnOnce() -> String) {
+		if let Some(t) = &self.trace {
+			t.line(msg());
+		}
+	}
+
+	/// what the watchdog should say the innermost item is doing
+	pub fn tnote(&self, msg: impl FnOnce() -> String) {
+		if let Some(t) = &self.trace {
+			t.note(msg());
+		}
 	}
 
 	fn install_builtins(&mut self) {
@@ -292,7 +324,7 @@ impl Elab {
 		g.insert("Nat:Succ".into(), ctor("Nat", 1, vec![X]));
 		g.insert("Bool:False".into(), ctor("Bool", 0, vec![]));
 		g.insert("Bool:True".into(), ctor("Bool", 1, vec![]));
-		g.insert("Unit:tt".into(), ctor("Unit", 0, vec![]));
+		g.insert("Unit:Unit".into(), ctor("Unit", 0, vec![]));
 		g.insert("Equal:Refl".into(), ctor("Equal", 0, vec![I, I]));
 		g.insert("Sum:Left".into(), ctor("Sum", 0, vec![I, I, X]));
 		g.insert("Sum:Right".into(), ctor("Sum", 1, vec![I, I, X]));
@@ -400,21 +432,30 @@ impl Elab {
 	/// A fresh term metavariable in `cx`. It is applied to every variable in scope, so its
 	/// solution can be a closed term. Metavariables carry no types.
 	pub fn fresh_meta(&mut self, cx: &Ctx) -> (T, V) {
+		let depth = cx.depth();
+		let t = self.fresh_meta_at(depth);
+		let Term::Meta(id) = &*head_of(&t) else {
+			unreachable!()
+		};
+		let sp = (0..depth)
+			.map(|l| crate::dtt::nbe::Elim::App(crate::dtt::nbe::var(l)))
+			.collect();
+		(t.clone(), Rc::new(Value::Neutral(Head::Meta(*id), sp)))
+	}
+
+	/// A fresh metavariable applied to the `depth` variables in scope.
+	pub fn fresh_meta_at(&mut self, depth: usize) -> T {
 		let id = self.k.metas.len();
 		self.k.metas.push(MetaEntry {
 			ty: Rc::new(Value::Type(Level::zero())),
 			sol: None,
 		});
 		self.meta_spans.push(self.cur_span);
-		let depth = cx.depth();
 		let mut t: T = Rc::new(Term::Meta(id));
 		for i in (0..depth).rev() {
 			t = Rc::new(Term::App(t, Term::var(i)));
 		}
-		let sp = (0..depth)
-			.map(|l| crate::dtt::nbe::Elim::App(crate::dtt::nbe::var(l)))
-			.collect();
-		(t, Rc::new(Value::Neutral(Head::Meta(id), sp)))
+		t
 	}
 
 	pub fn fresh_meta_ty(&mut self, cx: &Ctx) -> V {
@@ -451,4 +492,14 @@ impl Elab {
 	pub fn arity_fn(&self) -> impl Fn(&Name, usize) -> usize + '_ {
 		move |d: &Name, c: usize| self.k.field_count(d, c)
 	}
+}
+
+/// the head of an application spine
+fn head_of(t: &T) -> T {
+	let mut t = t.clone();
+	while let Term::App(f, _) = &*t {
+		let f = f.clone();
+		t = f;
+	}
+	t
 }

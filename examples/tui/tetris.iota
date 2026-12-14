@@ -175,7 +175,7 @@ let update_nth a : Int -> (a -> a) -> List a -> List a
 ;
 
 let iter a : Int -> (a -> a) -> a -> a
-    = @ n, f, x -> cond (lse n 0) x (iter (pred n) f (f x));
+    = @n, f, x -> cond (lse n 0) x (iter (pred n) f (f x));
 ;
 
 # ======================================================================================
@@ -232,31 +232,21 @@ let turn_cw : Int -> List Cell -> List Cell
 
 # the O piece looks the same in every rotation
 let shape : Kind -> Rot -> List Cell
-    = @k, r ->
-      @ ? Kind:KO -> base Kind:KO
-        ? _       -> iter (steps r) (turn_cw (box k)) (base k);
-    k;
+    = @ ? Kind:KO, _ -> base Kind:KO
+        ? k, r      -> iter (steps r) (turn_cw (box k)) (base k)
+    ;
 ;
 
-let kind_of : Piece -> Kind
-    = fst;
-
-let rot_of : Piece -> Rot
-    = fst ~ rst;
-
-let px : Piece -> Int
-    = fst ~ rst ~ rst;
-
-let py : Piece -> Int
-    = rst ~ rst ~ rst;
+let current_kind : Game -> Kind
+    = fst ~ piece_of;
 
 # the cells a piece covers on the board
 let cells : Piece -> List Cell
-    = @p -> map (fork pair (add (px p) ~ fst) (add (py p) ~ rst)) (shape (kind_of p) (rot_of p));
+    = @? (k * r * x * y) -> map (fork pair (add x ~ fst) (add y ~ rst)) (shape k r);
 ;
 
 let moved : Int -> Int -> Piece -> Piece
-    = @dx, dy, p -> (kind_of p * rot_of p * add (px p) dx * add (py p) dy);
+    = @? dx, dy, (k * r * x * y) -> (k * r * add x dx * add y dy);
 ;
 
 let fall : Piece -> Piece
@@ -293,11 +283,11 @@ let fits : Board -> Piece -> Bool
 ;
 
 let put : Square -> Board -> Cell -> Board
-    = @v, b, c -> update_nth (rst c) (update_nth (fst c) (const v)) b;
+    = @? v, b, (x * y) -> update_nth y (update_nth x (const v)) b;
 ;
 
 let lock : Board -> Piece -> Board
-    = @b, p -> foldl (put (Square:Filled (kind_of p))) b (cells p);
+    = @? b, p $ (k * _) -> foldl (put (Square:Filled k)) b (cells p);
 ;
 
 let is_full : List Square -> Bool
@@ -358,20 +348,18 @@ let kicks_180 : Bool -> Rot -> List Cell
 
 # the tests to make for piece `k` turning by `t` from rotation `r`
 let kicks : Kind -> Turn -> Rot -> List Cell
-    = @k, t, r ->
-      @ ? Kind:KO, _          -> [(0 * 0)]
-        ? k2, Turn:Half       -> kicks_180 (eq k2 Kind:KI) r
-        ? Kind:KI, _          -> kicks_i r (rotated t r)
-        ? _, _                -> kicks_jlstz r (rotated t r);
-    k t ;
+    = @ ? Kind:KO, _, _    -> [(0 * 0)]
+        ? k2, Turn:Half, r -> kicks_180 (eq k2 Kind:KI) r
+        ? Kind:KI, t, r    -> kicks_i r (rotated t r)
+        ? _, t, r          -> kicks_jlstz r (rotated t r);
 ;
 
 # turns a piece by `t`, using the first kick that fits, or leaves it
 let turned : Turn -> Board -> Piece -> Piece
-    = @t, b, p ->
+    = @? t, b, p $ (k * r * px * py) ->
         or_else p < Search:find (fits b)
-            < map (@kk -> (kind_of p * rotated t (rot_of p) * add (px p) (fst kk) * sub (py p) (rst kk));)
-                  (kicks (kind_of p) t (rot_of p))
+            < map (@? (kx * ky) -> (k * rotated t r * add px kx * sub py ky);)
+                  (kicks k t r)
     ;
 ;
 
@@ -381,7 +369,7 @@ let turned : Turn -> Board -> Piece -> Piece
 # ======================================================================================
 
 let with_game a : (Board -> Piece -> Held -> Bag -> Stats -> Status -> a) -> Game -> a
-    = @f -> @? (b * p * h * q * s * o) -> f b p h q s o;;
+    = @? f, (b * p * h * q * s * o) -> f b p h q s o;
 ;
 
 let mk : Board -> Piece -> Held -> Bag -> Stats -> Status -> Game
@@ -577,7 +565,7 @@ let hard_drop : Game -> Game
 # piece `p`, which came to rest as `d`, joins the board: lines clear, the score goes up, the
 # hold can be used again, and a piece that landed entirely in the hidden rows ends the game
 let lock_in : Piece -> Piece -> Game -> Game
-    = @p, d, g -> cleared d (sub (py d) (py p)) (clear_lines (lock (board_of g) d)) g;
+    = @? (_ * _ * _ * py), d $ (_ * _ * _ * dy), g -> cleared d (sub dy py) (clear_lines (lock (board_of g) d)) g;
 ;
 
 let cleared : Piece -> Int -> (Int * Board) -> Game -> Game
@@ -606,8 +594,8 @@ let release_hold : Game -> Game
 let hold_piece : Game -> Game
     = unless_over @g ->
       @ ? Held:Spent _ -> g
-        ? Held:NoHold  -> g > set_hold (Held:Spent < kind_of < piece_of g) > start_piece
-        ? Held:Ready k -> g > set_hold (Held:Spent < kind_of < piece_of g) > enter < spawn k < board_of g
+        ? Held:NoHold  -> g > set_hold (Held:Spent < current_kind g) > start_piece
+        ? Held:Ready k -> g > set_hold (Held:Spent < current_kind g) > enter < spawn k < board_of g
     ; (hold_of g);
 ;
 
@@ -729,7 +717,7 @@ let left_row : Held -> Int -> String
 ;
 
 let left_panel : Held -> Int -> String
-    = comp2 (flip append "  ") < comp2 (fit_r 10) (left_row);
+    = flip append "  " ~ fit_r 10 ~ left_row;
 
 let right_row : Kind -> Int -> Int -> Int -> Int -> String
     = @nxt, s, l, lv ->
@@ -793,7 +781,7 @@ let visible_row : Game -> Int -> String
         wall,
         cond (and (is_over g) (neq "" (over_row y)))
             (over_row y)
-            (well_row (board_of g) (cells (piece_of g)) (cells (fall_to (board_of g) (piece_of g))) (kind_of < piece_of g) y),
+            (well_row (board_of g) (cells (piece_of g)) (cells (fall_to (board_of g) (piece_of g))) (current_kind g) y),
         wall,
         right_panel (Search:nth_or 0 Kind:KI < queue_of g) (score_of g) (lines_of g) (level_of < lines_of g) (sub y top)
     ];
@@ -913,10 +901,8 @@ let lock_deadline a : Clock a -> Maybe Int
 
 # the clock of a game: gravity is due at `dl`, and the piece locks at `deadline` if it rests
 let settle : Int -> Maybe Int -> Game -> Settled
-    = @dl, deadline, g ->
-      @ ? Maybe:Val ld -> Settled:OnGround (g * Clock:Resting (dl * ld))
-        ? Maybe:Nil    -> Settled:InAir (g * Clock:Falling dl)
-    ; deadline;
+    = @ ? dl, Maybe:Val ld, g -> Settled:OnGround (g * Clock:Resting (dl * ld))
+        ? dl, Maybe:Nil, g    -> Settled:InAir (g * Clock:Falling dl);
 ;
 
 # a new piece starts its gravity clock and lock timer afresh
@@ -959,15 +945,13 @@ let advance a : Float -> Int -> Game -> Clock a -> Game -> Int -> IO Unit
 ;
 
 let proceed : Float -> Settled -> IO Unit
-    = @t0 ->
-      @ ? Settled:InAir (g * c)    -> loop t0 g c
-        ? Settled:OnGround (g * c) -> loop t0 g c;
-    ;
+    = @ ? t0, Settled:InAir (g * c)    -> loop t0 g c
+        ? t0, Settled:OnGround (g * c) -> loop t0 g c;
 ;
 
 let step a : Float -> Game -> Clock a -> Act -> IO Unit
     = @t0, g, c ->
-      @ ? Act:Quit    -> return unit
+      @ ? Act:Quit    -> return Unit:Unit
         ? Act:Ignore  -> wait t0 g c
         ? Act:Redraw  -> clear > then < loop t0 g c
         ? Act:Restart -> cond (is_over g) (fresh t0 < new_game < gen_of g) (wait t0 g c)

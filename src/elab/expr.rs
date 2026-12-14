@@ -553,7 +553,18 @@ impl Elab {
 		}
 
 		for arg in args {
-			let f = self.whnf(&fty)?;
+			let mut f = self.whnf(&fty)?;
+			// `compn f g x`: the type of `compn f g` is `Fn ?as b`, stuck until the
+			// arity is known, and the arguments so far may already determine it
+			if !matches!(&*f, Value::Pi(..) | Value::Neutral(Head::Meta(_), _))
+				&& self.blocking_arity_meta(&f)?.is_some()
+			{
+				self.retry_postponed().map_err(|e| e.at(span))?;
+				if self.narrow_postponed(false, 0).map_err(|e| e.at(span))? {
+					self.retry_postponed().map_err(|e| e.at(span))?;
+				}
+				f = self.whnf(&fty)?;
+			}
 			let (dom, cl) = match &*f {
 				Value::Pi(_, dom, cl) => (dom.clone(), cl.clone()),
 				Value::Neutral(Head::Meta(_), _) => {

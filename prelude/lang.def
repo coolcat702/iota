@@ -55,7 +55,6 @@ Prelude:left     = sum_left
 Prelude:right    = sum_right
 
 # ---- pure primitives ------------------------------------------------------
-Prelude:unit          = unit
 Prelude:ord           = ord
 Prelude:chr           = chr
 Prelude:int_to_float  = itof

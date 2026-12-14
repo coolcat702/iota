@@ -44,7 +44,7 @@ let sgr : List Int -> String -> String
 ;
 
 let join3 : String -> String -> String -> String
-    = comp2 append append;
+    = append ~ append;
 
 # ---- colors ----
 

@@ -1,0 +1,20 @@
+module Main |=
+
+# checked by the kernel: the results are computed at compile time
+let two_args : Nat -> Nat -> Nat = Nat:mul 2 ~ Nat:add;
+let one_arg : Nat -> Nat = Nat:mul 2 ~ Nat:add 1;
+let five : Nat = 5;
+let no_arg : Nat = Nat:mul 2 ~ five;
+
+let p2 : Equal Nat (two_args 1 2) 6 = Equal:Refl;
+let p1 : Equal Nat (one_arg 4) 10 = Equal:Refl;
+let p0 : Equal Nat no_arg 10 = Equal:Refl;
+
+# the operand's arguments may have different types
+let apply : Nat -> (Nat -> Nat) -> Nat = @ n, f -> f n ;;
+let hetero : Nat -> (Nat -> Nat) -> Nat = Nat:mul 2 ~ apply;
+let p4 : Equal Nat (hetero 5 (Nat:add 1)) 12 = Equal:Refl;
+
+let main : IO Unit = println "ok";
+
+# out: ok

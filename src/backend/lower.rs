@@ -14,8 +14,7 @@ use crate::ir::{
 };
 use crate::lang::{Intrinsic, Lang, LangItem, bare, split_ctor};
 use crate::parser::{Literal, Span};
-use crate::typechecker::Ty;
-use crate::types::{TypeInfo, spine};
+use crate::types::{Ty, TypeInfo, spine};
 
 use super::mir::*;
 use crate::ffi::{CTy, Foreign, PTR_CTOR, VaAlt};
@@ -231,17 +230,6 @@ impl<'a> L<'a> {
 				let (h, args) = spine(&t);
 				match h {
 					Ty::Named(n) => {
-						// a dependent pair is just its payload product
-						if let Some(def) = self.ti.sigma_defs.get(n.as_str())
-							&& args.len() == def.nparams
-						{
-							let mut m: HashMap<u32, Ty> = HashMap::new();
-							for (i, a) in args.iter().enumerate() {
-								m.insert(crate::typechecker::SIGMA_PARAM + i as u32, (*a).clone());
-							}
-							let payload = crate::ir::subst_ty(&def.payload, &m);
-							return self.canon(&payload);
-						}
 						// a natural-number singleton is a machine Int
 						if n == "SNat" && args.len() == 1 {
 							return Ok(MTy::Int);
@@ -330,8 +318,8 @@ impl<'a> L<'a> {
 		});
 		let mut ctors = Vec::new();
 		for cname in self.ti.type_ctors[name].clone() {
-			let sch = self.ti.ctor_scheme[&format!("{}:{}", name, cname)].clone();
-			let (pay, res) = match &sch.ty {
+			let cty = &self.ti.ctor_ty[&format!("{}:{}", name, cname)];
+			let (pay, res) = match cty {
 				Ty::Fn(p, r) => (Some((**p).clone()), (**r).clone()),
 				r => (None, r.clone()),
 			};
@@ -809,8 +797,6 @@ impl<'a> L<'a> {
 				};
 				action(vec![], ret_r(res, MValue::Prim(GetLn, vec![])))
 			}
-			// the one value of `Unit`
-			UnitVal => MExpr::Ret(MAtom::Unit),
 			// Every runtime primitive is an `IO` action: building it has no effect, applying
 			// the closure to the world token runs the C function.
 			Rt(_) => {
@@ -1096,11 +1082,8 @@ impl<'a> L<'a> {
 			Atom::Lit(Literal::Float(x)) => Ok(MAtom::Float(*x)),
 			Atom::Lit(Literal::Char(c)) => Ok(MAtom::Char(*c)),
 			Atom::Lit(other) => Err(format!("unsupported literal atom {:?}", other)),
+			Atom::Unit => Ok(MAtom::Unit),
 			Atom::Global(g, t) => self.global_atom(fr, g, t, pre),
-			Atom::Method(m, _) => Err(format!(
-				"unresolved class method `{}` reached the backend",
-				m
-			)),
 			Atom::Var(n) => {
 				if let Some(p) = fr.pap.get(n).cloned() {
 					return self.materialize(fr, p, pre);

@@ -1,0 +1,19 @@
+# a string literal of more than 64 characters inside an application inside a list: it builds a
+# chain of universe-level variables longer than the solver's old step limit (elaboration hung)
+# out: ok
+module Main |=
+
+import std/ansi.iota
+
+let center : Int -> String -> String
+    = @cols, s -> append (flip repeat " " < max 0 < div (sub cols < Ansi:visible_length s) 2) s;
+;
+
+let help : Int -> List String
+    = @cols -> [
+        center cols < Ansi:dim "Move: IJKL/arrows   Wait: space   Dash: Shift+IJKL or f then direction",
+        center cols < Ansi:dim "Undo: z   Restart: c   Menu: x / q / Esc"
+    ];
+;
+
+let main : IO Unit = println "ok";

@@ -69,7 +69,7 @@ intrinsics! {
 	FAdd = "fadd", FSub = "fsub", FMul = "fmul", FDiv = "fdiv",
 	FEq = "feq", FNeq = "fneq", FGr = "fgr", FGre = "fgre", FLs = "fls", FLse = "flse",
 	IAnd = "iand", IOr = "ior", IXor = "ixor", IShl = "ishl", IShr = "ishr", ISar = "isar",
-	CharOrd = "ord", CharChr = "chr", IToF = "itof", FToI = "ftoi", UnitVal = "unit",
+	CharOrd = "ord", CharChr = "chr", IToF = "itof", FToI = "ftoi",
 	ShowInt = "show_int", ShowFloat = "show_float", FloatRepr = "float_repr",
 	PutStr = "putstr", PutStrLn = "putstrln", GetLn = "getln",
 	IoReturn = "io_return", IoBind = "io_bind",

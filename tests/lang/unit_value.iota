@@ -1,0 +1,15 @@
+# `Unit:Unit` passed to a function specialized at Unit must keep the type Unit through MIR
+# out: quit
+# out: 7
+module Main |=
+
+export Act
+type Act = Quit + Go Int;
+
+let step : Act -> IO Unit
+    = @ ? Act:Quit -> println "quit" > then < return Unit:Unit
+      ? Act:Go n   -> println n;
+;
+
+let main : IO Unit
+    = step Act:Quit > then < step (Act:Go 7);

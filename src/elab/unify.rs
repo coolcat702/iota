@@ -12,8 +12,8 @@
 
 use super::{ER, Elab, ElabError, ErrKind, Postponed};
 use crate::dtt::level::Level;
-use crate::dtt::nbe::{Elim, Env, Head, V, Value, var};
-use crate::dtt::term::{Lit, Prim, Qty, T, Term};
+use crate::dtt::nbe::{Elim, Env, Head, StuckCase, V, Value, var};
+use crate::dtt::term::{Lit, Name, Prim, Qty, T, Term};
 use num_bigint::BigUint;
 use num_traits::Zero;
 use std::collections::HashMap;
@@ -241,6 +241,12 @@ impl Elab {
 						self.k.level_eq(x, y)?;
 					}
 				}
+				// two stuck matches are the same only if they scrutinize the same value
+				// and agree branch by branch; unifying the branch bodies is what solves
+				// metavariables that sit in a stuck type-level function (`Fn ?as ?b`)
+				if let (Head::Case(c1), Head::Case(c2)) = (h1, h2) {
+					self.unify_cases(d, c1, c2)?;
+				}
 				for (x, y) in s1.iter().zip(s2) {
 					match (x, y) {
 						(Elim::App(p), Elim::App(q)) => self.unify(d, p, q)?,
@@ -264,6 +270,24 @@ impl Elab {
 			return self.unfold_unify(d, a, b);
 		}
 		self.finish_conv(d, a, b)
+	}
+
+	fn unify_cases(&mut self, d: usize, c1: &StuckCase, c2: &StuckCase) -> ER<()> {
+		self.unify(d, &c1.scrut, &c2.scrut)?;
+		for (b1, b2) in c1.branches.iter().zip(&c2.branches) {
+			if b1.ctor != b2.ctor {
+				return Err(ElabError::new("the two matches have different branches"));
+			}
+			let n = self.k.field_count(&c1.data, b1.ctor);
+			let (mut e1, mut e2) = (b1.env.clone(), b2.env.clone());
+			for k in 0..n {
+				e1 = e1.push(var(d + k));
+				e2 = e2.push(var(d + k));
+			}
+			let (v1, v2) = (self.k.eval(&e1, &b1.body)?, self.k.eval(&e2, &b2.body)?);
+			self.unify(d + n, &v1, &v2)?;
+		}
+		Ok(())
 	}
 
 	fn unfold_unify(&mut self, d: usize, a: &V, b: &V) -> ER<()> {
@@ -316,7 +340,13 @@ impl Elab {
 			let v = this.force_meta(v)?;
 			Ok(match &*v {
 				Value::Neutral(Head::Meta(_), _) => true,
-				Value::Neutral(_, sp) => {
+				Value::Neutral(h, sp) => {
+					// a stuck match waits on its scrutinee
+					if let Head::Case(sc) = h {
+						if go(this, &sc.scrut, depth + 1)? {
+							return Ok(true);
+						}
+					}
 					for e in sp {
 						if let Elim::App(a) = e {
 							if go(this, a, depth + 1)? {
@@ -523,6 +553,132 @@ impl Elab {
 				return Ok(());
 			}
 		}
+	}
+
+	/// Is `data` a telescope of argument types: `Nil + Cons (Type * D)`? That is the shape of
+	/// the `Args` that `Fn` recurses on, whatever it is called.
+	fn is_telescope(&self, data: &Name) -> bool {
+		let Some(d) = self.k.datas.get(data) else {
+			return false;
+		};
+		d.nparams() == 0
+			&& d.mask.is_empty()
+			&& d.ctors.len() == 2
+			&& d.ctors[0].nfields == 0
+			&& d.ctors[1].nfields == 1
+			&& matches!(&*d.ctors[1].ty, Term::Pi(_, _, f, _)
+				if matches!(&**f, Term::Sigma(_, _, a, _) if matches!(&**a, Term::Type(_))))
+	}
+
+	/// The unsolved telescope metavariable a stuck match is waiting on, if any: `Fn ?as b`
+	/// where `Fn` recurses on its first argument. Returns the meta, how many context variables
+	/// it is applied to, and the telescope's data type.
+	pub(super) fn blocking_arity_meta(&mut self, v: &V) -> ER<Option<(usize, usize, Name)>> {
+		let mut v = self.k.force(v)?;
+		if let Value::Neutral(Head::Global(n, lv), sp) = &*v {
+			match self.k.unfold_raw(n, lv, sp)? {
+				Some(u) => v = self.k.force(&u)?,
+				None => return Ok(None),
+			}
+		}
+		let Value::Neutral(Head::Case(sc), _) = &*v else {
+			return Ok(None);
+		};
+		if !self.is_telescope(&sc.data) {
+			return Ok(None);
+		}
+		let data = sc.data.clone();
+		let s = self.force_meta(&sc.scrut)?;
+		Ok(match &*s {
+			Value::Neutral(Head::Meta(m), sp) => Some((*m, sp.len(), data)),
+			_ => None,
+		})
+	}
+
+	/// `\x1..xd. Cons ?t1 (Cons ?t2 (.. Nil))`: a telescope of `k` argument types, each a fresh
+	/// metavariable, as the solution of a metavariable applied to `d` context variables. Unifying
+	/// with the type the telescope is expected to produce is what solves the `?ti`.
+	fn telescope_solution(&mut self, data: &Name, d: usize, k: usize) -> ER<V> {
+		// the types in the telescope are small: `Type 0`
+		let lv = vec![Level::zero(); self.k.datas.get(data).map_or(0, |d| d.nlevels as usize)];
+		let mut t: T = Rc::new(Term::Con(data.clone(), 0, lv.clone()));
+		for _ in 0..k {
+			let ty = self.fresh_meta_at(d);
+			let cons: T = Rc::new(Term::Con(data.clone(), 1, lv.clone()));
+			t = Term::app(cons, [Rc::new(Term::Pair(ty, t))]);
+		}
+		for _ in 0..d {
+			t = Rc::new(Term::Lam(Qty::Many, "x".into(), t));
+		}
+		Ok(self.k.eval(&Env::new(vec![]), &t)?)
+	}
+
+	/// Narrowing for postponed constraints that wait on a telescope of argument types (the
+	/// implicit `as` of `Fn as b = a1 -> ... -> an -> b`, which is what the variadic `~` is
+	/// built on). A computed type cannot be inverted by unification, but the number of
+	/// candidates is small: try the lengths `0, 1, 2, ...` in trial mode, each with a fresh
+	/// metavariable per argument type, so the arguments may all differ. A candidate *fits* if
+	/// the constraint then holds outright, and is *open* if it holds but leaves other
+	/// constraints undecided.
+	///
+	/// * exactly one length fits and none is open: take it;
+	/// * otherwise the types do not determine the arity (yet): leave the constraint postponed,
+	///   or, with `default_one` (the end of a definition, nothing more will be learned), take
+	///   one argument if that fits or is open. One is what `~` meant before it was variadic,
+	///   so a program that worked then keeps its meaning.
+	///
+	/// Returns whether anything was solved. `from` skips the constraints before that index.
+	pub fn narrow_postponed(&mut self, default_one: bool, from: usize) -> ER<bool> {
+		const MAX_NARROW: usize = 32;
+		// `from`: only the constraints at or after this index (those of one match branch)
+		let pending = self.postponed[from.min(self.postponed.len())..].to_vec();
+		for p in &pending {
+			let (m, depth, data) = match self.blocking_arity_meta(&p.a)? {
+				Some(r) => r,
+				None => match self.blocking_arity_meta(&p.b)? {
+					Some(r) => r,
+					None => continue,
+				},
+			};
+			if !self.meta_unsolved(m) {
+				continue;
+			}
+			let saved = std::mem::take(&mut self.postponed);
+			let (mut fits, mut open): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+			let goals = self.goals.clone();
+			for k in 0..=MAX_NARROW {
+				let mark = self.mark();
+				let sol = self.telescope_solution(&data, depth, k)?;
+				self.set_solution(m, sol);
+				// the candidate must also leave the class goals satisfiable: an argument type
+				// that the types alone allow but no instance does (`Add (a -> b)`) is no fit
+				let held = self.unify(p.depth, &p.a, &p.b).is_ok() && self.solve_goals(false).is_ok();
+				if held {
+					if self.postponed.is_empty() {
+						fits.push(k);
+					} else {
+						open.push(k);
+					}
+				}
+				self.rollback(mark);
+				self.goals = goals.clone();
+				if fits.len() + open.len() > 1 && !default_one {
+					break;
+				}
+			}
+			self.postponed = saved;
+			let pick = match (&fits[..], &open[..]) {
+				([k], []) => Some(*k),
+				_ if default_one && (fits.contains(&1) || open.contains(&1)) => Some(1),
+				_ => None,
+			};
+			if let Some(k) = pick {
+				let sol = self.telescope_solution(&data, depth, k)?;
+				self.set_solution(m, sol);
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	fn rename_under(&mut self, pr: &mut PRen, c: &crate::dtt::nbe::Closure) -> ER<T> {

@@ -182,13 +182,13 @@ let find_tail
 export contains
 let contains
     : String -> String -> Bool
-    = comp2 (neq Maybe:Nil) find
+    = neq Maybe:Nil ~ find
 ;
 
 export contains_char
 let contains_char
     : Char -> String -> Bool
-    = comp2 (neq Maybe:Nil) (flip index_of)
+    = neq Maybe:Nil ~ flip index_of
 ;
 
 # `strip_prefix "ab" "abc"` is `Val "c"`; `Nil` if the prefix does not match

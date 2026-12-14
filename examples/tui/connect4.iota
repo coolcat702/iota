@@ -61,7 +61,7 @@ let column : Board -> Int -> List Int
     = flip (nth_or []);
 
 let can_play : Board -> Int -> Bool
-    = comp2 (gr 6 ~ len) column;
+    = (gr 6 ~ len) ~ column;
 
 let legal_moves : Board -> List Int
     = flip filter move_order ~ can_play;
@@ -111,7 +111,7 @@ let zip4 : List Int -> List Int -> List Int -> List Int -> List (List Int)
 ;
 
 let count_of : Int -> List Int -> Int
-    = comp2 len < filter ~ eq;
+    = len ~ filter ~ eq;
 
 # 1 or 2 if that player has four in a row, else 0
 let winner_of : List (List Int) -> Int
@@ -531,8 +531,8 @@ let is_resize : Key -> Bool
 # throw away: it never stops coming)
 let drain : IO Unit
     = bind (@
-      ? Maybe:Nil   -> return unit
-        ? Maybe:Val k -> cond (eq Key:Eof k) (return unit) drain
+      ? Maybe:Nil   -> return Unit:Unit
+        ? Maybe:Val k -> cond (eq Key:Eof k) (return Unit:Unit) drain
     ;) Term:poll_key;
 
 # Menus
@@ -640,13 +640,13 @@ let fall : Board -> Int -> Int -> Int -> Int -> String -> IO Unit
     = @b, p, col, row, land, status ->
         redraw b p col [col, row, p] [] status help_game > then
       < Time:sleep_ms 50 > then
-      < cond (eq row land) (return unit) (fall b p col (pred row) land status);
+      < cond (eq row land) (return Unit:Unit) (fall b p col (pred row) land status);
 ;
 
 # the disk held over the board slides sideways to a column
 let slide : Board -> Int -> Int -> Int -> String -> IO Unit
     = @b, p, f, t, status ->
-        cond (eq f t) (return unit)
+        cond (eq f t) (return Unit:Unit)
       < redraw b p (step_toward f t) [] [] status help_game > then
           < Time:sleep_ms 70) > then
           < slide b p (step_toward f t) t status;
@@ -693,7 +693,7 @@ let celebrate : Opp -> Board -> Int -> List Int -> Gen -> IO Gen
 
 # winning cells flash
 let flash : Board -> Int -> List Int -> Int -> String -> IO Unit
-    = @b, p, cells, n, status -> cond (eq n 0) (return unit) (
+    = @b, p, cells, n, status -> cond (eq n 0) (return Unit:Unit) (
         redraw b p -1 [] (cond (eq 1 < mod n 2) cells []) status "" > then
       < Time:sleep_ms 230 > then
       < flash b p cells (pred n) status
@@ -711,7 +711,7 @@ let finish_wait : Board -> Int -> List Int -> String -> IO Unit
         Term:read_key > bind @k ->
             cond (is_resize k)
                 (clear > then < finish_wait b p cells status)
-                (return unit)
+                (return Unit:Unit)
         ;
     ;
 ;
@@ -757,7 +757,7 @@ let main_menu : Gen -> IO Unit
 let main_choice : Int -> Gen -> IO Unit
     = @i, g ->
         cond (eq i 0) (level_menu g)
-      < cond (eq i 1) (play Opp:Human g) (return unit);
+      < cond (eq i 1) (play Opp:Human g) (return Unit:Unit);
 ;
 
 let level_menu : Gen -> IO Unit

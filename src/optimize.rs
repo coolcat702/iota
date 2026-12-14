@@ -12,7 +12,7 @@ use crate::ir::{
 use crate::lang::{Intrinsic, Lang, LangItem};
 use crate::lift_spec::{collect_fn_tys, lambda_lift, specialize_hof};
 use crate::parser::Literal;
-use crate::typechecker::Ty;
+use crate::types::Ty;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 static TRIED: AtomicUsize = AtomicUsize::new(0);
 static ACCEPTED: AtomicUsize = AtomicUsize::new(0);
@@ -270,7 +270,7 @@ fn fact_of_atom(a: &Atom, facts: &FactMap) -> Option<Fact> {
 	match a {
 		Atom::Lit(l) => Some(Fact::Lit(l.clone())),
 		Atom::Var(n) => facts.get(n).cloned(),
-		Atom::Global(..) | Atom::Method(..) => None,
+		Atom::Global(..) | Atom::Unit => None,
 	}
 }
 
@@ -374,7 +374,7 @@ pub(crate) fn expr_vars(e: &Expr) -> HashSet<String> {
 }
 
 fn atom_globals(a: &Atom, out: &mut HashSet<String>) {
-	if let Atom::Global(n, _) | Atom::Method(n, _) = a {
+	if let Atom::Global(n, _) = a {
 		out.insert(n.clone());
 	}
 }
@@ -517,7 +517,7 @@ fn can_reduce(callee: &Function, args: &[Atom], facts: &FactMap) -> bool {
 			}
 			Expr::Case(Atom::Var(s), _) => return !unknown.contains(s.as_str()),
 			Expr::Case(Atom::Lit(_), _) => return true,
-			Expr::Case(..) => return false, // Global / Method scrutinee never resolved
+			Expr::Case(..) => return false, // Global scrutinee never resolved
 			Expr::Halt(_) => return true,
 		}
 	}
@@ -526,8 +526,9 @@ fn can_reduce(callee: &Function, args: &[Atom], facts: &FactMap) -> bool {
 fn cse_bucket(v: &Value) -> Option<String> {
 	fn atom(x: &Atom, k: &mut String) {
 		match x {
-			Atom::Var(n) | Atom::Global(n, _) | Atom::Method(n, _) => k.push_str(n),
+			Atom::Var(n) | Atom::Global(n, _) => k.push_str(n),
 			Atom::Lit(_) => k.push('#'),
+			Atom::Unit => k.push_str("()"),
 		}
 		k.push('\u{1}');
 	}
@@ -951,7 +952,7 @@ impl<'a> Cx<'a> {
 				Some(Fact::Pap(n, args)) => (n, args),
 				_ => return self.beta(x, f, a, subst, facts, out, lams, depth, owner),
 			},
-			Atom::Lit(_) | Atom::Method(..) => return false,
+			Atom::Lit(_) | Atom::Unit => return false,
 		};
 		let arity = match self.funcs.get(&name) {
 			Some(func) => func.params.len(),
@@ -1010,7 +1011,7 @@ impl<'a> Cx<'a> {
 
 	fn is_concrete(a: &Atom, facts: &FactMap) -> bool {
 		match a {
-			Atom::Lit(_) => true,
+			Atom::Lit(_) | Atom::Unit => true,
 			Atom::Var(n) => matches!(
 				facts.get(n),
 				Some(Fact::Lit(_))
@@ -1018,7 +1019,7 @@ impl<'a> Cx<'a> {
 					| Some(Fact::Pair(..))
 					| Some(Fact::Pap(..))
 			),
-			Atom::Global(..) | Atom::Method(..) => false,
+			Atom::Global(..) => false,
 		}
 	}
 
@@ -1152,7 +1153,7 @@ impl<'a> Cx<'a> {
 						Some(Fact::Ctor(t, _)) | Some(Fact::Tag(t)) => (None, Some(t.clone())),
 						_ => (None, None),
 					},
-					Atom::Global(..) | Atom::Method(..) => (None, None),
+					Atom::Global(..) | Atom::Unit => (None, None),
 				};
 				if kl.is_some() || kt.is_some() {
 					if let Some(chosen) = pick_arm(kl.as_ref(), kt.as_deref(), &arms) {
@@ -1266,7 +1267,8 @@ impl<'a> Cx<'a> {
 			Atom::Lit(Literal::Float(_)) => Some(Ty::Float),
 			Atom::Lit(Literal::Char(_)) => Some(Ty::Char),
 			Atom::Lit(_) => None,
-			Atom::Global(_, t) | Atom::Method(_, t) => Some(t.clone()),
+			Atom::Unit => Some(Ty::Unit),
+			Atom::Global(_, t) => Some(t.clone()),
 		}
 	}
 
@@ -1746,7 +1748,7 @@ fn disabled(feature: &str) -> bool {
 
 fn count_refs(e: &Expr, counts: &mut HashMap<String, usize>) {
 	fn atom(a: &Atom, c: &mut HashMap<String, usize>) {
-		if let Atom::Global(n, _) | Atom::Method(n, _) = a {
+		if let Atom::Global(n, _) = a {
 			*c.entry(n.clone()).or_insert(0) += 1;
 		}
 	}

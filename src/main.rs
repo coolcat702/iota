@@ -1,7 +1,7 @@
 #![cfg_attr(not(feature = "llvm"), allow(dead_code))]
 // 1. read lang manifest
 // 2. parse prelude + every file imported from entry
-// 3. typecheck everything together
+// 3. elaborate everything together
 // 4. lower to anf
 // 5. specialize
 // 6. optimize
@@ -18,31 +18,23 @@ use std::{
 	time::Instant,
 };
 
-use ariadne::{Color, Config, Label, Report, ReportKind};
+use ariadne::{Color, Config, IndexType, Label, Report, ReportKind};
 use clap::{Parser, ValueEnum};
 
 mod arith;
 mod backend;
-mod consteval;
 mod diag;
 mod dtt;
 mod elab;
 mod erase;
 mod ffi;
 mod ir;
-mod kind;
-mod kindcheck;
 mod lang;
 mod lift_spec;
-mod linear;
 mod optimize;
 mod parser;
 mod rtprims;
 mod spec;
-mod totality;
-mod tyfun;
-mod tynorm;
-mod typechecker;
 mod types;
 mod ui;
 mod visibility;
@@ -51,8 +43,6 @@ use backend::mir::{EntryKind, Facts, MProgram};
 use diag::{Diagnostic, Severity, has_errors};
 use lang::{Lang, LangItem};
 use parser::{Program, SourceRegistry, Span, Spanned, TopLevel, parse};
-use typechecker::{Subst, typecheck};
-use types::TypeInfo;
 use ui::stage;
 
 // everything included in bin
@@ -88,7 +78,13 @@ impl<'r> Diag<'r> {
 				if let Some(h) = &d.help {
 					report = report.with_help(h);
 				}
-				let report = report.with_config(Config::default().with_color(ui::color_enabled()));
+				let report = report.with_config(
+					Config::default()
+						.with_color(ui::color_enabled())
+						// spans are byte offsets (logos); the default is char offsets, which drift
+						// by one per multibyte character earlier in the file
+						.with_index_type(IndexType::Byte),
+				);
 				let _ = report.finish().eprint(&mut *self.registry);
 			}
 			None => {
@@ -146,7 +142,7 @@ struct Cli {
 	program_args: Vec<String>,
 
 	/// How far to go
-	#[arg(short, long, value_enum, default_value_t = Stage::Exe)]
+	#[arg(short = 'e', long, value_enum, default_value_t = Stage::Exe)]
 	emit: Stage,
 
 	/// Output path: the executable, or the `.ll` file with `--emit llvm`
@@ -172,17 +168,9 @@ struct Cli {
 	#[arg(short = 'u', long)]
 	show_unoptimized: bool,
 
-	/// Use the legacy Hindley-Milner pipeline instead of the dependently typed core
-	#[arg(short, long)]
-	legacy: bool,
-
 	/// Entry point; defaults to the manifest's `entry` (`Main:main`)
 	#[arg(short = 'E', long)]
 	entry: Option<String>,
-
-	/// Reductions allowed per type-level function application before giving up
-	#[arg(short = 'f', long, value_name = "N", default_value_t = 10_000)]
-	type_fuel: u64,
 
 	/// Use this prelude instead of the one built into the compiler
 	#[arg(short = 'P', long, value_name = "FILE")]
@@ -213,9 +201,10 @@ struct Cli {
 	#[arg(short, long)]
 	parse_debug: bool,
 
-	/// Print type-checker debug output
-	#[arg(short, long)]
-	type_debug: bool,
+	/// Trace elaboration on stderr: one line per item with its time and result, retries and
+	/// groups, and a watchdog that names the item still running after 2s (for finding what hangs)
+	#[arg(short = 't', long)]
+	elaborate_debug: bool,
 
 	/// Suppress progress output (errors are still shown)
 	#[arg(short, long)]
@@ -716,7 +705,7 @@ fn main() {
 /// and returns its name. Any other entry type is left for `check_entry` to judge.
 fn wrap_entry_args(program: &mut ir::IrProgram, entry: &str, lang: &Lang) -> Option<String> {
 	use ir::{Atom, Expr, Function, Value};
-	use typechecker::Ty;
+	use types::Ty;
 	let f = program.functions.iter().find(|f| f.name == entry)?;
 	// `let main : List String -> IO Int = @ argv -> ... ;` is lowered with one parameter;
 	// a point-free definition has none and a function type as its result
@@ -791,7 +780,6 @@ fn register_foreign(
 }
 
 fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
-	tyfun::set_fuel(cli.type_fuel);
 	if !cli.file.exists() {
 		diag.error(
 			format!("file '{}' not found", cli.file.display()),
@@ -899,92 +887,54 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 	// the C signatures of `extern` declarations; reported after type errors
 	let foreign = ffi::collect(&combined.item);
 
-	let (generic, overloads, ti, entry) = if cli.legacy {
-		// 3. typecheck
-		let t = stage("typecheck");
-		let (env, typed, tc_diags) = typecheck(&combined, diag.registry);
-		diag.report_all(&tc_diags);
-		if has_errors(&tc_diags) {
-			diag.error("type-checking failed (see above)", None, None);
-			return 1;
-		}
-		t.done(format!(" ({} top-level bindings)", typed.len()));
-		if !register_foreign(diag, &mut lang, &foreign) {
-			return 1;
-		}
-		if cli.type_debug {
-			for tb in &typed {
-				eprintln!(
-					"[type] {} | {}",
-					tb.span.source_id,
-					tb.item
-						.scheme
-						.display_full(&tb.item.name, &Subst::default())
-				);
-			}
-		}
-		if cli.emit == Stage::Check {
-			return 0;
-		}
-		// 4. lower to anf
-		let t = stage("lower to IR");
-		let (mut generic, overloads) = match ir::lower_program(&typed, &env, &lang) {
-			Ok(x) => x,
-			Err(ds) => {
-				diag.report_all(&ds);
-				return 1;
-			}
-		};
-		t.done(format!(
-			" ({} functions, {} externs)",
-			generic.functions.len(),
-			generic.externs.len()
-		));
-		let entry = wrap_entry_args(&mut generic, &entry, &lang).unwrap_or(entry);
-		let ti = TypeInfo::new(&env);
-		(generic, overloads, ti, entry)
-	} else {
-		// 3. elaborate on the dependently typed core
-		let t = stage("elaborate");
-		let mut e = elab::Elab::new();
-		e.elab_program(&combined.item);
-		if !e.errors.is_empty() {
-			let ds: Vec<Diagnostic> = e.errors.iter().map(|x| x.to_diagnostic()).collect();
+	// 3. elaborate on the dependently typed core
+	let t = stage("elaborate");
+	let mut e = elab::Elab::new();
+	if cli.elaborate_debug {
+		e.enable_trace((0..diag.registry.len()).map(|i| {
+			(
+				diag.registry.filename(i).to_string(),
+				diag.registry.content(i).to_string(),
+			)
+		}));
+	}
+	e.elab_program(&combined.item);
+	if !e.errors.is_empty() {
+		let ds: Vec<Diagnostic> = e.errors.iter().map(|x| x.to_diagnostic()).collect();
+		diag.report_all(&ds);
+		diag.error("type-checking failed (see above)", None, None);
+		return 1;
+	}
+	t.done(format!(" ({} definitions)", e.k.globals.len()));
+	if !register_foreign(diag, &mut lang, &foreign) {
+		return 1;
+	}
+	if cli.emit == Stage::Check {
+		return 0;
+	}
+	// 4. erase to the typed IR
+	let t = stage("lower to IR");
+	let er = match erase::erase(
+		&mut e,
+		&lang,
+		&entry,
+		&["with_args"],
+		Span::synthetic(prelude_id),
+	) {
+		Ok(x) => x,
+		Err(ds) => {
 			diag.report_all(&ds);
-			diag.error("type-checking failed (see above)", None, None);
 			return 1;
 		}
-		t.done(format!(" ({} definitions)", e.k.globals.len()));
-		if !register_foreign(diag, &mut lang, &foreign) {
-			return 1;
-		}
-		if cli.emit == Stage::Check {
-			return 0;
-		}
-		// 4. erase to the typed IR
-		let t = stage("lower to IR");
-		let er = match erase::erase(
-			&mut e,
-			&lang,
-			&entry,
-			&["with_args"],
-			Span::synthetic(prelude_id),
-		) {
-			Ok(x) => x,
-			Err(ds) => {
-				diag.report_all(&ds);
-				return 1;
-			}
-		};
-		let mut generic = er.program;
-		t.done(format!(
-			" ({} functions, {} externs)",
-			generic.functions.len(),
-			generic.externs.len()
-		));
-		let entry = wrap_entry_args(&mut generic, &entry, &lang).unwrap_or(entry);
-		(generic, er.overloads, er.ti, entry)
 	};
+	let mut generic = er.program;
+	t.done(format!(
+		" ({} functions, {} externs)",
+		generic.functions.len(),
+		generic.externs.len()
+	));
+	let entry = wrap_entry_args(&mut generic, &entry, &lang).unwrap_or(entry);
+	let ti = er.ti;
 	if let Err(d) = optimize::check_entry(&generic, &entry, &lang) {
 		diag.report(&d);
 		return 1;
@@ -992,7 +942,7 @@ fn compile(cli: &Cli, diag: &mut Diag) -> i32 {
 
 	// 5. specialize
 	let t = stage("specialize");
-	let mut program = match spec::specialize(&generic, &overloads, &ti, &lang, &entry) {
+	let mut program = match spec::specialize(&generic, &ti, &lang, &entry) {
 		Ok(p) => p,
 		Err(ds) => {
 			diag.report_all(&ds);

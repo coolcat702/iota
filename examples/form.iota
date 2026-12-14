@@ -63,7 +63,7 @@ let confirm : Form Bool
     = yes_no "Submit these answers?";
 
 let print_all : List String -> IO Unit
-    = @ ? []                   -> return unit
+    = @ ? []                   -> return Unit:Unit
         ? List:Cons (l * rest) -> putstrln l > then (print_all rest);
 ;
 
@@ -156,7 +156,7 @@ let parse_choice : List String -> String -> Either String String
 
 let list_options : Int -> List String -> IO Unit
     = @i -> @
-        @ ? []                      -> return unit
+        @ ? []                      -> return Unit:Unit
           ? List:Cons (o * rest)    ->
             putstrln (flatten ["  ", Ansi:cyan (show i), ") ", o]) > then
             (list_options (succ i) rest);

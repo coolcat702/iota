@@ -1954,7 +1954,7 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 				self.call(from_f, &[buf, n]).unwrap()
 			}
 			Foreign(i) => self.foreign_call(st, ty, i as usize, &a),
-			IoReturn | IoBind | SumLeft | SumRight | UnitVal => {
+			IoReturn | IoBind | SumLeft | SumRight => {
 				unreachable!("{:?} is synthesized by lower.rs, not a primitive", p)
 			}
 		}
@@ -2525,14 +2525,21 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 				MTy::Float | MTy::Fn(..) => raw,
 				other => {
 					let want = self.lty(other).into_int_type();
-					ok!(self.b.build_int_truncate_or_bit_cast(raw.into_int_value(), want, "")).into()
+					ok!(self
+						.b
+						.build_int_truncate_or_bit_cast(raw.into_int_value(), want, ""))
+					.into()
 				}
 			};
 			// the callback pool keeps its own reference to the closure
 			if k == 0 && !borrowed[0] {
 				self.dup(v, &inner);
 			}
-			vals.push(if pt.is_susp() { self.wrap(v, &inner) } else { v });
+			vals.push(if pt.is_susp() {
+				self.wrap(v, &inner)
+			} else {
+				v
+			});
 		}
 		let r = self.fast_call(target, &vals);
 		for (k, pt) in ptys.iter().enumerate() {
@@ -2559,7 +2566,9 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 				ok!(self.b.build_return(Some(&r)));
 			}
 			(_, Some(r)) => {
-				let r = ok!(self.b.build_int_z_extend_or_bit_cast(r.into_int_value(), i32t, ""));
+				let r = ok!(self
+					.b
+					.build_int_z_extend_or_bit_cast(r.into_int_value(), i32t, ""));
 				ok!(self.b.build_return(Some(&r)));
 			}
 			(_, None) => unreachable!("a callback result"),
@@ -2630,9 +2639,11 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 		// the C-ABI functions the trampolines call: `iota_cb<i>(closure, scalars...)`
 		if !prog.callbacks.is_empty() {
 			let ptr = self.ptr_ty();
-			let drop = self
-				.m
-				.add_function("iota_ffi_drop_clo", self.ctx.void_type().fn_type(&[ptr.into()], false), None);
+			let drop = self.m.add_function(
+				"iota_ffi_drop_clo",
+				self.ctx.void_type().fn_type(&[ptr.into()], false),
+				None,
+			);
 			let e = self.new_bb(drop, "entry");
 			self.b.position_at_end(e);
 			let clo = drop.get_nth_param(0).unwrap();

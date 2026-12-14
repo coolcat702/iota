@@ -72,7 +72,7 @@ let remove
 export rename
 let rename
     : String -> String -> IO (Either IOError Unit)
-    = comp2 (map io_decode_unit) prim_fs_rename
+    = map io_decode_unit ~ prim_fs_rename
 ;
 
 # Copies the bytes of a file (any kind of content, not just text).

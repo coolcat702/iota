@@ -43,6 +43,11 @@ impl SourceRegistry {
 		Ok((id, content))
 	}
 
+	/// how many sources are loaded (ids are `0..len()`)
+	pub fn len(&self) -> usize {
+		self.sources.len()
+	}
+
 	#[allow(unused)]
 	pub fn filename(&self, id: usize) -> &str {
 		self.sources
@@ -685,7 +690,7 @@ impl Parser {
 
 		if self.debug {
 			eprintln!(
-				"[DEBUG] Tokens: {:#?}",
+				"[parse] Tokens: {:#?}",
 				self.tokens
 					.iter()
 					.map(|x| x.item.clone())
@@ -794,7 +799,7 @@ impl Parser {
 
 	fn debug_print(&self, message: &str) -> Option<()> {
 		if self.debug {
-			eprintln!("[DEBUG] {} at {} {}", message, self.pos, self.peek()?.item);
+			eprintln!("[parse] {} at {} {}", message, self.pos, self.peek()?.item);
 		}
 		Some(())
 	}
@@ -1355,8 +1360,10 @@ impl Parser {
 					| Token::FloatLit(_)
 					| Token::StringLit(_)
 					| Token::CharLit(_)
-					| Token::Nil | Token::LBracket
-					| Token::LParen | Token::At
+					| Token::Nil
+					| Token::LBracket
+					| Token::LParen
+					| Token::At
 					| Token::Underscore
 			)
 		) {
@@ -1382,8 +1389,10 @@ impl Parser {
 					| Token::FloatLit(_)
 					| Token::StringLit(_)
 					| Token::CharLit(_)
-					| Token::Nil | Token::LBracket
-					| Token::LParen | Token::At
+					| Token::Nil
+					| Token::LBracket
+					| Token::LParen
+					| Token::At
 					| Token::Underscore
 			)
 		) || (op == InfixOp::Product && self.next_is(&Token::Tilde))

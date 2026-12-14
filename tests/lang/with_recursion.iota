@@ -1,0 +1,26 @@
+# `&` definitions may call the definition they belong to, and each other
+# out: 3
+# out: 2
+# out: 1
+# out: even
+# out: odd
+module Main |=
+
+# step calls count_down, its parent
+let count_down : Int -> IO Unit
+    = @n -> cond (eq n 0) (return Unit:Unit) (println n > then < step n);
+& step : Int -> IO Unit
+    = @n -> count_down (pred n);
+;
+
+# is_even and is_odd call each other
+let show_parity : Int -> IO Unit
+    = @n -> println (cond (is_even n) "even" "odd");
+& is_even : Int -> Bool
+    = @n -> cond (eq n 0) Bool:True (is_odd (pred n));
+& is_odd : Int -> Bool
+    = @n -> cond (eq n 0) Bool:False (is_even (pred n));
+;
+
+let main : IO Unit
+    = count_down 3 > then < show_parity 4 > then < show_parity 7;

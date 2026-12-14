@@ -68,7 +68,7 @@ let mulberry
 
 let mb3
     : Int -> Int -> Int -> Int
-    = comp2 mb4 mul
+    = mb4 ~ mul
 ;
 
 let mb4
@@ -157,7 +157,7 @@ let first a
 export shuffle
 let shuffle a
     : List a -> Gen -> (List a * Gen)
-    = comp2 shuffled zip_keys
+    = shuffled ~ zip_keys
 ;
 
 # pairs every element with a random key and returns the final generator too

@@ -70,7 +70,7 @@ let all a
 export count
 let count a
     : (a -> Bool) -> List a -> Int
-    = comp2 len filter
+    = len ~ filter
 ;
 
 # `contains x xs`

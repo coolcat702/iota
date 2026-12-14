@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::ir::{Arm, Atom, CasePat, Expr, Function, IrProgram, Name, Value, fn_chain, peel_fn};
 use crate::optimize::{expr_size, expr_vars, flatten, rebuild, referenced_globals};
 use crate::parser::{Literal, Span};
-use crate::typechecker::Ty;
+use crate::types::Ty;
 
 type Binds = Vec<(Name, Ty, Value)>;
 

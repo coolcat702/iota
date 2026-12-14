@@ -894,15 +894,15 @@ mod matching {
 			// the README's Tuple: a type-level function by matching, recursive
 			let e = ok(&m(
 				"type Tuple (n : Nat) a = @\n    ? Nat:Zero, _ -> Unit\n    ? Nat:Succ k, a -> a * Tuple k a\n; ;\n\
-				let t0\n    : Tuple 0 Int\n    = Unit:tt\n;\n\
-				let t2\n    : Tuple 2 Int\n    = 1 * (2 * Unit:tt)\n;\n",
+				let t0\n    : Tuple 0 Int\n    = Unit:Unit\n;\n\
+				let t2\n    : Tuple 2 Int\n    = 1 * (2 * Unit:Unit)\n;\n",
 			));
 			assert!(has(&e, "Main:Tuple"));
 			// the length is part of the type
 			fails(
 				&m(
 					"type Tuple (n : Nat) a = @\n    ? Nat:Zero, _ -> Unit\n    ? Nat:Succ k, a -> a * Tuple k a\n; ;\n\
-				let bad\n    : Tuple 2 Int\n    = 1 * Unit:tt\n;\n",
+				let bad\n    : Tuple 2 Int\n    = 1 * Unit:Unit\n;\n",
 				),
 				"type mismatch",
 			);
@@ -1476,15 +1476,253 @@ mod with_clauses {
 	}
 
 	#[test]
-	fn errors() {
+	fn a_helper_may_call_its_parent() {
 		run(|| {
-			// mutual recursion between helpers
+			// the recursion goes through the helper: count -> go -> count
+			let mut e = ok(&with(
+				r#"let count
+    : Nat -> Nat
+    = @
+        ? Nat:Zero -> 0
+        ? Nat:Succ n -> go n
+    ;
+& go
+    : Nat -> Nat
+    = @ n -> Nat:add 1 (count n) ;
+;
+let r
+    : Nat
+    = count 3
+;
+"#,
+			));
+			assert!(has(&e, "Main:count&go") && has(&e, "Main:count"));
+			assert_eq!(value(&mut e, "Main:r"), "3");
+			// the helpers stay scoped to the parent, and nothing is left behind
+			assert!(e.local_defs.is_empty() && e.clause_families.is_empty());
+			assert_eq!(e.group_depth, 0);
+			assert_eq!(e.created.len(), 0);
 			fails(
 				&with(
-					"let f\n    : Nat -> Nat\n    = a\n& a\n    : Nat -> Nat\n    = b\n& b\n    : Nat -> Nat\n    = a ;\n",
+					r#"let count
+    : Nat -> Nat
+    = @ n -> go n ;
+& go
+    : Nat -> Nat
+    = @ n -> count n ;
+;
+let other
+    : Nat -> Nat
+    = go
+;
+"#,
 				),
-				"mutually recursive",
+				"unbound name `go`",
 			);
+		});
+	}
+
+	#[test]
+	fn helpers_may_call_each_other() {
+		run(|| {
+			// a cycle among the helpers that does not involve the parent
+			let mut e = ok(&with(
+				r#"let parity
+    : Nat -> Bool
+    = @ n -> is_even n ;
+& is_even
+    : Nat -> Bool
+    = @
+        ? Nat:Zero -> Bool:True
+        ? Nat:Succ n -> is_odd n
+    ;
+& is_odd
+    : Nat -> Bool
+    = @
+        ? Nat:Zero -> Bool:False
+        ? Nat:Succ n -> is_even n
+    ;
+;
+let four
+    : Bool
+    = parity 4
+;
+let five
+    : Bool
+    = parity 5
+;
+"#,
+			));
+			assert!(has(&e, "Main:parity&is_even") && has(&e, "Main:parity&is_odd"));
+			assert_eq!(value(&mut e, "Main:four"), "Bool#1");
+			assert_eq!(value(&mut e, "Main:five"), "Bool#0");
+			assert!(e.local_defs.is_empty() && e.clause_families.is_empty());
+		});
+	}
+
+	#[test]
+	fn a_cycle_that_reaches_the_parent_through_another_helper() {
+		run(|| {
+			// parent -> a -> b -> parent, and `c`, which only `a` uses, is independent
+			let mut e = ok(&with(
+				r#"let f
+    : Nat -> Nat
+    = @
+        ? Nat:Zero -> 0
+        ? Nat:Succ n -> a n
+    ;
+& a
+    : Nat -> Nat
+    = @ n -> Nat:add (c n) (b n) ;
+& b
+    : Nat -> Nat
+    = @ n -> f n ;
+& c
+    : Nat -> Nat
+    = @ n -> 1 ;
+;
+let r
+    : Nat
+    = f 3
+;
+"#,
+			));
+			// f 3 = a 2 = 1 + f 2 = 1 + a 1 = 1 + 1 + f 1 = 2 + a 0 = 2 + 1 + f 0
+			assert_eq!(value(&mut e, "Main:r"), "3");
+			assert!(has(&e, "Main:f&a") && has(&e, "Main:f&b") && has(&e, "Main:f&c"));
+		});
+	}
+
+	#[test]
+	fn the_parent_and_its_helpers_inside_a_group_of_top_level_definitions() {
+		run(|| {
+			// f is mutually recursive with g, and its helper calls f as well
+			let mut e = ok(&with(
+				r#"let f
+    : Nat -> Nat
+    = @
+        ? Nat:Zero -> 0
+        ? Nat:Succ n -> h n
+    ;
+& h
+    : Nat -> Nat
+    = @
+        ? Nat:Zero -> f 0
+        ? Nat:Succ m -> g (Nat:Succ m)
+    ;
+;
+let g
+    : Nat -> Nat
+    = @
+        ? Nat:Zero -> 1
+        ? Nat:Succ n -> f n
+    ;
+;
+let r
+    : Nat
+    = f 3
+;
+let s
+    : Nat
+    = g 0
+;
+"#,
+			));
+			// f 3 = h 2 = g 2 = f 1 = h 0 = f 0 = 0
+			assert_eq!(value(&mut e, "Main:r"), "0");
+			assert_eq!(value(&mut e, "Main:s"), "1");
+			assert!(e.local_defs.is_empty() && e.clause_families.is_empty());
+			assert_eq!(e.group_depth, 0);
+		});
+	}
+
+	#[test]
+	fn constraints_are_inferred_for_recursive_helpers() {
+		run(|| {
+			// `pong` needs `Sized b` (it is not written), and so does `ping`
+			let e = ok(&with(
+				r#"let ping a
+    : a -> Nat -> Nat
+    = @ x, n -> pong x (Nat:add n (size x)) ;
+& pong b
+    : b -> Nat -> Nat
+    = @ y, n -> ping y n ;
+;
+"#,
+			));
+			for name in ["Main:ping", "Main:ping&pong"] {
+				match &e.globals[name] {
+					crate::elab::GEntry::Def { binders, .. } => assert!(
+						binders.contains(&crate::elab::Binder::Instance),
+						"{name} takes a `Sized` dictionary"
+					),
+					_ => panic!(),
+				}
+			}
+		});
+	}
+
+	#[test]
+	fn recursive_helpers_need_type_annotations() {
+		run(|| {
+			fails(
+				&with(
+					r#"let f
+    : Nat -> Nat
+    = @ n -> h n ;
+& h
+    = @ n -> f n ;
+;
+"#,
+				),
+				"no type annotation",
+			);
+			fails(
+				&with(
+					r#"let f
+    = @ n -> h n ;
+& h
+    : Nat -> Nat
+    = @ n -> f n ;
+;
+"#,
+				),
+				"no type annotation",
+			);
+		});
+	}
+
+	#[test]
+	fn an_error_in_a_recursive_helper_leaves_nothing_behind() {
+		run(|| {
+			// a type error in a helper that calls its parent
+			let e = elab(&with(
+				r#"let f
+    : Nat -> Nat
+    = @ n -> h n ;
+& h
+    : Nat -> Nat
+    = @ n -> Bool:True ;
+;
+let after
+    : Nat
+    = 1
+;
+"#,
+			));
+			assert!(!e.errors.is_empty());
+			assert!(!has(&e, "Main:f") && !has(&e, "Main:f&h") && has(&e, "Main:after"));
+			assert!(e.k.globals.keys().all(|k| !k.contains('&')));
+			assert!(e.globals.keys().all(|k| !k.contains('&')));
+			assert!(e.local_defs.is_empty() && e.clause_families.is_empty());
+			assert_eq!(e.group_depth, 0);
+			assert!(e.k.constraints.is_empty() && !e.k.open_levels);
+		});
+	}
+
+	#[test]
+	fn errors() {
+		run(|| {
 			// the same name twice
 			fails(
 				&with(
@@ -1940,6 +2178,109 @@ fn an_unannotated_function_is_generalized() {
 			let inc = @ x -> Nat:Succ x ;;\n\
 			let bad : Bool = inc 1\n;\n",
 			"mismatch",
+		);
+	});
+}
+
+const FN_PRELUDE: &str = "module Main |=\n\
+let Fn : Nat -> Type -> Type -> Type\n\
+    = @\n\
+        ? Nat:Zero,   a, b -> b\n\
+        ? Nat:Succ n, a, b -> a -> Fn n a b\n\
+    ;\n\
+;\n";
+
+#[test]
+fn stuck_matches_are_unified_by_scrutinee_and_branches() {
+	run(|| {
+		// `Fn n ?a ?b =?= Fn n a b` must solve `?a` and `?b` from the branches. It used to
+		// succeed without solving them, and `?a` was later defaulted to `Unit`.
+		ok(&format!(
+			"{FN_PRELUDE}\
+let keep : [a : Type] -> [b : Type] -> (n : Nat) -> Fn n a b -> Fn n a b\n    = @ n, g -> g ;\n;\n\
+let use_it : [a : Type] -> [b : Type] -> (n : Nat) -> Fn (Nat:Succ n) a b -> a -> Fn n a b\n    = @ n, g, x -> keep n (g x) ;\n;\n"
+		));
+		// and two stuck matches that really differ are not equal
+		fails(
+			&format!(
+				"{FN_PRELUDE}\
+let bad : [a : Type] -> [b : Type] -> (n : Nat) -> (m : Nat) -> Fn n a b -> Fn m a b\n    = @ n, m, g -> g ;\n;\n"
+			),
+			"type mismatch",
+		);
+	});
+}
+
+const ARGS_PRELUDE: &str = "module Main |=\n\
+type Args = Args:Nil + Args:Cons (Type * Args)\n;\n\
+let Fn : Args -> Type -> Type\n\
+    = @\n\
+        ? Args:Nil,             b -> b\n\
+        ? Args:Cons (a * rest), b -> a -> Fn rest b\n\
+    ;\n\
+;\n";
+
+const COMPN: &str = "\
+let compn : [as : Args] -> [b : Type] -> [c : Type] -> (b -> c) -> Fn as b -> Fn as c\n\
+    = @ f, g -> go as f g ;\n\
+& go : [b : Type] -> [c : Type] -> (as : Args) -> (b -> c) -> Fn as b -> Fn as c\n\
+    = @\n\
+        ? Args:Nil,             f, g -> f g\n\
+        ? Args:Cons (a * rest), f, g -> @ x -> go rest f (g x) ;\n\
+    ;\n\
+;\n";
+
+#[test]
+fn implicit_arity_is_found_by_narrowing() {
+	run(|| {
+		// the arity is read off the type of `g`, whether the result is bound or applied
+		ok(&format!(
+			"{ARGS_PRELUDE}{COMPN}\
+let one : Nat = 1;\n\
+let two : Nat = 2;\n\
+let five : Nat = 5;\n\
+let f0 : Nat = compn (Nat:mul two) five;\n\
+let f1 : Nat -> Nat = compn (Nat:mul two) (Nat:add one);\n\
+let f2 : Nat -> Nat -> Nat = compn (Nat:mul two) Nat:add;\n\
+let f3 : Nat = compn (Nat:mul two) Nat:add one two;\n\
+let p : Equal Nat (compn (Nat:mul 2) Nat:add 1 2) 6 = Equal:Refl;\n"
+		));
+		// a wrong claim about the result is still caught
+		fails(
+			&format!(
+				"{ARGS_PRELUDE}{COMPN}\
+let w : Equal Nat (compn (Nat:mul 2) Nat:add 1 2) 7 = Equal:Refl;\n"
+			),
+			"type mismatch",
+		);
+		// `idn` leaves the result type open: arities 0, 1 and 2 all fit, so the arity
+		// defaults to one argument, which is what composition meant before it was variadic
+		ok(&format!(
+			"{ARGS_PRELUDE}{COMPN}let idn : [t : Type] -> t -> t = @ x -> x ;;\n\
+let amb : Nat -> Nat -> Nat = compn idn Nat:add;\n\
+let p : Equal Nat (amb 1 2) 3 = Equal:Refl;\n"
+		));
+	});
+}
+
+#[test]
+fn composed_arguments_may_have_different_types() {
+	run(|| {
+		// `apply : Nat -> (Nat -> Nat) -> Nat` takes two arguments of different types
+		let apply = "let apply : Nat -> (Nat -> Nat) -> Nat = @ n, f -> f n ;;\n";
+		ok(&format!(
+			"{ARGS_PRELUDE}{COMPN}{apply}\
+let h : Nat -> (Nat -> Nat) -> Nat = compn (Nat:mul 2) apply;\n\
+let p : Equal Nat (compn (Nat:mul 2) apply 5 (Nat:add 1)) 12 = Equal:Refl;\n\
+let q : Equal Nat (h 5 (Nat:add 1)) 12 = Equal:Refl;\n"
+		));
+		// the argument types are checked: the second one is a function, not a number
+		fails(
+			&format!(
+				"{ARGS_PRELUDE}{COMPN}{apply}\
+let bad : Nat -> Nat -> Nat = compn (Nat:mul 2) apply;\n"
+			),
+			"cannot unify",
 		);
 	});
 }

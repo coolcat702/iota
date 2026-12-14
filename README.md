@@ -1,26 +1,33 @@
 # Iota
 
-Iota is a minimal functional programming language designed to feel as close as possible to pure functions
-while remaining practical for everyday programming tasks. It draws conceptual inspiration from
-Haskell, F#, and combinatory logic but takes away syntactic noise and built‑in operators so everything is
-expressed with functions and types.
+Iota is a dependently typed functional programming language designed to feel as close as possible to pure mathematics
+while remaining practical for everyday programming. It draws conceptual inspiration from Haskell, F#, dependent type theory,
+and combinatory logic, favoring a small, uniform core over syntactic complexity.
+
+Iota aims to make the boundary between types, values, and computation as thin as possible: types are ordinary terms and
+functions are first-class.
+
 In Iota:
 
-- There are no infix value‑level operators; everything is defined as a function.
-- The type system is algebraic and explicit, using `+` and `*` for sums and products, and `->` for functions.
-- Control flow and effects are modeled via monadic types
-  like Maybe and Either rather than imperative statements.
+- There are no value-level infix operators; computation is expressed through functions and combinators.
+- The type system is dependently typed, supporting universe polymorphism, generalized algebraic data types, dependent pairs,
+  and equality proofs.
+- Control flow and effects are modeled through algebraic data types and monadic abstractions such as Maybe, Either, and IO.
+- Linear and erased arguments allow resource-sensitive programming and compile-time-only computation.
+- Programs compile through LLVM, with support for C interoperability, callbacks, pointers, and practical systems programming.
 
-Iota is well‑suited for:
+Iota is well-suited for:
 
-- Teaching and exploring functional programming and type theory in a clean, uniform syntax.
-- Writing highly composable, point‑free pipelines where data flows linearly through functions.
-- Modeling math‑heavy or domain‑specific computations where the boundary between "math" and "code" should be as thin as possible.
+- Exploring dependent type theory and functional programming in a practical language.
+- Writing composable, point-free programs using combinatory logic and composition.
+- Expressing mathematical relationships directly in types, including invariants enforced through indexed data types and proofs.
+- Building ordinary applications and systems software without sacrificing a strongly typed, functional programming model.
+- Experimenting with the relationship between type-level computation, program correctness, and compilation.
 
 ## Contents
 
 - [Contents](#contents)
-- [Building and Running](#building-and-running)
+- [Building and running](#building-and-running)
 - [Defining Variables](#defining-variables)
 - [Functions](#functions)
 - [Pattern Matching](#pattern-matching)
@@ -32,9 +39,8 @@ Iota is well‑suited for:
 - [Lists](#lists)
 - [Conditionals](#conditionals)
 - [Type Classes](#type-classes)
-- [Type Constraints](#type-constraints)
+- [Default Type Classes](#default-type-classes)
 - [Dependent Types](#dependent-types)
-- [Ranges](#ranges)
 - [Modules and Imports](#modules-and-imports)
 - [Error Handling](#error-handling)
 - [Monads](#monads)
@@ -149,12 +155,41 @@ let collatz
 ;
 ```
 
+`&` definitions can be recursive. They may call themselves, each other, and the definition they
+belong to:
+
+```iota
+let count_down
+    : Int -> IO Unit
+    = @n -> cond (eq n 0) (return Unit:Unit) (println n > then < step n);
+& step
+    : Int -> IO Unit
+    = @n -> count_down (pred n);
+;
+
+let parity
+    : Int -> Bool
+    = @n -> is_even n;
+& is_even
+    : Int -> Bool
+    = @n -> cond (eq n 0) Bool:True (is_odd (pred n));
+& is_odd
+    : Int -> Bool
+    = @n -> cond (eq n 0) Bool:False (is_even (pred n));
+;
+```
+
+As with mutually recursive top-level definitions, the definitions that take part in a cycle
+(including a definition and an `&` definition that calls it) need type annotations.
+
 ## Composition Operators
 
 Iota has three composition operators. In order of precedence, from tightest to loosest, they are:
 
 - `~`: Compose
      - `(f ~ g) x = f (g x)`, so `f ~ g = comp f g`.
+     - Variadic: the right operand may take any number of arguments, and `f ~ g` passes them all
+       to `g`: `(f ~ g) x y = f (g x y)`. See [Variadic composition](#variadic-composition).
      - Binds just below function application: `f x ~ g y = (f x) ~ (g y)`.
      - Right-associative: `f ~ g ~ h = f ~ (g ~ h)`.
      - Unlike `<` it produces a function, so it can be passed around: `map (add 1 ~ mul 2) xs`.
@@ -182,6 +217,40 @@ Iota eliminates all value‑level operators.
 Only type combinators (`+`, `*`, `->`) and composition operators (`~`, `<`, `>`) exist.
 All other relations are expressed as functions from first principles.
 
+### Variadic composition
+
+`~` (and `comp`, `B`) composes with a right operand of any arity:
+
+```iota
+let sum_doubled : Int -> Int -> Int = mul 2 ~ add;     # @x y -> mul 2 (add x y);
+let six : Int = (mul 2 ~ add) 1 2;
+let doubled_succ : Int -> Int = succ ~ mul 2;           # classic one-argument composition
+```
+
+The arguments of the right operand need not have the same type:
+
+```iota
+let contains_char : Char -> String -> Bool = neq Maybe:Nil ~ flip index_of;
+```
+
+`comp : [as : Args] -> (b -> c) -> Fn as b -> Fn as c`, where `as` is the list of the right operand's
+argument types and `Fn [a1, ..., an] b` is `a1 -> ... -> an -> b`. `as` is never written; the
+elaborator works it out, and it ends up written out in the compiled program.
+
+`Fn ?as b` is a computed type, so unification cannot invert it directly. When a constraint is stuck
+on an unsolved `Args`, the elaborator tries the lengths `0, 1, 2, ...` (up to 32) in trial mode, each with
+a fresh type variable per argument, which unification then solves:
+
+- if exactly one length makes the constraint hold (and leaves the class constraints satisfiable), that is
+  the arity. The result type of the left operand usually settles it: with `b = Int`, only two arguments make
+  `Fn as Int` equal `Int -> Int -> Int`;
+- if the types leave several arities open (`id ~ add`), then once nothing more can be learned
+  (the end of the definition, or of a `match` branch) one argument is used, which is what `~` always meant
+  before it was variadic. A program that was valid then means the same now.
+
+A known arity is unrolled at elaboration time, so `f ~ g` compiles to a plain `\x1..xn. f (g x1 .. xn)`
+and does not recurse on `as` at run time.
+
 ## Combinators
 
 In Iota, combinators are available both by their symbols and descriptive names.
@@ -202,10 +271,6 @@ In Iota, combinators are available both by their symbols and descriptive names.
      - `Psi f g x y = f (g x) (g y)`
 - `B`, `comp`
      - `B f g x = f (g x)`
-- `B1`, `comp2`
-     - `B1 f g x y = f (g x y)`
-- `B2`, `comp3`
-     - `B2 f g x y z = f (g x y z)`
 - `T`, `thrust`
      - `T x f = f x`
 - `W`, `join`
@@ -379,10 +444,6 @@ Functor, Monad,
 Default
 ```
 
-> Programs are checked and compiled by the dependently typed core. `iota --legacy file.iota`
-> runs the older Hindley-Milner pipeline instead (it has no universes, indexed families
-> or proofs, and is kept for comparison and because I'm lazy).
-
 ## Dependent Types
 
 Types are ordinary terms: they can be passed to functions, computed, and mixed freely with
@@ -538,28 +599,6 @@ lbind   : ((1 x : a) -> IO b) -> IO a -> IO b
 
 Top-level definitions may refer to each other in any order; a cycle is elaborated as a group
 (the members have monomorphic universe levels).
-
-## Ranges
-
-Ranges are defined using `range`, or alternatively `from` and `to` (or `to_inc`). Because evaluation is
-lazy, `from` is a genuinely infinite list; only the part that is looked at is ever built.
-
-```iota
-let range (a : Successable, Orderable)
-    : a -> a -> List a
-    = comp to from
-;
-
-let from (a : Successable)
-    : a -> List a
-    = List:Cons ~ ap pair (from ~ succ)
-;
-
-let to (a : Orderable)
-    : List a -> a -> List a
-    = flip < take_while ~ gr
-;
-```
 
 ## Modules and Imports
 

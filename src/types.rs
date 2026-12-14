@@ -1,19 +1,51 @@
-//! type-level queries used by spec and backend
+//! The monomorphic type language shared by erasure, specialization and the backend, and the
+//! type-level queries they make (`TypeInfo`).
 
 use im::HashMap as ImHashMap;
-use std::{
-	cell::RefCell,
-	collections::{HashMap, HashSet},
-};
+use std::collections::HashMap;
 
-use crate::typechecker::{Scheme, Ty, TypeEnv, ty_head_name};
+/// A type as the IR sees it: what is left of a dependently typed term after erasure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ty {
+	Unit,
+	Int,
+	Float,
+	Char,
+	Var(u32),
+	Named(String),
+	App(Box<Ty>, Box<Ty>),
+	Fn(Box<Ty>, Box<Ty>),
+	Product(Box<Ty>, Box<Ty>),
+	Sum(Box<Ty>, Box<Ty>),
+	/// A type-level natural number literal.
+	Lit(u64),
+}
 
 pub struct TypeInfo {
-	pub ctor_scheme: HashMap<String, Scheme>,
+	/// canonical `Type:Ctor` -> its type: `payload -> result`, or just the result for a constant
+	pub ctor_ty: HashMap<String, Ty>,
 	pub type_ctors: HashMap<String, Vec<String>>, // name, ctor names (sorted)
 	pub type_arity: ImHashMap<String, usize>,
 	pub aliases: ImHashMap<String, Ty>,
-	pub sigma_defs: ImHashMap<String, crate::typechecker::SigmaDef>,
+}
+
+fn arith_arity(name: &str) -> Option<usize> {
+	match name {
+		"Succ" => Some(1),
+		"Add" | "Mul" | "Sub" => Some(2),
+		_ => None,
+	}
+}
+
+/// Is `t` a saturated application of a built-in type-level function?
+pub fn is_arith(t: &Ty) -> bool {
+	let mut n = 0;
+	let mut cur = t;
+	while let Ty::App(f, _) = cur {
+		n += 1;
+		cur = f;
+	}
+	matches!(cur, Ty::Named(name) if n > 0 && arith_arity(name) == Some(n))
 }
 
 /// App(App(f, a), b) -> (f, [a, b]).
@@ -28,51 +60,16 @@ pub fn spine(t: &Ty) -> (&Ty, Vec<&Ty>) {
 	(cur, args)
 }
 
-thread_local! {
-	/// Constructors of user data types that appear in a type (`Color:Red`): promoted values,
-	/// like `True`/`False`, so they are indices and erased from layouts.
-	static PROMOTED: RefCell<HashSet<String>> =
-		RefCell::new(HashSet::new());
-}
-
-thread_local! {
-	/// `import Math:my_add as plus`: local name -> the name it stands for.
-	static ALIASES: RefCell<HashMap<String, String>> =
-		RefCell::new(HashMap::new());
-}
-
-pub fn register_alias(local: &str, target: &str) {
-	if local != target {
-		ALIASES.with(|a| {
-			a.borrow_mut().insert(local.to_string(), target.to_string());
-		});
-	}
-}
-
-pub fn alias_target(local: &str) -> Option<String> {
-	ALIASES.with(|a| a.borrow().get(local).cloned())
-}
-
-pub fn register_promoted(name: &str) {
-	PROMOTED.with(|p| {
-		p.borrow_mut().insert(name.to_string());
-	});
-}
-
-pub fn is_promoted(name: &str) -> bool {
-	PROMOTED.with(|p| p.borrow().contains(name))
-}
-
 /// A type-level number (or arithmetic on them): erased from layouts.
 pub fn is_index_ty(t: &Ty) -> bool {
 	match t {
 		Ty::Lit(_) => true,
 		Ty::App(..) => matches!(
 			spine(t).0,
-			Ty::Named(n) if matches!(n.as_str(), "Add" | "Mul" | "Sub" | "Succ" | "Ls" | "Lse") || is_promoted(n)
+			Ty::Named(n) if matches!(n.as_str(), "Add" | "Mul" | "Sub" | "Succ" | "Ls" | "Lse")
 		),
 		// promoted Bool values are erased indices too
-		Ty::Named(n) => matches!(n.as_str(), "True" | "False") || is_promoted(n),
+		Ty::Named(n) => matches!(n.as_str(), "True" | "False"),
 		_ => false,
 	}
 }
@@ -99,44 +96,6 @@ pub fn has_vars(t: &Ty) -> bool {
 }
 
 impl TypeInfo {
-	pub fn new(env: &TypeEnv) -> Self {
-		let mut ctor_scheme = HashMap::new();
-		let mut type_ctors: HashMap<String, Vec<String>> = HashMap::new();
-		for (key, scheme) in &env.data_ctors {
-			if key.len() == 2 {
-				ctor_scheme.insert(format!("{}:{}", key[0], key[1]), scheme.clone());
-				type_ctors
-					.entry(key[0].clone())
-					.or_default()
-					.push(key[1].clone());
-			}
-		}
-		for v in type_ctors.values_mut() {
-			v.sort();
-			v.dedup();
-		}
-		let fake: Vec<String> = type_ctors
-			.iter()
-			.filter(|(n, cs)| {
-				env.type_aliases.contains_key(*n)
-					&& cs
-						.iter()
-						.any(|c| c != *n && env.type_ctors.contains_key(c.as_str()))
-			})
-			.map(|(n, _)| n.clone())
-			.collect();
-		for n in fake {
-			type_ctors.remove(&n);
-		}
-		TypeInfo {
-			ctor_scheme,
-			type_ctors,
-			type_arity: env.type_ctors.clone(),
-			aliases: env.type_aliases.clone(),
-			sigma_defs: env.sigma_defs.clone(),
-		}
-	}
-
 	fn nominalize_sum(&self, t: &Ty) -> Option<Ty> {
 		fn leaves(t: &Ty, out: &mut Vec<String>) -> bool {
 			match t {
@@ -190,74 +149,5 @@ impl TypeInfo {
 			Ty::App(a, b) => Ty::App(Box::new(self.norm(&a)), Box::new(self.norm(&b))),
 			o => o,
 		}
-	}
-
-	pub fn structural_norm(&self, t: &Ty) -> Ty {
-		fn go(ti: &TypeInfo, t: &Ty, expanding: &mut Vec<String>) -> Ty {
-			match t {
-				Ty::Named(n) => {
-					if expanding.contains(n) {
-						return t.clone();
-					}
-
-					let Some(def) = ti.aliases.get(n) else {
-						return t.clone();
-					};
-
-					expanding.push(n.clone());
-					let result = go(ti, def, expanding);
-					expanding.pop();
-					result
-				}
-
-				Ty::Fn(a, b) => Ty::Fn(
-					Box::new(go(ti, a, expanding)),
-					Box::new(go(ti, b, expanding)),
-				),
-
-				Ty::Product(a, b) => Ty::Product(
-					Box::new(go(ti, a, expanding)),
-					Box::new(go(ti, b, expanding)),
-				),
-
-				Ty::Sum(a, b) => Ty::Sum(
-					Box::new(go(ti, a, expanding)),
-					Box::new(go(ti, b, expanding)),
-				),
-
-				Ty::App(a, b) => Ty::App(
-					Box::new(go(ti, a, expanding)),
-					Box::new(go(ti, b, expanding)),
-				),
-
-				other => other.clone(),
-			}
-		}
-
-		go(self, t, &mut Vec::new())
-	}
-
-	pub fn instance_head(&self, ty: &Ty) -> String {
-		let t = self.norm(ty);
-		match spine(&t).0 {
-			Ty::Named(n) => n.clone(),
-			_ => ty_head_name(&t),
-		}
-	}
-
-	pub fn structural_instance_head(&self, ty: &Ty) -> String {
-		let t = self.structural_norm(ty);
-		ty_head_name(&t)
-	}
-
-	pub fn alias_heads(&self, head: &str) -> Vec<String> {
-		let mut v: Vec<String> = self
-			.aliases
-			.iter()
-			.filter(|(_, ty)| self.instance_head(ty) == head)
-			.map(|(n, _)| n.clone())
-			.collect();
-		v.sort();
-		v
 	}
 }

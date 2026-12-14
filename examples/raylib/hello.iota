@@ -16,7 +16,7 @@ let frame : IO Unit
 ;
 
 let game_loop : IO Unit
-    = bind (@close -> cond close (return unit) (then game_loop frame);)
+    = bind (@close -> cond close (return Unit:Unit) (then game_loop frame);)
         Raylib:window_should_close
 ;
 

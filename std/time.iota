@@ -273,7 +273,7 @@ let day_of_year
 
 let add_seconds
     : Float -> DateTime -> DateTime
-    = comp2 from_unix < flip < add ~ to_unix
+    = from_unix ~ (flip < add ~ to_unix)
 ;
 
 # The local time zone's offset from UTC, in seconds east, at a moment in time.

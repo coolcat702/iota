@@ -16,13 +16,12 @@ use crate::dtt::nbe::{Elim, Env, Head, V, Value, var};
 use crate::dtt::term::{Branch, Lit, Name, Prim, Qty, T, Term};
 use crate::elab::Elab;
 use crate::ir::{
-	Arm, Atom, CasePat, Expr, Extern, Function, IrProgram, Overloads, Side, Value as IrValue,
-	count_arrows, fn_chain,
+	Arm, Atom, CasePat, Expr, Extern, Function, IrProgram, Side, Value as IrValue, count_arrows,
+	fn_chain,
 };
 use crate::lang::{Lang, LangItem};
 use crate::parser::{Literal, Span};
-use crate::typechecker::{Scheme, Ty};
-use crate::types::TypeInfo;
+use crate::types::{Ty, TypeInfo};
 use num_traits::ToPrimitive;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -31,7 +30,6 @@ type R<X> = Result<X, String>;
 
 pub struct Erased {
 	pub program: IrProgram,
-	pub overloads: Overloads,
 	pub ti: TypeInfo,
 }
 
@@ -651,7 +649,7 @@ impl<'a> Er<'a> {
 			let ir = self.request(Base::Global("unit".into()), vec![])?;
 			return Ok(Atom::Global(ir, Ty::Unit));
 		}
-		Ok(Atom::Lit(Literal::Int(0)))
+		Ok(Atom::Unit)
 	}
 
 	// ------------------------------------------------------------ expressions
@@ -1648,11 +1646,10 @@ impl<'a> Er<'a> {
 
 	fn type_info(&mut self) -> R<TypeInfo> {
 		let mut ti = TypeInfo {
-			ctor_scheme: HashMap::new(),
+			ctor_ty: HashMap::new(),
 			type_ctors: HashMap::new(),
 			type_arity: Default::default(),
 			aliases: Default::default(),
-			sigma_defs: Default::default(),
 		};
 		let names: Vec<Name> = self.e.k.datas.keys().cloned().collect();
 		for n in names {
@@ -1700,16 +1697,7 @@ impl<'a> Er<'a> {
 					(0, _) | (_, None) => res,
 					(_, Some(p)) => Ty::Fn(Box::new(p), Box::new(res)),
 				};
-				let mut vars = Vec::new();
-				collect_vars(&sty, &mut vars);
-				ti.ctor_scheme.insert(
-					format!("{}:{}", n, c.name),
-					Scheme {
-						vars,
-						ty: sty,
-						constraints: Default::default(),
-					},
-				);
+				ti.ctor_ty.insert(format!("{}:{}", n, c.name), sty);
 				let _ = ci;
 			}
 			cs.sort();
@@ -1719,17 +1707,6 @@ impl<'a> Er<'a> {
 		self.locs.clear();
 		self.env = Env::new(vec![Level::zero(); NLVLS]);
 		Ok(ti)
-	}
-}
-
-fn collect_vars(t: &Ty, out: &mut Vec<u32>) {
-	match t {
-		Ty::Var(v) if !out.contains(v) => out.push(*v),
-		Ty::Fn(a, b) | Ty::App(a, b) | Ty::Product(a, b) | Ty::Sum(a, b) => {
-			collect_vars(a, out);
-			collect_vars(b, out);
-		}
-		_ => {}
 	}
 }
 
@@ -1768,9 +1745,5 @@ pub fn erase(
 		functions: std::mem::take(&mut er.functions),
 		externs: std::mem::take(&mut er.externs),
 	};
-	Ok(Erased {
-		program,
-		overloads: Overloads::default(),
-		ti,
-	})
+	Ok(Erased { program, ti })
 }

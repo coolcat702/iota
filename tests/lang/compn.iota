@@ -1,0 +1,44 @@
+module Main |=
+
+# `~` is variadic: the number of arguments of the right operand is an implicit Nat that is
+# worked out from the types
+let sum2 : Int -> Int -> Int = mul 2 ~ add;
+let sum3 : Int -> Int -> Int -> Int = mul 2 ~ (@ x, y, z -> add x (add y z) ;);
+let one : Int -> Int = mul 2 ~ add 1;
+let none : Int = mul 2 ~ 5;
+
+# applied in place: the arity is found while the arguments are still being read
+let direct : Int = (mul 2 ~ add) 1 2;
+
+# an arity the types leave open is 1, as `~` always was
+let classic : Int -> Int = id ~ add 1;
+
+# sections
+let sec_l : Int -> Int = (mul 2 ~) (add 1);
+let sec_r : Int -> Int = (~ add 1) (mul 2);
+
+# the arguments of the right operand need not share a type
+let apply : Int -> (Int -> Int) -> Int = @ n, f -> f n ;;
+let hetero : Int -> (Int -> Int) -> Int = mul 2 ~ apply;
+
+let main : IO Unit =
+    println (sum2 1 2) > then
+    < println (sum3 1 2 3) > then
+    < println (one 4) > then
+    < println none > then
+    < println direct > then
+    < println (classic 4) > then
+    < println (sec_l 4) > then
+    < println (sec_r 4) > then
+    < println (hetero 5 (add 1))
+;
+
+# out: 6
+# out: 12
+# out: 10
+# out: 10
+# out: 6
+# out: 5
+# out: 10
+# out: 10
+# out: 12

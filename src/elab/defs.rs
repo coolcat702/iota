@@ -16,11 +16,12 @@
 //!   instances are order-independent.
 
 use super::expr::S;
-use super::termutil::{levels_of, map_children, map_levels, subst};
+use super::trace;
+use super::termutil::{Arity, levels_of, map_children, map_levels, shift, subst};
 use super::{Binder, ER, Elab, ElabError, GEntry, eerr};
 use crate::dtt::GlobalDef;
 use crate::dtt::check::Ctx;
-use crate::dtt::level::{Level, solve_open};
+use crate::dtt::level::{Level, LevelConstraint, solve_open, solve_open_progress};
 use crate::dtt::nbe::{Head, V, Value};
 use crate::dtt::term::{Name, Qty, T, Term};
 use crate::parser::{
@@ -187,6 +188,21 @@ fn free_names_expr(e: &Spanned<Expr>, bound: &mut Vec<String>, out: &mut Vec<Str
 		_ => {}
 	}
 }
+
+/// a definition in a recursive group is declared before its body is elaborated, so its type
+/// cannot be left for the body to determine
+fn untyped_recursive(b: &Binding, what: &str) -> ElabError {
+	ElabError::new(format!(
+		"`{}` has no type annotation, but it is part of a group of mutually recursive definitions ({what})",
+		b.name.item
+	))
+	.at(b.name.span)
+	.help("write its type: `let name : Type = ...`")
+}
+
+/// a member of a group of mutually recursive definitions: the module it is elaborated in, its
+/// binding, its span, and its global name where that is not the binding's name in the module
+type GroupMember<'a> = (String, &'a Binding, Span, Option<String>);
 
 /// the names a binding's value mentions (shadowing by lambdas and pattern variables is
 /// respected), including those inside its own `&` definitions
@@ -368,6 +384,19 @@ impl Elab {
 				None => Err(self.unsolved(*m)),
 			};
 		}
+		// a composition: look at the whole spine, once its arguments are solved
+		if let Term::Global(name, _) = &*head {
+			if matches!(&**name, "B" | "comp") && args.len() >= 3 {
+				let mut zargs = Vec::new();
+				for a in &args {
+					zargs.push(self.zonk_rec(a, ar, depth)?);
+				}
+				if let Some(r) = unroll_compose(&zargs, &fc) {
+					return Ok(r);
+				}
+				return Ok(zargs.iter().fold(head.clone(), |f, a| Rc::new(Term::App(f, a.clone()))));
+			}
+		}
 		let mut error: Option<ElabError> = None;
 		let r = map_children(t, 0, &fc, &mut |c, _| {
 			if error.is_some() {
@@ -457,8 +486,17 @@ impl Elab {
 		for _ in 0..4 {
 			self.retry_postponed().map_err(|e| e.at(span))?;
 			self.solve_goals(false).map_err(|e| e.at(span))?;
+			// an arity that only a computed type mentions (`Fn ?as b`)
+			if self.narrow_postponed(false, 0).map_err(|e| e.at(span))? {
+				self.retry_postponed().map_err(|e| e.at(span))?;
+			}
 		}
 		self.retry_postponed().map_err(|e| e.at(span))?;
+		// nothing more will be learned: an arity that the types leave open is one argument
+		while !self.postponed.is_empty() && self.narrow_postponed(true, 0).map_err(|e| e.at(span))? {
+			self.retry_postponed().map_err(|e| e.at(span))?;
+			self.solve_goals(false).map_err(|e| e.at(span))?;
+		}
 		if let Some(p) = self.postponed.first() {
 			let (a, b) = (
 				self.k.show(p.depth, &p.a, &[]),
@@ -608,17 +646,20 @@ impl Elab {
 		let mut extra: Vec<(String, Name)> = init;
 		let cmark = self.created.len();
 		let lmark = self.local_defs.len();
-		for _ in 0..8 {
+		for attempt in 0..8 {
+			self.tnote(|| format!("`{key}`: attempt {}/8, {} inferred constraint(s)", attempt + 1, extra.len()));
 			let r = self.elab_binding_with(b, &key, span, &extra);
 			self.local_defs.truncate(lmark);
 			match r {
 				Err(e) if e.generalize.is_some() => {
 					let n = e.generalize.unwrap_or(0);
+					self.tlog(|| format!("  retry `{key}` (attempt {}): generalize over {n} type parameter(s)", attempt + 1));
 					self.generalize.insert(key.clone(), n);
 					self.discard_created(cmark);
 					self.reset_transient();
 				}
 				Err(e) if !e.needs.is_empty() => {
+					self.tlog(|| format!("  retry `{key}` (attempt {}): needs {:?}", attempt + 1, e.needs));
 					let mut added = false;
 					for n in &e.needs {
 						if !extra.contains(n) {
@@ -652,10 +693,24 @@ impl Elab {
 	/// lifted to a global named `parent&clause`, elaborated before the things that use it, in
 	/// dependency order, and visible by its own name in the parent's value, its siblings, and
 	/// whatever they contain.
-	fn elab_with_clauses(&mut self, b: &Binding, key: &str, span: Span) -> ER<()> {
+	///
+	/// They may be recursive too: an `&` definition may call the definition it belongs to, and
+	/// `&` definitions may call each other in a cycle. Those that are not part of any such
+	/// recursion are elaborated first, as above. A cycle among `&` definitions is a group of
+	/// mutually recursive definitions (`elab_group`). The `&` definitions that reach the parent
+	/// (they call it, or call something that does) form one group with the parent itself; then
+	/// the parent is elaborated here, as a member of that group, and the result is `true`, so
+	/// the caller is done. Members of a recursive group need type annotations.
+	fn elab_with_clauses(
+		&mut self,
+		b: &Binding,
+		key: &str,
+		span: Span,
+		extra: &[(String, Name)],
+	) -> ER<bool> {
 		let cs = &b.with_clauses;
-		if cs.is_empty() {
-			return Ok(());
+		if cs.is_empty() || self.clause_families.contains(key) {
+			return Ok(false);
 		}
 		let names: Vec<&str> = cs.iter().map(|c| c.item.name.item.as_str()).collect();
 		for (i, n) in names.iter().enumerate() {
@@ -666,60 +721,207 @@ impl Elab {
 				);
 			}
 		}
-		let deps: Vec<Vec<usize>> = cs
-			.iter()
-			.enumerate()
-			.map(|(i, c)| {
-				let mut refs = Vec::new();
-				binding_refs(&c.item, &mut refs);
-				names
-					.iter()
-					.enumerate()
-					.filter(|(j, n)| *j != i && refs.iter().any(|r| r == **n))
-					.map(|(j, _)| j)
-					.collect()
-			})
-			.collect();
-		// depth-first topological order; a back edge is mutual recursion
-		let mut state = vec![0u8; cs.len()];
-		let mut order = Vec::new();
-		fn visit(
-			i: usize,
-			deps: &[Vec<usize>],
-			state: &mut [u8],
-			order: &mut Vec<usize>,
-		) -> Result<(), usize> {
-			match state[i] {
-				2 => return Ok(()),
-				1 => return Err(i),
-				_ => {}
-			}
-			state[i] = 1;
+		let n = cs.len();
+		// what each `&` definition mentions: the siblings it uses, and whether it uses the parent
+		let mut deps: Vec<Vec<usize>> = Vec::new();
+		let mut calls_parent = vec![false; n];
+		for (i, c) in cs.iter().enumerate() {
+			let mut refs = Vec::new();
+			binding_refs(&c.item, &mut refs);
+			deps.push(
+				(0..n)
+					.filter(|&j| j != i && refs.iter().any(|r| r == names[j]))
+					.collect(),
+			);
+			calls_parent[i] = refs.iter().any(|r| *r == b.name.item || r == key);
+		}
+		// reachability between siblings
+		let mut reach = vec![vec![false; n]; n];
+		for i in 0..n {
 			for &j in &deps[i] {
-				visit(j, deps, state, order)?;
-			}
-			state[i] = 2;
-			order.push(i);
-			Ok(())
-		}
-		for i in 0..cs.len() {
-			if let Err(at) = visit(i, &deps, &mut state, &mut order) {
-				return eerr(
-					cs[at].span,
-					format!(
-						"the local definitions starting at `{}` are mutually recursive; mutual recursion between `&` definitions is not supported yet (make one of them a top-level definition)",
-						names[at]
-					),
-				);
+				reach[i][j] = true;
 			}
 		}
-		for i in order {
-			let c = &cs[i];
-			let ckey = format!("{key}&{}", names[i]);
-			self.elab_binding_keyed(&c.item, ckey.clone(), c.span)?;
-			self.local_defs.push((names[i].to_string(), ckey));
+		for k in 0..n {
+			for i in 0..n {
+				if reach[i][k] {
+					for j in 0..n {
+						if reach[k][j] {
+							reach[i][j] = true;
+						}
+					}
+				}
+			}
 		}
-		let _ = span;
+		// the ones that reach the parent
+		let tied: Vec<bool> = (0..n)
+			.map(|i| calls_parent[i] || (0..n).any(|j| reach[i][j] && calls_parent[j]))
+			.collect();
+		// the others, grouped: a cycle of siblings is one unit, any other sibling is its own
+		let mut unit_of = vec![usize::MAX; n];
+		let mut units: Vec<Vec<usize>> = Vec::new();
+		for i in 0..n {
+			if tied[i] || unit_of[i] != usize::MAX {
+				continue;
+			}
+			let unit: Vec<usize> = (0..n)
+				.filter(|&j| j == i || (reach[i][j] && reach[j][i]))
+				.collect();
+			for &j in &unit {
+				unit_of[j] = units.len();
+			}
+			units.push(unit);
+		}
+		if self.trace.is_some() {
+			let cyc = units.iter().filter(|u| u.len() > 1).count();
+			let t = tied.iter().filter(|&&t| t).count();
+			self.tlog(|| {
+				format!(
+					"& definitions of `{key}`: {n} total, {cyc} cycle(s) among themselves, {t} reaching the parent"
+				)
+			});
+		}
+		// every unit after the units it uses
+		let mut state = vec![0u8; units.len()];
+		for i in 0..n {
+			if !tied[i] {
+				self.elab_clause_unit(b, key, &names, &deps, &tied, &unit_of, &units, unit_of[i], &mut state)?;
+			}
+		}
+		if !tied.iter().any(|&t| t) {
+			let _ = span;
+			return Ok(false);
+		}
+		// the parent and what reaches it: one group
+		let module = self.module.clone();
+		let mut members: Vec<GroupMember> = Vec::new();
+		for i in (0..n).filter(|&i| tied[i]) {
+			if matches!(cs[i].item.typ.item, Type::Hole) {
+				return Err(untyped_recursive(&cs[i].item, "`&` definitions that call their parent"));
+			}
+			members.push((
+				module.clone(),
+				&cs[i].item,
+				cs[i].span,
+				Some(format!("{key}&{}", names[i])),
+			));
+			self.local_defs.push((names[i].to_string(), format!("{key}&{}", names[i])));
+		}
+		if matches!(b.typ.item, Type::Hole) {
+			return Err(untyped_recursive(b, "`&` definitions that call it"));
+		}
+		self.local_defs.push((b.name.item.clone(), key.to_string()));
+		members.push((module, b, span, Some(key.to_string())));
+		let parent = members.len() - 1;
+		let mut extras0: Vec<Vec<(String, Name)>> = vec![Vec::new(); members.len()];
+		extras0[parent] = extra.to_vec();
+		let nested = self.group_depth > 0;
+		self.clause_families.insert(key.to_string());
+		let label = format!("group of `{key}` and its `&` definitions");
+		if let Some(t) = &self.trace {
+			t.enter(label.clone());
+		}
+		let r = self.elab_group(&members, extras0);
+		if let Some(t) = &self.trace {
+			let took = t.leave();
+			t.line(format!(
+				"{} {:>9}  {label}",
+				if r.is_ok() { "ok  " } else { "FAIL" },
+				trace::ms(took)
+			));
+		}
+		self.clause_families.remove(key);
+		let learned = r?;
+		// An enclosing group declared this definition's signature without what was inferred for
+		// it here, so its other members would call it with the wrong arguments.
+		if nested && learned[parent].len() > extra.len() {
+			return eerr(
+				b.name.span,
+				format!(
+					"`{}` needs class constraints that were inferred while it was elaborated with its `&` definitions, inside a group of mutually recursive definitions",
+					b.name.item
+				),
+			)
+			.map_err(|e: ElabError| e.help("write the constraints in its signature"));
+		}
+		Ok(true)
+	}
+
+	/// One independent unit of `&` definitions (a definition on its own, or a cycle of them),
+	/// after the units it uses: see `elab_with_clauses`.
+	#[allow(clippy::too_many_arguments)]
+	fn elab_clause_unit(
+		&mut self,
+		b: &Binding,
+		key: &str,
+		names: &[&str],
+		deps: &[Vec<usize>],
+		tied: &[bool],
+		unit_of: &[usize],
+		units: &[Vec<usize>],
+		u: usize,
+		state: &mut Vec<u8>,
+	) -> ER<()> {
+		if state[u] != 0 {
+			return Ok(());
+		}
+		state[u] = 1;
+		for &m in &units[u] {
+			for &j in &deps[m] {
+				if !tied[j] && unit_of[j] != u {
+					self.elab_clause_unit(b, key, names, deps, tied, unit_of, units, unit_of[j], state)?;
+				}
+			}
+		}
+		let cs = &b.with_clauses;
+		if let [i] = units[u].as_slice() {
+			let c = &cs[*i];
+			let ckey = format!("{key}&{}", names[*i]);
+			if let Some(t) = &self.trace {
+				t.enter(format!("let {ckey}  (& clause)"));
+			}
+			let r = self.elab_binding_keyed(&c.item, ckey.clone(), c.span);
+			if let Some(t) = &self.trace {
+				let took = t.leave();
+				t.line(format!(
+					"{} {:>9}    & clause `{ckey}`",
+					if r.is_ok() { "ok  " } else { "FAIL" },
+					trace::ms(took)
+				));
+			}
+			r?;
+			self.local_defs.push((names[*i].to_string(), ckey));
+		} else {
+			// a cycle among `&` definitions: each is in scope for the others
+			let module = self.module.clone();
+			let mut members: Vec<GroupMember> = Vec::new();
+			for &i in &units[u] {
+				if matches!(cs[i].item.typ.item, Type::Hole) {
+					return Err(untyped_recursive(&cs[i].item, "`&` definitions that call each other"));
+				}
+				let ckey = format!("{key}&{}", names[i]);
+				self.local_defs.push((names[i].to_string(), ckey.clone()));
+				members.push((module.clone(), &cs[i].item, cs[i].span, Some(ckey)));
+			}
+			let label = format!(
+				"group of `&` definitions {{{}}}",
+				units[u].iter().map(|&i| names[i]).collect::<Vec<_>>().join(", ")
+			);
+			if let Some(t) = &self.trace {
+				t.enter(label.clone());
+			}
+			let r = self.elab_group(&members, vec![Vec::new(); members.len()]);
+			if let Some(t) = &self.trace {
+				let took = t.leave();
+				t.line(format!(
+					"{} {:>9}  {label}",
+					if r.is_ok() { "ok  " } else { "FAIL" },
+					trace::ms(took)
+				));
+			}
+			r?;
+		}
+		state[u] = 2;
 		Ok(())
 	}
 
@@ -734,7 +936,10 @@ impl Elab {
 		if self.globals.contains_key(&key) {
 			return eerr(b.name.span, format!("`{}` is already defined", b.name.item));
 		}
-		self.elab_with_clauses(b, &key, span)?;
+		if self.elab_with_clauses(b, &key, span, extra)? {
+			// the definition was elaborated together with its `&` definitions, as one group
+			return Ok(());
+		}
 		let mut kinds = Vec::new();
 		// an unannotated function whose type has unsolved parts: implicit type parameters
 		// for them (see the end of the body check below), which may pick up class constraints
@@ -882,7 +1087,7 @@ impl Elab {
 		pre.map_err(|e| at(ElabError::new(format!("{e}"))))?;
 
 		let cs = std::mem::take(&mut self.k.constraints);
-		let sol = solve_open(&cs).map_err(|m| at(ElabError::new(m)))?;
+		let sol = self.solve_levels(&cs).map_err(|m| at(ElabError::new(m)))?;
 
 		let ar = self.arity_table();
 		let fc = arity_fn(&ar);
@@ -1374,7 +1579,7 @@ impl Elab {
 		pre.map_err(|e| ElabError::new(format!("{e}")).at(span))?;
 
 		let cs = std::mem::take(&mut self.k.constraints);
-		let sol = solve_open(&cs).map_err(|msg| ElabError::new(msg).at(span))?;
+		let sol = self.solve_levels(&cs).map_err(|msg| ElabError::new(msg).at(span))?;
 		let ar = self.arity_table();
 		let fc = arity_fn(&ar);
 		let params = self.free_levels(
@@ -1431,8 +1636,59 @@ impl Elab {
 		self.aliases.clear();
 	}
 
+	/// `solve_open`, reporting under `--elaborate-debug`: the constraint count while it runs (for
+	/// the watchdog) and, when it was slow or failed, how many rounds it took
+	fn solve_levels(&self, cs: &[LevelConstraint]) -> Result<HashMap<u32, Level>, String> {
+		let Some(t) = &self.trace else {
+			return solve_open(cs);
+		};
+		let t0 = std::time::Instant::now();
+		let n = cs.len();
+		t.note(format!("solving {n} universe-level constraints"));
+		let mut rounds = 0usize;
+		let r = solve_open_progress(cs, &mut |round| {
+			rounds = round + 1;
+			if round > 0 && round % 500 == 0 {
+				t.note(format!("solving {n} universe-level constraints: round {round}"));
+			}
+		});
+		let took = t0.elapsed();
+		if took >= std::time::Duration::from_millis(20) || r.is_err() {
+			t.line(format!(
+				"    universe levels: {n} constraints, {rounds} round(s), {} ({})",
+				trace::ms(took),
+				if r.is_ok() { "solved" } else { "no solution" }
+			));
+		}
+		r
+	}
+
+	/// how an item is named in `--elaborate-debug` output
+	fn item_label(&self, item: &Spanned<TopLevel>) -> String {
+		let what = match &item.item {
+			TopLevel::Binding(b) => format!("let {}", self.def_key(&b.name.item)),
+			TopLevel::TypeDef(name, ..) => format!("type {}", self.def_key(&name.item.0.join(":"))),
+			TopLevel::ClassDef(name, ..) => format!("class {}", self.def_key(&name.item)),
+			TopLevel::Instance(class, ..) => format!("instance {}", class.item),
+			_ => "item".to_string(),
+		};
+		match &self.trace {
+			Some(t) => format!("{what}  [{}]", t.loc(item.span)),
+			None => what,
+		}
+	}
+
 	fn elab_item(&mut self, item: &Spanned<TopLevel>) -> ER<()> {
 		let span = item.span;
+		let label = if self.trace.is_some() {
+			self.item_label(item)
+		} else {
+			String::new()
+		};
+		let metas0 = self.meta_spans.len();
+		if let Some(t) = &self.trace {
+			t.enter(label.clone());
+		}
 		let r = match &item.item {
 			TopLevel::Binding(b) => self.elab_binding(b, span),
 			TopLevel::TypeDef(name, params, body, header) => {
@@ -1446,6 +1702,24 @@ impl Elab {
 			}
 			_ => Ok(()),
 		};
+		if let Some(t) = &self.trace {
+			let took = t.leave();
+			let metas = self.meta_spans.len() as isize - metas0 as isize;
+			let (verdict, why) = match &r {
+				Ok(()) => ("ok  ", String::new()),
+				Err(e) => (
+					"FAIL",
+					e.msg.lines().next().unwrap_or("").chars().take(100).collect::<String>(),
+				),
+			};
+			t.line(format!(
+				"{verdict} {:>9}  {label}  ({metas:+} metas)",
+				trace::ms(took)
+			));
+			if !why.is_empty() {
+				t.line(format!("       ^ {why}"));
+			}
+		}
 		self.reset_transient();
 		self.local_defs.clear();
 		if r.is_ok() {
@@ -1460,12 +1734,31 @@ impl Elab {
 	/// the narrow totality rule (src/dtt/total.rs) over everything created so far
 	fn check_totality_of_created(&mut self) {
 		let names = std::mem::take(&mut self.all_created);
-		for n in &names {
+		let t0 = std::time::Instant::now();
+		let nerr0 = self.errors.len();
+		self.tnote(|| format!("totality and quantity checks of {} definitions", names.len()));
+		if let Some(t) = &self.trace {
+			t.enter("totality pass");
+		}
+		self.check_totality_inner(&names);
+		if let Some(t) = &self.trace {
+			t.leave();
+			t.line(format!(
+				"totality/quantity checks of {} definitions: {} ({} error(s))",
+				names.len(),
+				trace::ms(t0.elapsed()),
+				self.errors.len() - nerr0
+			));
+		}
+	}
+
+	fn check_totality_inner(&mut self, names: &[String]) {
+		for n in names {
 			if let Err(m) = self.k.check_quantities(n) {
 				self.errors.push(ElabError::new(m));
 			}
 		}
-		for (_, msg) in self.k.check_totality(&names) {
+		for (_, msg) in self.k.check_totality(names) {
 			self.errors.push(ElabError::new(msg));
 		}
 	}
@@ -1492,12 +1785,35 @@ impl Elab {
 
 	/// Mutually recursive definitions: declare every signature first (levels monomorphic, so
 	/// the references between members need no level arguments), then define each body.
-	fn elab_group(&mut self, members: &[(String, &Binding, Span)]) -> ER<()> {
+	///
+	/// A member is `(module, binding, span, key)`; the key is the definition's name when it is
+	/// not just the binding's name in the module (a lifted `&` definition: `parent&name`).
+	/// `extras` are the constraints already known for each member; the result is the ones each
+	/// member ended up with.
+	fn elab_group(
+		&mut self,
+		members: &[GroupMember],
+		extras0: Vec<Vec<(String, Name)>>,
+	) -> ER<Vec<Vec<(String, Name)>>> {
+		self.group_depth += 1;
+		let r = self.elab_group_inner(members, extras0);
+		self.group_depth -= 1;
+		r
+	}
+
+	fn elab_group_inner(
+		&mut self,
+		members: &[GroupMember],
+		extras0: Vec<Vec<(String, Name)>>,
+	) -> ER<Vec<Vec<(String, Name)>>> {
 		let cmark = self.created.len();
+		// what is in scope around the group (the `&` definitions of an enclosing definition)
+		// stays; only what a member adds is dropped
+		let lmark = self.local_defs.len();
 		let saved = self.module.clone();
 		self.mono_levels = false;
 		let mut keys: Vec<String> = Vec::new();
-		let mut extras: Vec<Vec<(String, Name)>> = vec![Vec::new(); members.len()];
+		let mut extras: Vec<Vec<(String, Name)>> = extras0;
 		let mut r: ER<()> = Ok(());
 		// Constraints a member needs but does not declare are inferred while its body is
 		// elaborated, and a call from another member must then pass the dictionary. So declare
@@ -1505,13 +1821,14 @@ impl Elab {
 		// signatures, and when a member learned a constraint, declare again and repeat; the
 		// last round keeps the definitions.
 		for round in 0..6 {
+			self.tnote(|| format!("group round {}/6", round + 1));
 			let last_try = round == 5;
 			let before = self.created.len();
 			keys.clear();
-			for (module, b, span) in members {
+			for (module, b, span, named) in members {
 				self.module = module.clone();
 				self.k.refuel();
-				let key = self.def_key(&b.name.item);
+				let key = named.clone().unwrap_or_else(|| self.def_key(&b.name.item));
 				if let Err(e) = self.declare_signature(b, &key, *span, &extras[keys.len()]) {
 					r = Err(e);
 					break;
@@ -1523,7 +1840,7 @@ impl Elab {
 				break;
 			}
 			let mut changed = false;
-			for (i, ((module, b, span), key)) in members.iter().zip(&keys).enumerate() {
+			for (i, ((module, b, span, _), key)) in members.iter().zip(&keys).enumerate() {
 				self.module = module.clone();
 				self.k.refuel();
 				// the placeholder gives way to the definition
@@ -1542,7 +1859,7 @@ impl Elab {
 					}
 				}
 				self.reset_transient();
-				self.local_defs.clear();
+				self.local_defs.truncate(lmark);
 			}
 			if r.is_err() || !changed || last_try {
 				if changed && last_try && r.is_ok() {
@@ -1561,9 +1878,9 @@ impl Elab {
 		if r.is_err() {
 			self.discard_created(cmark);
 			self.reset_transient();
-			self.local_defs.clear();
+			self.local_defs.truncate(lmark);
 		}
-		r
+		r.map(|()| extras)
 	}
 
 	/// Find the cycles among the pending bindings and elaborate each as a group. True when
@@ -1647,6 +1964,15 @@ impl Elab {
 			}
 		}
 		let comps = st.out;
+		self.tlog(|| {
+			let sizes: Vec<usize> = comps.iter().map(Vec::len).filter(|&n| n > 1).collect();
+			format!(
+				"groups: {} binding(s) among the stuck items, {} cyclic group(s) of size {:?}",
+				n,
+				sizes.len(),
+				sizes
+			)
+		});
 		let mut any = false;
 		let mut failed = Vec::new();
 		for mut comp in comps {
@@ -1654,11 +1980,38 @@ impl Elab {
 				continue;
 			}
 			comp.sort();
-			let members: Vec<(String, &Binding, Span)> = comp
+			let members: Vec<GroupMember> = comp
 				.iter()
-				.map(|&i| (binds[i].1.clone(), binds[i].2, binds[i].3))
+				.map(|&i| (binds[i].1.clone(), binds[i].2, binds[i].3, None))
 				.collect();
-			match self.elab_group(&members) {
+			let glabel = format!(
+				"group {{{}}}",
+				members
+					.iter()
+					.map(|(m, b, _, _)| format!("{m}:{}", b.name.item))
+					.collect::<Vec<_>>()
+					.join(", ")
+			);
+			if let Some(t) = &self.trace {
+				t.enter(glabel.clone());
+			}
+			let gr = self.elab_group(&members, vec![Vec::new(); members.len()]).map(|_| ());
+			if let Some(t) = &self.trace {
+				let took = t.leave();
+				t.line(format!(
+					"{} {:>9}  {glabel}",
+					if gr.is_ok() { "ok  " } else { "FAIL" },
+					trace::ms(took)
+				));
+				if let Err(e) = &gr {
+					let at = e.span.map(|s| t.loc(s)).unwrap_or_default();
+					t.line(format!(
+						"       ^ {}  [{at}]",
+						e.msg.lines().next().unwrap_or("").chars().take(120).collect::<String>()
+					));
+				}
+			}
+			match gr {
 				Ok(()) => {
 					// the singletons that were waiting for it get their turn first
 					any = true;
@@ -1706,18 +2059,45 @@ impl Elab {
 		walk(&program.0, "", &mut collected);
 		let (mut pending, aliases) = collected;
 		self.import_aliases.extend(aliases);
+		self.tlog(|| format!("elaborating {} items", pending.len()));
+		let mut pass = 0usize;
 		loop {
+			pass += 1;
+			let pass_t0 = std::time::Instant::now();
+			let pass_total = pending.len();
+			let mut pass_ok = 0usize;
+			self.tlog(|| format!("pass {pass}: {pass_total} item(s) pending"));
 			let mut next = Vec::new();
 			let mut errs = Vec::new();
 			let mut progress = false;
 			for (module, item) in pending {
 				self.module = module.clone();
 				match self.elab_item(item) {
-					Ok(()) => progress = true,
+					Ok(()) => {
+						progress = true;
+						pass_ok += 1;
+					}
 					Err(e) => {
 						errs.push(e);
 						next.push((module, item));
 					}
+				}
+			}
+			self.tlog(|| {
+				format!(
+					"pass {pass}: {pass_ok} ok, {} failed (retried later) in {}",
+					next.len(),
+					trace::ms(pass_t0.elapsed())
+				)
+			});
+			if !progress && !next.is_empty() && self.trace.is_some() {
+				self.tlog(|| format!("pass {pass}: no progress; stuck items (first 10):"));
+				for ((m, it), e) in next.iter().zip(&errs).take(10) {
+					let saved = std::mem::replace(&mut self.module, m.clone());
+					let label = self.item_label(it);
+					self.module = saved;
+					let msg = e.msg.lines().next().unwrap_or("").to_string();
+					self.tlog(|| format!("    {label}: {msg}"));
 				}
 			}
 			if next.is_empty() {
@@ -1770,4 +2150,123 @@ fn beta(f: &T, args: &[T], fc: &dyn Fn(&Name, usize) -> usize) -> T {
 		f = Rc::new(Term::App(f, a.clone()));
 	}
 	f
+}
+
+/// The argument types of a telescope `Cons (a1 * Cons (a2 * .. Nil))`, if it is written out.
+fn telescope_items(t: &T) -> Option<Vec<T>> {
+	match &**t {
+		Term::Con(_, 0, _) => Some(vec![]),
+		Term::App(c, p) => match (&**c, &**p) {
+			(Term::Con(_, 1, _), Term::Pair(a, rest)) => {
+				let mut items = vec![a.clone()];
+				items.extend(telescope_items(rest)?);
+				Some(items)
+			}
+			_ => None,
+		},
+		_ => None,
+	}
+}
+
+/// `B as b c f g` with a known telescope `as = [a1, .., an]` is `\x1..xn. f (g x1 .. xn)`.
+/// Writing that out means a composition costs no run-time recursion on `n`, in any
+/// optimization mode: `f ~ g` compiles as it did before `~` was variadic, and the argument
+/// types, which exist only at compile time, are gone. The lambda is bound by a `let` that
+/// states its type as plain arrows, since the kernel checks a lambda against a known type and
+/// cannot infer one. A `B` whose telescope is not written out (the definition of `B` itself,
+/// or something generic in the arity) is left alone.
+fn unroll_compose(args: &[T], fc: Arity) -> Option<T> {
+	let tys = telescope_items(&args[0])?;
+	if tys.len() > 32 {
+		return None;
+	}
+	let k = tys.len();
+	let (b, c) = (&args[1], &args[2]);
+
+	// `a1 -> ... -> ak -> r`, written under `base` binders
+	fn arrows(tys: &[T], r: &T, base: usize, fc: Arity) -> T {
+		match tys.split_first() {
+			None => shift(r, base, 0, fc),
+			Some((a, rest)) => Rc::new(Term::Pi(
+				Qty::Many,
+				"_".into(),
+				shift(a, base, 0, fc),
+				arrows(rest, r, base + 1, fc),
+			)),
+		}
+	}
+	let f_ty = Rc::new(Term::Pi(Qty::Many, "_".into(), b.clone(), shift(c, 1, 0, fc)));
+	let ty: T = Rc::new(Term::Pi(
+		Qty::Many,
+		"f".into(),
+		f_ty,
+		Rc::new(Term::Pi(
+			Qty::Many,
+			"g".into(),
+			arrows(&tys, b, 1, fc),
+			arrows(&tys, c, 2, fc),
+		)),
+	));
+
+	let var = |i: usize| -> T { Rc::new(Term::Var(i)) };
+
+	// `f ~ g` with both operands present (the usual case): `\x1..xn. f (g x1 .. xn)`, one
+	// closure for `n = 1` and `f g` for `n = 0`. `f` and `g` are bound by typed lets first:
+	// the kernel re-infers this term, and a lambda or match as an operand has no inferable type.
+	if args.len() >= 5 {
+		let (f, g) = (&args[3], &args[4]);
+		let f_ty: T = Rc::new(Term::Pi(Qty::Many, "_".into(), b.clone(), shift(c, 1, 0, fc)));
+		let g_ty = arrows(&tys, b, 0, fc);
+		let applied: T = if k == 0 {
+			// let f : b -> c = F in f G
+			let g_in = shift(g, 1, 0, fc);
+			Rc::new(Term::Let(
+				"f".into(),
+				f_ty,
+				f.clone(),
+				Rc::new(Term::App(var(0), g_in)),
+			))
+		} else {
+			// let f = F in let g = G in let compose = \x1..xk. f (g x1 .. xk) in compose
+			let mut inner = var(k);
+			for j in 0..k {
+				inner = Rc::new(Term::App(inner, var(k - 1 - j)));
+			}
+			let mut lam: T = Rc::new(Term::App(var(k + 1), inner));
+			for i in (0..k).rev() {
+				lam = Rc::new(Term::Lam(Qty::Many, format!("x{}", i + 1).into(), lam));
+			}
+			let compose = Rc::new(Term::Let(
+				"compose".into(),
+				arrows(&tys, c, 2, fc),
+				lam,
+				var(0),
+			));
+			let with_g = Rc::new(Term::Let(
+				"g".into(),
+				shift(&g_ty, 1, 0, fc),
+				shift(g, 1, 0, fc),
+				compose,
+			));
+			Rc::new(Term::Let("f".into(), f_ty, f.clone(), with_g))
+		};
+		return Some(args[5..].iter().fold(applied, |h, x| Rc::new(Term::App(h, x.clone()))));
+	}
+
+	// binders, outermost first: f, g, x1 .. xk
+	let mut inner = var(k);
+	for j in 0..k {
+		inner = Rc::new(Term::App(inner, var(k - 1 - j)));
+	}
+	let mut lam: T = Rc::new(Term::App(var(k + 1), inner));
+	for i in (0..k + 2).rev() {
+		let n: Name = match i {
+			0 => "f".into(),
+			1 => "g".into(),
+			_ => format!("x{}", i - 1).into(),
+		};
+		lam = Rc::new(Term::Lam(Qty::Many, n, lam));
+	}
+	let bound: T = Rc::new(Term::Let("compose".into(), ty, lam, var(0)));
+	Some(args[3..].iter().fold(bound, |f, a| Rc::new(Term::App(f, a.clone()))))
 }

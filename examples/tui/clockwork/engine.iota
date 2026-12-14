@@ -114,10 +114,10 @@ let opposite : Int -> Int
 
 # steps between two places counting only up/down/left/right moves
 let dist : Pt -> Pt -> Int
-    = fork (fork add) (comp2 abs < over sub fst) (comp2 abs < over sub rst);
+    = fork (fork add) (abs ~ over sub fst) (abs ~ over sub rst);
 
 let adjacent : Pt -> Pt -> Bool
-    = comp2 (eq 1) dist;
+    = eq 1 ~ dist;
 
 let before : Pt -> Pt -> Bool
     = fork (fork or) (over ls rst) (fork (fork and) (over eq rst) (over ls fst));
@@ -389,7 +389,7 @@ let enemy_of
 
 let patroller_at
     : List (List Pt) -> Pt -> CwEnemy
-    = comp2 patroller_on locate
+    = patroller_on ~ locate
 ;
 
 let patroller_on
@@ -656,7 +656,7 @@ let free
 
 let line_span
     : Pt -> Pt -> Int
-    = flip < fork (fork max) (over (comp2 abs sub) fst) (over (comp2 abs sub) rst)
+    = flip < fork (fork max) (over (abs ~ sub) fst) (over (abs ~ sub) rst)
 ;
 
 # A straight line between two places with nothing blocking in between. The line is the
