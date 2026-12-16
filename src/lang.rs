@@ -74,14 +74,50 @@ intrinsics! {
 	PutStr = "putstr", PutStrLn = "putstrln", GetLn = "getln",
 	IoReturn = "io_return", IoBind = "io_bind",
 	SumLeft = "sum_left", SumRight = "sum_right",
+	// `Float` functions from libm (`std/math.iota`): pure and total (a domain error is a NaN)
+	FSqrt = "fsqrt", FCbrt = "fcbrt", FFloor = "ffloor", FCeil = "fceil", FTrunc = "ftrunc",
+	FRound = "fround", FSin = "fsin", FCos = "fcos", FTan = "ftan", FAsin = "fasin",
+	FAcos = "facos", FAtan = "fatan", FSinh = "fsinh", FCosh = "fcosh", FTanh = "ftanh",
+	FExp = "fexp", FLog = "flog", FLog2 = "flog2", FLog10 = "flog10", FPow = "fpow",
+	FAtan2 = "fatan2",
 }
 
 impl Intrinsic {
+	/// The libm function behind a `Float` math intrinsic, and its number of arguments.
+	pub fn libm(self) -> Option<(&'static str, usize)> {
+		use Intrinsic::*;
+		Some(match self {
+			FSqrt => ("sqrt", 1),
+			FCbrt => ("cbrt", 1),
+			FFloor => ("floor", 1),
+			FCeil => ("ceil", 1),
+			FTrunc => ("trunc", 1),
+			FRound => ("round", 1),
+			FSin => ("sin", 1),
+			FCos => ("cos", 1),
+			FTan => ("tan", 1),
+			FAsin => ("asin", 1),
+			FAcos => ("acos", 1),
+			FAtan => ("atan", 1),
+			FSinh => ("sinh", 1),
+			FCosh => ("cosh", 1),
+			FTanh => ("tanh", 1),
+			FExp => ("exp", 1),
+			FLog => ("log", 1),
+			FLog2 => ("log2", 1),
+			FLog10 => ("log10", 1),
+			FPow => ("pow", 2),
+			FAtan2 => ("atan2", 2),
+			_ => return None,
+		})
+	}
+
 	/// Cheap, total and effect-free: safe to evaluate speculatively when the
 	/// operands are already values (no thunk needed).
 	pub fn is_cheap(self) -> bool {
 		use Intrinsic::*;
-		matches!(
+		self.libm().is_some()
+			|| matches!(
 			self,
 			IAdd | ISub
 				| NSub

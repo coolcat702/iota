@@ -338,9 +338,24 @@ pub enum TopLevel {
 		Spanned<Type>,
 		TypeHeader,
 	),
-	ClassDef(Spanned<String>, Vec<Spanned<String>>, Vec<Spanned<Binding>>),
+	/// `class Name (param : Super, ...) |= methods ;`: the name, the parameter, the superclasses
+	/// of the parameter (`(m : Applicative)`), the methods
+	ClassDef(
+		Spanned<String>,
+		Vec<Spanned<String>>,
+		Vec<Spanned<String>>,
+		Vec<Spanned<Binding>>,
+	),
 	Instance(Spanned<String>, Vec<Spanned<Type>>, Vec<Spanned<Binding>>),
 }
+
+/// what a class declaration is made of: its name, parameters, superclasses and methods
+type ClassParts = (
+	Spanned<String>,
+	Vec<Spanned<String>>,
+	Vec<Spanned<String>>,
+	Vec<Spanned<Binding>>,
+);
 
 #[derive(PartialEq, Eq, Serialize, Debug, Clone, Hash)]
 pub struct Qualified(pub Vec<String>);
@@ -887,10 +902,10 @@ impl Parser {
 			Some(Token::TypeKw) => self.parse_type_def(registry),
 			Some(Token::Class) => self.parse_class_def(registry).map(
 				|Spanned {
-				     item: (name, generics, bindings),
+				     item: (name, generics, supers, bindings),
 				     span,
 				 }| Spanned {
-					item: TopLevel::ClassDef(name, generics, bindings),
+					item: TopLevel::ClassDef(name, generics, supers, bindings),
 					span,
 				},
 			),
@@ -2455,21 +2470,35 @@ impl Parser {
 		})
 	}
 
-	fn parse_class_def(
-		&mut self,
-		registry: &mut SourceRegistry,
-	) -> Option<Spanned<(Spanned<String>, Vec<Spanned<String>>, Vec<Spanned<Binding>>)>> {
+	/// `class Name p |= ... ;`, or with superclasses `class Name (p : Super, Other) |= ... ;`
+	/// (the same binder syntax as a constraint: every instance of `Name` needs an instance of
+	/// each superclass, and a `(p : Name)` constraint also provides them).
+	fn parse_class_def(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<ClassParts>> {
 		self.debug_print("parse class def");
 		let start = self.eat(registry, &Token::Class)?.start;
 		let name = self.parse_ident(registry)?;
 
 		let mut params = Vec::new();
-		while self
-			.peek()
-			.map(|t| matches!(&t.item, Token::Ident(_)))
-			.unwrap_or(false)
-		{
-			params.push(self.parse_ident(registry)?);
+		let mut supers: Vec<Spanned<String>> = Vec::new();
+		loop {
+			match self.peek().map(|t| &t.item) {
+				Some(Token::Ident(_)) => params.push(self.parse_ident(registry)?),
+				Some(Token::LParen) => {
+					let p = self.parse_type_param(registry)?;
+					if p.item.kind.is_some() || p.item.quantity != Quantity::Omega {
+						self.error(
+							registry,
+							"a class parameter is written `p` or `(p : Superclass, ...)`; \
+							 kinds and quantities are inferred",
+							p.span,
+						);
+						return None;
+					}
+					params.push(p.item.type_var.clone());
+					supers.extend(p.item.class_names.clone());
+				}
+				_ => break,
+			}
 		}
 		self.eat(registry, &Token::Models)?;
 
@@ -2481,7 +2510,7 @@ impl Parser {
 
 		let end = self.peek().map(|t| t.span.end).unwrap_or(start);
 		Some(Spanned {
-			item: (name, params, bindings),
+			item: (name, params, supers, bindings),
 			span: Span::new(self.source_id, start, end),
 		})
 	}

@@ -237,6 +237,7 @@ const STD_FILES: &[(&str, &str)] = &[
 	("std/json.iota", include_str!("../std/json.iota")),
 	("std/time.iota", include_str!("../std/time.iota")),
 	("std/rng.iota", include_str!("../std/rng.iota")),
+	("std/math.iota", include_str!("../std/math.iota")),
 	("std/process.iota", include_str!("../std/process.iota")),
 	("std/ansi.iota", include_str!("../std/ansi.iota")),
 	("std/term.iota", include_str!("../std/term.iota")),

@@ -18,12 +18,20 @@
 //!   A method written `= _` is an axiom. The dictionary global is opaque to ordinary forcing:
 //!   only a selection unfolds it (the kernel's `dict` flag), or a recursive dictionary would
 //!   loop in every traversal.
-//! * Not decided (rejected with a message): default methods, superclasses, overlap checks.
+//! * A **superclass** (`class Monad (m : Applicative) |= ...`) is one more field of the class's
+//!   record, after the methods, holding the dictionary of the superclass at the same type, with a
+//!   hidden selector global. An instance fills it by solving the goal `Super T` like any other
+//!   (so the superclass instance must exist first), and a dictionary in scope also stands for
+//!   its superclasses (and theirs): a goal `Functor m` is solved by projecting it out of a
+//!   `Monad m` dictionary.
+//! * Not decided (rejected with a message): default methods, overlap checks.
 
 use super::defs::{BinderInfo, free_names_ty, lam_chain, pi_chain};
 use super::expr::S;
 use super::termutil::shift;
-use super::{Binder, ClassInfo, CurInst, ER, Elab, ElabError, GEntry, Goal, MethodInfo, eerr};
+use super::{
+	Binder, ClassInfo, CurInst, ER, Elab, ElabError, GEntry, Goal, MethodInfo, SuperInfo, eerr,
+};
 use crate::dtt::check::Ctx;
 use crate::dtt::level::Level;
 use crate::dtt::nbe::{Elim, Env, Head, V, Value, var};
@@ -58,6 +66,7 @@ impl Elab {
 		&mut self,
 		name: &Spanned<String>,
 		params: &[Spanned<String>],
+		supers: &[Spanned<String>],
 		methods: &[Spanned<Binding>],
 		span: Span,
 	) -> ER<()> {
@@ -89,6 +98,8 @@ impl Elab {
 		// the methods, in the context of the parameters
 		let mut fields: Vec<T> = Vec::new();
 		let mut own: Vec<usize> = Vec::new();
+		// the kind of each of a method's own binders: a constraint on one is a dictionary
+		let mut own_kinds: Vec<Vec<Binder>> = Vec::new();
 		let mut mnames: Vec<(String, Span)> = Vec::new();
 		for mb in methods {
 			let b = &mb.item;
@@ -114,8 +125,34 @@ impl Elab {
 			let (cx2, oinfos) = self.elab_binders_from(&cx, &b.constraints, &mut kinds, &[])?;
 			let (sig_inner, _) = self.infer_sort(&cx2, S::T(&b.typ))?;
 			own.push(oinfos.len());
+			own_kinds.push(oinfos.iter().map(|i| i.kind.clone()).collect());
 			fields.push(pi_chain(&oinfos, sig_inner));
 			mnames.push((b.name.item.clone(), b.name.span));
+		}
+
+		// the superclasses: a dictionary field each, after the methods
+		let nmeth = fields.len();
+		let mut super_classes: Vec<Name> = Vec::new();
+		for s in supers {
+			let Some(GEntry::Class { kname: sk }) = self.lookup(&s.item) else {
+				return eerr(
+					s.span,
+					format!("`{}` is not a class, so it cannot be a superclass", s.item),
+				);
+			};
+			if super_classes.contains(&sk) {
+				return eerr(
+					s.span,
+					format!("`{}` is listed as a superclass twice", s.item),
+				);
+			}
+			// the class parameter is the first (and only) variable of the context
+			let (dt, _) = self.dict_binder(&cx, 0, &sk, s.span)?;
+			fields.push(dt);
+			own.push(0);
+			own_kinds.push(Vec::new());
+			mnames.push((format!("§super_{}_of_{}", short(&sk), name.item), s.span));
+			super_classes.push(sk);
 		}
 		let nm = fields.len();
 
@@ -186,6 +223,7 @@ impl Elab {
 			t = b.clone();
 		}
 		let mut infos = Vec::new();
+		let mut sinfos = Vec::new();
 		for (j, (mname, _)) in mnames.iter().enumerate() {
 			let skey = self.def_key(mname);
 			let class_t = Term::app(
@@ -219,9 +257,18 @@ impl Elab {
 					ElabError::new(format!("the kernel rejected the selector `{mname}`: {e}"))
 						.at(span)
 				})?;
+			if j >= nmeth {
+				// a superclass selector is never written in a program: the solver applies it
+				sinfos.push(SuperInfo {
+					class: super_classes[j - nmeth].clone(),
+					selector: skey.as_str().into(),
+					field: j,
+				});
+				continue;
+			}
 			let mut binders = vec![Binder::Implicit; k];
 			binders.push(Binder::Instance);
-			binders.extend(std::iter::repeat(Binder::Implicit).take(own[j]));
+			binders.extend(own_kinds[j].iter().cloned());
 			infos.push(MethodInfo {
 				name: mname.clone(),
 				selector: skey.as_str().into(),
@@ -250,6 +297,7 @@ impl Elab {
 				kname,
 				nparams: k,
 				methods: infos,
+				supers: sinfos,
 			},
 		);
 		Ok(())
@@ -499,6 +547,26 @@ impl Elab {
 			}
 		}
 
+		// the superclasses: their dictionaries at this instance's type are goals like any other,
+		// solved with the rest (so the superclass instances must be declared first)
+		let mut super_terms: Vec<T> = Vec::new();
+		let saved_span = self.cur_span;
+		self.cur_span = Some(span);
+		for s in &info.supers {
+			let nlevels = self
+				.k
+				.datas
+				.get(&s.class)
+				.map(|d| d.nlevels)
+				.ok_or_else(|| ElabError::new("the superclass record is missing"))?;
+			let lvs: Vec<Level> = (0..nlevels).map(|_| self.fresh_level()).collect();
+			let (mt, mv) = self.fresh_meta(&cx);
+			let goal_ty: V = Rc::new(Value::Data(s.class.clone(), lvs, arg_vals.clone()));
+			self.new_goal(&cx, &mv, &goal_ty);
+			super_terms.push(mt);
+		}
+		self.cur_span = saved_span;
+
 		let mut fields: Vec<Option<T>> = vec![None; info.methods.len()];
 		// extern methods first: they become axioms, declared before anything refers to them
 		for pass in 0..2 {
@@ -581,9 +649,20 @@ impl Elab {
 				.into_iter()
 				.map(|f| f.expect("every method was elaborated")),
 		);
+		con_args.extend(super_terms);
 		let dict = Term::app(Rc::new(Term::Con(ckey.clone(), 0, lv)), con_args);
 		self.default_kinds(&kinds)?;
-		self.no_postponed(span)?;
+		let has_supers = !info.supers.is_empty();
+		self.no_postponed(span).map_err(|e| {
+			if has_supers && e.msg.starts_with("no instance of") {
+				e.help(format!(
+					"`{}` has superclasses: an instance of this type is needed for each of them",
+					class.item
+				))
+			} else {
+				e
+			}
+		})?;
 		let sig = pi_chain(&infos, class_t);
 		let body = lam_chain(&infos, dict);
 		self.cur_inst = None;
@@ -720,13 +799,23 @@ impl Elab {
 		let d = g.cx.depth();
 		let meta_val = self.goal_meta_value(g.meta, d);
 
-		// 1. dictionaries in scope, innermost first
+		// 1. dictionaries in scope, innermost first (and what they have as superclasses)
 		for pos in (0..d).rev() {
 			let t = self.whnf(&g.cx.types[pos])?;
 			let Value::Data(n2, _, a2) = &*t else {
 				continue;
 			};
 			if *n2 != cname {
+				// a superclass of a dictionary in scope: project it out
+				if let Some(path) = self.super_path(n2, &cname) {
+					let mark = self.mark();
+					if self.unify_all_ok(d, &gargs, a2) {
+						let v = self.project_supers(&path, a2, var(pos))?;
+						self.unify(d, &meta_val, &v)?;
+						return Ok(true);
+					}
+					self.rollback(mark);
+				}
 				continue;
 			}
 			let mark = self.mark();
@@ -808,6 +897,43 @@ impl Elab {
 			}
 		}
 		Err(e)
+	}
+
+	/// the superclass selectors that lead from class `from` to its (direct or indirect)
+	/// superclass `to`, the first to apply first
+	fn super_path(&self, from: &Name, to: &Name) -> Option<Vec<Name>> {
+		for s in &self.classes.get(from)?.supers {
+			if s.class == *to {
+				return Some(vec![s.selector.clone()]);
+			}
+			if let Some(mut rest) = self.super_path(&s.class, to) {
+				rest.insert(0, s.selector.clone());
+				return Some(rest);
+			}
+		}
+		None
+	}
+
+	/// the dictionary at the end of a superclass path: `d` is a dictionary of the class the
+	/// path starts from, at the types `args` (a superclass is at the same types)
+	fn project_supers(&mut self, path: &[Name], args: &[V], d: V) -> ER<V> {
+		let mut cur = d;
+		for sel in path {
+			let nlevels = self
+				.k
+				.globals
+				.get(sel)
+				.map(|g| g.nlevels)
+				.ok_or_else(|| ElabError::new("internal: a superclass selector is not defined"))?;
+			let lvs: Vec<Level> = (0..nlevels).map(|_| self.fresh_level()).collect();
+			let head = Rc::new(Term::Global(sel.clone(), lvs.clone()));
+			let mut f = self.k.eval(&Env::new(lvs), &head)?;
+			for a in args {
+				f = self.k.apply(&f, a.clone())?;
+			}
+			cur = self.k.apply(&f, cur)?;
+		}
+		Ok(cur)
 	}
 
 	/// how much structure an instance's head has: the non-variable nodes of its arguments

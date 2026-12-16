@@ -431,6 +431,32 @@ A binder can also carry a kind instead of a class: `(a : Type)`, `(f : Type -> T
 data type such as `(n : Nat)`. In a binder, `(0 n : Nat)` marks the parameter as erased (see
 [Dependent Types](#dependent-types)); a linear `(1 x : T)` binder is not supported there yet.
 
+### Superclasses
+
+A class can require other classes of the same type by naming them in its header. An instance of
+the class must then also exist for each superclass, and a function that has the subclass in its
+constraint may use the superclass's methods too:
+
+```iota
+class Named a |=
+    let name : a -> String;
+;
+
+class Greeter (a : Named) |=
+    let greet : a -> String;
+;
+
+instance Named Int |= let name : Int -> String = show;;
+instance Greeter Int |= let greet : Int -> String = @ n -> concat "hello " (name n) ;;;
+
+# only `Greeter a` is written, but `name` is available
+let intro (a : Greeter) : a -> String = @ x -> concat (name x) (greet x) ;;
+```
+
+Several superclasses are listed with commas: `class Both (a : Named, Sized) |= ...`. Superclass
+instances are found at the same type, so an instance cannot define the superclass's methods in
+terms of the subclass's: that would be a cycle.
+
 ## Default Type Classes
 
 The default type classes are:
@@ -440,9 +466,14 @@ Addable, Subable, Mulable, Divable,
 Successable,
 Orderable, Eqable,
 Showable, Parseable,
-Functor, Monad,
+Functor, Applicative, Monad,
+Foldable, Traversable,
+Semigroup, Monoid, One,
 Default
 ```
+
+`Monad` implies `Applicative`, which implies `Functor`; see [Superclasses](#superclasses) and
+[Monads](#monads).
 
 ## Dependent Types
 
@@ -561,6 +592,31 @@ A `@?` match is checked for completeness:
 
 When the scrutinee's type is not yet known (a `@?` passed to a higher-order function) the
 first constructor pattern fixes it.
+
+### Vec, Matrix and Tensor
+
+The prelude has collections whose size is part of the type, so a wrong size is a type error:
+
+```iota
+let v : Vec 3 Int = Vec:Cons (1 * Vec:Cons (2 * Vec:Cons (3 * Vec:Nil)));
+
+vec_head v                      # no Maybe: a Vec (n+1) always has a head
+vec_zip_with add v v            # both must have the same length
+vec_replicate 7 : Vec 5 Int     # the 5 is read off the expected type
+vec_append v v : Vec 6 Int
+```
+
+A `Matrix r c a` is `Vec r (Vec c a)`; `transpose`, `mat_mul`, `mat_vec`, `mat_add`, `identity`,
+`diag` and `trace` keep the dimensions in their types, so `mat_mul` only accepts `r x k` and
+`k x c`. `Fin n` is a number below `n`, which makes `vec_index v i` safe.
+
+A `Tensor s a` has the shape `s : Shape`, where `Scalar` is rank 0 and `Dim (n * s)` adds an outer
+dimension of size `n` (a `Vec` of `n` tensors of shape `s`). `tensor_map`, `tensor_zip_with`,
+`tensor_foldr`, `tensor_sum`, `tensor_fill`, `zeros` and `ones` work on any shape.
+
+`Vec n`, `Tensor s` are `Functor`s and `Foldable`s, so `map`, `sum` and `len` work on them.
+There is no `Applicative (Vec n)`, because `pure` would need `n` at run time; use
+`vec_replicate`.
 
 ### Proofs
 
@@ -809,19 +865,33 @@ let map_nil a b
 ## Monads
 
 A monad in x is a monoid in the category of endofunctors in x. What's the problem?
-In Iota, monads are defined by this type class:
+In Iota, monads sit at the top of a small hierarchy. Each class implies the one before it, so
+`bind` can use `apply` and `map` without extra constraints:
 
 ```iota
-class Monad m |=
-    let return a
-        : a -> m a
-    ;
+class Functor f |=
+    let map a b : (a -> b) -> f a -> f b;
+;
 
-    let bind a b
-        : (a -> m b) -> m a -> m b
-    ;
+class Applicative (f : Functor) |=
+    let pure a : a -> f a;
+    let apply a b : f (a -> b) -> f a -> f b;
+;
+
+class Monad (m : Applicative) |=
+    let bind a b : (a -> m b) -> m a -> m b;
 ;
 ```
+
+`return` is `pure` (a plain function now, not a method), and `then`, `flat_map`, `lift2`,
+`lift3`, `ap_left`, `ap_right`, `void`, `when` and `unless` work for any of them.
+
+`Foldable` is a container you can fold (`foldr` and `foldl` are its methods), and gives `sum`,
+`product`, `any`, `all`, `elem`, `find`, `len`, `is_empty`, `to_list`, `maximum`, `minimum`,
+`count_if`, `fold_map`, `fold` and `for_each` for free. `Traversable` adds `traverse`
+(`sequence` and `map_m` follow): map each element to an action and collect the results in the
+same shape. `List`, `Maybe` and `Either e` are all of these; `IO` is a `Monad`.
+`Semigroup` (`combine`) and `Monoid` (`neutral`) are what `fold_map` and `fold` combine with.
 
 Here is an example with `Maybe`, which implements the monad class.
 
@@ -1134,6 +1204,7 @@ path takes precedence over the embedded one.
 | `std/hashset.iota` | `HashSet` | an immutable hash set: `insert`, `member`, `union`, `intersection`, `difference`, `is_subset`, ...                                                                                                                                      |
 | `std/json.iota`    | `Json`    | `parse`, `stringify`, `pretty`, builders, `get`/`at`/`path`, `as_string`/`as_int`/...                                                                                                                                                   |
 | `std/time.iota`    | `Time`    | `now`, `monotonic`, `sleep_ms`, `measure`, dates (`from_unix`, `to_unix`, `format`, `weekday`, ...), `now_local`                                                                                                                        |
+| `std/math.iota`    | `Math`    | `sqrt`, `cbrt`, `floor`, `ceil`, `round`, `trunc`, `pow`, `exp`, `ln`, `log2`, `log10`, trigonometry, `hypot`, `lerp`, `pi`, `tau`, `e`, and on `Int`: `gcd`, `lcm`, `ipow`, `mod_pow`, `isqrt`, `factorial`, `binomial`, `is_prime`, `fib` |
 | `std/rng.iota`     | `Rng`     | seedable pure generators: `seed`, `from_os`, `int_range`, `float`, `choose`, `shuffle`, `split`                                                                                                                                         |
 | `std/process.iota` | `Process` | `run`, `run_with_input`, `shell`, `inherit`, `pid`, `environ`                                                                                                                                                                           |
 | `std/ansi.iota`    | `Ansi`    | colors, styles, cursor and screen control as strings; `strip`, `visible_length`                                                                                                                                                         |

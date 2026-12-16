@@ -1694,8 +1694,8 @@ impl Elab {
 			TopLevel::TypeDef(name, params, body, header) => {
 				self.elab_typedef(name, params, body, header, span)
 			}
-			TopLevel::ClassDef(name, params, bindings) => {
-				self.elab_class(name, params, bindings, span)
+			TopLevel::ClassDef(name, params, supers, bindings) => {
+				self.elab_class(name, params, supers, bindings, span)
 			}
 			TopLevel::Instance(class, args, bindings) => {
 				self.elab_instance(class, args, bindings, span)

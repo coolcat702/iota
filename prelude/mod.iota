@@ -289,21 +289,6 @@ let filter a : (a -> Bool) -> List a -> List a
     ;
 ;
 
-export foldl
-let foldl a b : (b -> a -> b) -> b -> List a -> b
-    = @ ? _, c, [] -> c
-        ? f, c, List:Cons (x * xs) ->
-            foldl f (f c x) xs
-    ;
-;
-
-export foldr
-let foldr a b : (a -> b -> b) -> b -> List a -> b
-    = @ ? _, z, [] -> z
-        ? f, z, List:Cons (x * xs) -> f x (foldr f z xs)
-    ;
-;
-
 export scan
 let scan a b : (b -> a -> b) -> b -> List a -> List b
     = @ ? _, c, [] -> [c]
@@ -325,14 +310,63 @@ let concat : String -> String -> String
     = append
 ;
 
-export len
-let len a : List a -> Int
-    = foldl add 0 ~ map (const 1)
-;
-
 export reverse
 let reverse a : List a -> List a
     = foldl (flip cons) []
+;
+
+export last
+let last a : List a -> Maybe a
+    = foldl (@ ? _, x -> Maybe:Val x ;) Maybe:Nil
+;
+
+export init
+let init a : List a -> Maybe (List a)
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (x * xs) -> Maybe:Val (init_of x xs)
+    ;
+& init_of a : a -> List a -> List a
+    = @ ? _, [] -> []
+        ? x, List:Cons (y * ys) -> List:Cons (x * init_of y ys)
+    ;
+;
+
+export partition
+let partition a : (a -> Bool) -> List a -> (List a * List a)
+    = @ p, xs -> (filter p xs * filter (not ~ p) xs) ;
+;
+
+export unzip
+let unzip a b : List (a * b) -> (List a * List b)
+    = @ xs -> (map fst xs * map rst xs) ;
+;
+
+export intersperse
+let intersperse a : a -> List a -> List a
+    = @ ? _, [] -> []
+        ? sep, List:Cons (x * xs) -> List:Cons (x * prepend_sep sep xs)
+    ;
+& prepend_sep a : a -> List a -> List a
+    = @ ? _, [] -> []
+        ? sep, List:Cons (x * xs) -> List:Cons (sep * List:Cons (x * prepend_sep sep xs))
+    ;
+;
+
+export intercalate
+let intercalate a : List a -> List (List a) -> List a
+    = @ sep -> flatten ~ intersperse sep ;
+;
+
+export drop_while
+let drop_while a : (a -> Bool) -> List a -> List a
+    = @ ? _, [] -> []
+        ? p, List:Cons (x * xs) -> cond (p x) (drop_while p xs) (List:Cons (x * xs))
+    ;
+;
+
+export concat_map
+let concat_map a b : (a -> List b) -> List a -> List b
+    = @ f -> flatten ~ map f ;
 ;
 
 export take
@@ -589,16 +623,32 @@ class Parseable a |=
     let parse : String -> Maybe a;
 ;
 
+# The hierarchy is Functor <- Applicative <- Monad: a `(m : Monad)` constraint also gives
+# `Applicative m` and `Functor m`, so `map`, `pure` and `apply` work under it. An instance of a
+# class needs an instance of each of its superclasses at the same type.
 export Functor
 class Functor f |=
     let map a b : (a -> b) -> f a -> f b;
 ;
 
-export Monad
-class Monad m |=
-    let return a : a -> m a;
+# `pure x` is the action that does nothing and gives `x`; `apply fs xs` runs `fs` and then
+# `xs` and applies the function to the value.
+export Applicative
+class Applicative (f : Functor) |=
+    let pure a : a -> f a;
 
+    let apply a b : f (a -> b) -> f a -> f b;
+;
+
+export Monad
+class Monad (m : Applicative) |=
     let bind a b : (a -> m b) -> m a -> m b;
+;
+
+# `return` is `pure`, under the name a `Monad` is usually written in.
+export return
+let return (m : Monad) a : a -> m a
+    = pure
 ;
 
 # `a > then b` runs `a`, then `b` (pipe order): `then b a`.
@@ -608,7 +658,177 @@ let then (m : Monad) a b : m b -> m a -> m b
 ;
 
 export flat_map
-let flat_map m a b : (a -> m b) -> m a -> m b = bind;
+let flat_map (m : Monad) a b : (a -> m b) -> m a -> m b = bind;
+
+export lift2
+let lift2 (f : Applicative) a b c : (a -> b -> c) -> f a -> f b -> f c
+    = @ g, x, y -> apply (map g x) y ;
+;
+
+export lift3
+let lift3 (f : Applicative) a b c d : (a -> b -> c -> d) -> f a -> f b -> f c -> f d
+    = @ g, x, y, z -> apply (apply (map g x) y) z ;
+;
+
+# runs both, keeps the result of the second (`*>`); `ap_left` keeps the first (`<*`)
+export ap_right
+let ap_right (f : Applicative) a b : f a -> f b -> f b
+    = @ x, y -> apply (map (const id) x) y ;
+;
+
+export ap_left
+let ap_left (f : Applicative) a b : f a -> f b -> f a
+    = @ x, y -> apply (map const x) y ;
+;
+
+export void
+let void (f : Functor) a : f a -> f Unit
+    = map (const unit)
+;
+
+export when
+let when (f : Applicative) : Bool -> f Unit -> f Unit
+    = @ ? Bool:True, m -> m
+        ? Bool:False, _ -> pure unit
+    ;
+;
+
+export unless
+let unless (f : Applicative) : Bool -> f Unit -> f Unit
+    = @ c -> when (not c) ;
+;
+
+# `Foldable` is what can be folded to one value, in order: lists, `Maybe`, and (below) `Vec`,
+# `Matrix` rows and `Tensor`. Everything else here (`len`, `sum`, `any`, `elem`, ...) is
+# written with `foldr` and `foldl`.
+export Foldable
+class Foldable t |=
+    let foldr a b : (a -> b -> b) -> b -> t a -> b;
+
+    let foldl a b : (b -> a -> b) -> b -> t a -> b;
+;
+
+export to_list
+let to_list (t : Foldable) a : t a -> List a
+    = foldr cons []
+;
+
+export len
+let len (t : Foldable) a : t a -> Int
+    = foldl (@ ? n, _ -> succ n ;) 0
+;
+
+export is_empty
+let is_empty (t : Foldable) a : t a -> Bool
+    = foldr (@ ? _, _ -> Bool:False ;) Bool:True
+;
+
+export sum
+let sum (t : Foldable) (a : Addable, Default) : t a -> a
+    = foldl add default
+;
+
+export product
+let product (t : Foldable) (a : Mulable, One) : t a -> a
+    = foldl mul one
+;
+
+export any
+let any (t : Foldable) a : (a -> Bool) -> t a -> Bool
+    = @ p -> foldr (@ x, r -> or (p x) r ;) Bool:False ;
+;
+
+export all
+let all (t : Foldable) a : (a -> Bool) -> t a -> Bool
+    = @ p -> foldr (@ x, r -> and (p x) r ;) Bool:True ;
+;
+
+export elem
+let elem (t : Foldable) (a : Eqable) : a -> t a -> Bool
+    = @ x -> any (eq x) ;
+;
+
+export find
+let find (t : Foldable) a : (a -> Bool) -> t a -> Maybe a
+    = @ p -> foldr (@ x, r -> cond (p x) (Maybe:Val x) r ;) Maybe:Nil ;
+;
+
+export count_if
+let count_if (t : Foldable) a : (a -> Bool) -> t a -> Int
+    = @ p -> foldl (@ n, x -> cond (p x) (succ n) n ;) 0 ;
+;
+
+export maximum
+let maximum (t : Foldable) (a : Orderable) : t a -> Maybe a
+    = foldl (@ ? Maybe:Nil, x -> Maybe:Val x
+               ? Maybe:Val m, x -> Maybe:Val (max m x)
+             ;) Maybe:Nil
+;
+
+export minimum
+let minimum (t : Foldable) (a : Orderable) : t a -> Maybe a
+    = foldl (@ ? Maybe:Nil, x -> Maybe:Val x
+               ? Maybe:Val m, x -> Maybe:Val (min m x)
+             ;) Maybe:Nil
+;
+
+# `fold_map f` maps every element to a `Monoid` and combines the results in order.
+export fold_map
+let fold_map (t : Foldable) (m : Monoid) a : (a -> m) -> t a -> m
+    = @ f -> foldr (@ x, r -> combine (f x) r ;) neutral ;
+;
+
+export fold
+let fold (t : Foldable) (m : Monoid) : t m -> m
+    = fold_map id
+;
+
+# runs an action for each element, in order, and drops the results
+export for_each
+let for_each (t : Foldable) (m : Applicative) a b : (a -> m b) -> t a -> m Unit
+    = @ f -> foldr (@ x, r -> ap_right (f x) r ;) (pure unit) ;
+;
+
+# `Traversable` is `Functor` and `Foldable` plus `traverse`: map each element to an action
+# and collect the actions' results, in the same shape.
+export Traversable
+class Traversable (t : Functor, Foldable) |=
+    let traverse (g : Applicative) a b : (a -> g b) -> t a -> g (t b);
+;
+
+export sequence
+let sequence (t : Traversable) (g : Applicative) a : t (g a) -> g (t a)
+    = traverse id
+;
+
+export map_m
+let map_m (t : Traversable) (g : Applicative) a b : (a -> g b) -> t a -> g (t b)
+    = traverse
+;
+
+export Semigroup
+class Semigroup a |=
+    let combine : a -> a -> a;
+;
+
+export Monoid
+class Monoid (a : Semigroup) |=
+    let neutral : a;
+;
+
+# multiplicative identity (`Default` is the additive one)
+export One
+class One a |=
+    let one : a;
+;
+
+export unit
+let unit : Unit = Unit:Unit;
+
+export either_map
+let either_map a b c : (b -> c) -> Either a b -> Either a c
+    = map
+;
 
 export Default
 class Default a |=
@@ -731,11 +951,41 @@ instance Functor Maybe |=
     ;
 ;
 
-instance Monad Maybe |=
-    let return a : a -> Maybe a
+instance Applicative Maybe |=
+    let pure a : a -> Maybe a
         = Maybe:Val
     ;
 
+    let apply a b : Maybe (a -> b) -> Maybe a -> Maybe b
+        = @ ? Maybe:Nil, _ -> Maybe:Nil
+            ? Maybe:Val f, m -> map f m
+        ;
+    ;
+;
+
+instance Foldable Maybe |=
+    let foldr a b : (a -> b -> b) -> b -> Maybe a -> b
+        = @ ? _, z, Maybe:Nil -> z
+            ? f, z, Maybe:Val x -> f x z
+        ;
+    ;
+
+    let foldl a b : (b -> a -> b) -> b -> Maybe a -> b
+        = @ ? _, z, Maybe:Nil -> z
+            ? f, z, Maybe:Val x -> f z x
+        ;
+    ;
+;
+
+instance Traversable Maybe |=
+    let traverse (g : Applicative) a b : (a -> g b) -> Maybe a -> g (Maybe b)
+        = @ ? _, Maybe:Nil -> pure Maybe:Nil
+            ? f, Maybe:Val x -> map Maybe:Val (f x)
+        ;
+    ;
+;
+
+instance Monad Maybe |=
     let bind a b : (a -> Maybe b) -> Maybe a -> Maybe b
         = @ ? _, Maybe:Nil -> Maybe:Nil
             ? f, Maybe:Val x -> f x
@@ -743,8 +993,20 @@ instance Monad Maybe |=
     ;
 ;
 
+# the same two primitives, for the `Functor` and `Applicative` instances: a superclass
+# instance cannot be defined with its subclass's methods
+let io_pure_raw a : a -> IO a = _;
+let io_bind_raw a b : (a -> IO b) -> IO a -> IO b = _;
+
+instance Applicative IO |=
+    let pure a : a -> IO a = _;
+
+    let apply a b : IO (a -> b) -> IO a -> IO b
+        = @ mf, mx -> io_bind_raw (@ f -> io_bind_raw (@ x -> io_pure_raw (f x) ;) mx ;) mf ;
+    ;
+;
+
 instance Monad IO |=
-    let return a : a -> IO a = _;
     let bind a b : (a -> IO b) -> IO a -> IO b = _;
 ;
 
@@ -754,12 +1016,12 @@ instance Monad IO |=
 
 export lreturn
 let lreturn a : (1 x : a) -> IO a
-    = return
+    = io_pure_raw
 ;
 
 export lbind
 let lbind a b : ((1 x : a) -> IO b) -> IO a -> IO b
-    = bind
+    = io_bind_raw
 ;
 
 instance Default Int       |= let default : Int = 0 ;;
@@ -1271,7 +1533,7 @@ instance Parseable Float |=
 instance Functor IO |=
     let map a b
         : (a -> b) -> IO a -> IO b
-        = bind ~ (return ~)
+        = @ f, m -> io_bind_raw (@ x -> io_pure_raw (f x) ;) m ;
     ;
 ;
 
@@ -1285,11 +1547,42 @@ instance Functor (Either e) |=
     ;
 ;
 
-instance Monad (Either e) |=
-    let return a
+instance Applicative (Either e) |=
+    let pure a
         : a -> Either e a
         = Either:Right
     ;
+    let apply a b
+        : Either e (a -> b) -> Either e a -> Either e b
+        = @
+            ? Either:Left x, _  -> Either:Left x
+            ? Either:Right f, m -> map f m
+        ;
+    ;
+;
+
+instance Foldable (Either e) |=
+    let foldr a b : (a -> b -> b) -> b -> Either e a -> b
+        = @ ? _, z, Either:Left _ -> z
+            ? f, z, Either:Right x -> f x z
+        ;
+    ;
+    let foldl a b : (b -> a -> b) -> b -> Either e a -> b
+        = @ ? _, z, Either:Left _ -> z
+            ? f, z, Either:Right x -> f z x
+        ;
+    ;
+;
+
+instance Traversable (Either e) |=
+    let traverse (g : Applicative) a b : (a -> g b) -> Either e a -> g (Either e b)
+        = @ ? _, Either:Left x -> pure (Either:Left x)
+            ? f, Either:Right x -> map Either:Right (f x)
+        ;
+    ;
+;
+
+instance Monad (Either e) |=
     let bind a b
         : (a -> Either e b) -> Either e a -> Either e b
         = @
@@ -1299,16 +1592,86 @@ instance Monad (Either e) |=
     ;
 ;
 
-instance Monad List |=
-    let return a
+instance Applicative List |=
+    let pure a
         : a -> List a
         = @ x -> [x] ;
     ;
+    let apply a b
+        : List (a -> b) -> List a -> List b
+        = @ ? [], _ -> []
+            ? List:Cons (f * fs), xs -> append (map f xs) (apply fs xs)
+        ;
+    ;
+;
+
+instance Foldable List |=
+    let foldr a b : (a -> b -> b) -> b -> List a -> b
+        = @ ? _, z, [] -> z
+            ? f, z, List:Cons (x * xs) -> f x (foldr f z xs)
+        ;
+    ;
+    let foldl a b : (b -> a -> b) -> b -> List a -> b
+        = @ ? _, c, [] -> c
+            ? f, c, List:Cons (x * xs) -> foldl f (f c x) xs
+        ;
+    ;
+;
+
+instance Traversable List |=
+    let traverse (g : Applicative) a b : (a -> g b) -> List a -> g (List b)
+        = @ ? _, [] -> pure []
+            ? f, List:Cons (x * xs) -> lift2 cons (f x) (traverse f xs)
+        ;
+    ;
+;
+
+instance Semigroup (List a) |=
+    let combine a : List a -> List a -> List a = append;
+;
+
+instance Monoid (List a) |=
+    let neutral a : List a = [];
+;
+
+instance Monad List |=
     let bind a b
         : (a -> List b) -> List a -> List b
         = flip foldr [] ~ (append ~)
     ;
 ;
+
+# ---- Semigroup / Monoid / One ----
+
+instance Semigroup Unit |= let combine : Unit -> Unit -> Unit = @ ? _, _ -> unit ;; ;
+instance Monoid Unit |= let neutral : Unit = unit ; ;
+
+instance Semigroup (Maybe a) |=
+    let combine (a : Semigroup) : Maybe a -> Maybe a -> Maybe a
+        = @ ? Maybe:Nil, m -> m
+            ? m, Maybe:Nil -> m
+            ? Maybe:Val x, Maybe:Val y -> Maybe:Val (combine x y)
+        ;
+    ;
+;
+
+instance Monoid (Maybe a) |=
+    let neutral (a : Semigroup) : Maybe a = Maybe:Nil ;
+;
+
+instance Semigroup (a * b) |=
+    let combine (a : Semigroup) (b : Semigroup) : (a * b) -> (a * b) -> (a * b)
+        = @ ? (x1 * y1), (x2 * y2) -> (combine x1 x2 * combine y1 y2) ;
+    ;
+;
+
+instance Monoid (a * b) |=
+    let neutral (a : Monoid) (b : Monoid) : (a * b) = (neutral * neutral) ;
+;
+
+instance One Int   |= let one : Int = 1 ; ;
+instance One Float |= let one : Float = 1.0 ; ;
+instance One Nat   |= let one : Nat = Nat:Succ Nat:Zero ; ;
 
 # ---- Default ----
 
@@ -1917,4 +2280,341 @@ let io_and_then a b e
         ? Either:Left x  -> return (Either:Left x)
         ? Either:Right v -> f v
       ;) ;
+;
+
+# ============================================================
+# Vec, Matrix, Tensor: collections whose size is part of the type
+# ============================================================
+#
+# `Vec n a` is a list of exactly `n` elements, so `vec_head` needs no `Maybe` and `vec_zip_with`
+# cannot be given two different lengths. Sizes are Nats and are erased, except where a function
+# has to build a vector out of nothing (`vec_replicate`, `transpose`, `identity`, ...): those take
+# the size as a relevant implicit `[n : Nat]`, which is read off the type at the call site.
+#
+# There is deliberately no `Applicative (Vec n)`: `pure` would need `n` at run time, and an
+# instance method cannot ask for one. Use `vec_replicate` for that.
+
+export Vec
+let Vec (n : Nat) a : Type
+    = Nil : Vec 0 a
+    + Cons (a * Vec n a) : Vec (Nat:Succ n) a
+;
+
+export vec_head
+let vec_head a n : Vec (Nat:Succ n) a -> a
+    = @ ? Vec:Cons (x * _) -> x ;
+;
+
+export vec_tail
+let vec_tail a n : Vec (Nat:Succ n) a -> Vec n a
+    = @ ? Vec:Cons (_ * xs) -> xs ;
+;
+
+export vec_map
+let vec_map a b n : (a -> b) -> Vec n a -> Vec n b
+    = @ ? _, Vec:Nil              -> Vec:Nil
+        ? f, Vec:Cons (x * xs)    -> Vec:Cons (f x * vec_map f xs)
+    ;
+;
+
+export vec_zip_with
+let vec_zip_with a b c n : (a -> b -> c) -> Vec n a -> Vec n b -> Vec n c
+    = @ ? _, Vec:Nil, Vec:Nil                          -> Vec:Nil
+        ? f, Vec:Cons (x * xs), Vec:Cons (y * ys)      -> Vec:Cons (f x y * vec_zip_with f xs ys)
+    ;
+;
+
+export vec_zip
+let vec_zip a b n : Vec n a -> Vec n b -> Vec n (a * b)
+    = vec_zip_with (@ x, y -> (x * y) ;)
+;
+
+export vec_foldr
+let vec_foldr a b n : (a -> b -> b) -> b -> Vec n a -> b
+    = @ ? _, z, Vec:Nil              -> z
+        ? f, z, Vec:Cons (x * xs)    -> f x (vec_foldr f z xs)
+    ;
+;
+
+export vec_foldl
+let vec_foldl a b n : (b -> a -> b) -> b -> Vec n a -> b
+    = @ ? _, z, Vec:Nil              -> z
+        ? f, z, Vec:Cons (x * xs)    -> vec_foldl f (f z x) xs
+    ;
+;
+
+export vec_to_list
+let vec_to_list a n : Vec n a -> List a
+    = vec_foldr (@ x, xs -> List:Cons (x * xs) ;) []
+;
+
+# addition on Nats, usable in types: the length of an appended vector
+export nat_add
+let nat_add : Nat -> Nat -> Nat
+    = @ ? Nat:Zero, m      -> m
+        ? Nat:Succ k, m    -> Nat:Succ (nat_add k m)
+    ;
+;
+
+export vec_append
+let vec_append a n m : Vec n a -> Vec m a -> Vec (nat_add n m) a
+    = @ ? Vec:Nil, ys              -> ys
+        ? Vec:Cons (x * xs), ys    -> Vec:Cons (x * vec_append xs ys)
+    ;
+;
+
+export vec_replicate_n
+let vec_replicate_n a : (n : Nat) -> a -> Vec n a
+    = @ ? Nat:Zero, _      -> Vec:Nil
+        ? Nat:Succ k, x    -> Vec:Cons (x * vec_replicate_n k x)
+    ;
+;
+
+# `vec_replicate 7 : Vec 5 Int` is five sevens
+export vec_replicate
+let vec_replicate a : [n : Nat] -> a -> Vec n a
+    = @ x -> vec_replicate_n n x ;
+;
+
+# `Fin n` is a number below `n`, so `vec_index v i` cannot be out of bounds
+export Fin
+let Fin (n : Nat) : Type
+    = Here : Fin (Nat:Succ k)
+    + There (Fin k) : Fin (Nat:Succ k)
+;
+
+let vec_at a n : Fin n -> Vec n a -> a
+    = @ ? Fin:Here, Vec:Cons (x * _)       -> x
+        ? Fin:There i, Vec:Cons (_ * xs)   -> vec_at i xs
+    ;
+;
+
+export vec_index
+let vec_index a n : Vec n a -> Fin n -> a
+    = @ v, i -> vec_at i v ;
+;
+
+# 0, 1, ..., n-1
+let vec_indices_n : (n : Nat) -> Vec n (Fin n)
+    = @ ? Nat:Zero      -> Vec:Nil
+        ? Nat:Succ k    -> Vec:Cons (Fin:Here * vec_map (@ i -> Fin:There i ;) (vec_indices_n k))
+    ;
+;
+
+export vec_indices
+let vec_indices : [n : Nat] -> Vec n (Fin n)
+    = vec_indices_n n
+;
+
+export vec_dot
+let vec_dot (a : Addable, Mulable, Default) n : Vec n a -> Vec n a -> a
+    = @ xs, ys -> vec_foldl add default (vec_zip_with mul xs ys) ;
+;
+
+export vec_add
+let vec_add (a : Addable) n : Vec n a -> Vec n a -> Vec n a
+    = vec_zip_with add
+;
+
+export vec_scale
+let vec_scale (a : Mulable) n : a -> Vec n a -> Vec n a
+    = @ k -> vec_map (mul k) ;
+;
+
+instance Functor (Vec n) |=
+    let map a b : (a -> b) -> Vec n a -> Vec n b = vec_map;
+;
+
+instance Foldable (Vec n) |=
+    let foldr a b : (a -> b -> b) -> b -> Vec n a -> b = vec_foldr;
+    let foldl a b : (b -> a -> b) -> b -> Vec n a -> b = vec_foldl;
+;
+
+instance Showable (Vec n a) |=
+    let show (a : Showable) : Vec n a -> String
+        = @ v -> show (vec_to_list v) ;
+    ;
+;
+
+# ---- Matrix: `Matrix r c a` has `r` rows of `c` columns ----
+
+export Matrix
+let Matrix (r : Nat) (c : Nat) a : Type = Vec r (Vec c a);
+
+export mat_map
+let mat_map a b r c : (a -> b) -> Matrix r c a -> Matrix r c b
+    = @ f -> vec_map (vec_map f) ;
+;
+
+export mat_zip_with
+let mat_zip_with a b d r c : (a -> b -> d) -> Matrix r c a -> Matrix r c b -> Matrix r c d
+    = @ f -> vec_zip_with (vec_zip_with f) ;
+;
+
+export mat_add
+let mat_add (a : Addable) r c : Matrix r c a -> Matrix r c a -> Matrix r c a
+    = mat_zip_with add
+;
+
+export mat_scale
+let mat_scale (a : Mulable) r c : a -> Matrix r c a -> Matrix r c a
+    = @ k -> mat_map (mul k) ;
+;
+
+export mat_to_lists
+let mat_to_lists a r c : Matrix r c a -> List (List a)
+    = @ m -> vec_to_list (vec_map vec_to_list m) ;
+;
+
+let transpose_n a r : (c : Nat) -> Matrix r c a -> Matrix c r a
+    = @ ? c, Vec:Nil                -> vec_replicate_n c Vec:Nil
+        ? c, Vec:Cons (row * rows)  ->
+            vec_zip_with (@ x, ys -> Vec:Cons (x * ys) ;) row (transpose_n c rows)
+    ;
+;
+
+export transpose
+let transpose a r : [c : Nat] -> Matrix r c a -> Matrix c r a
+    = @ m -> transpose_n c m ;
+;
+
+# row `i` of the product is the row `i` of `a` against every column of `b`
+export mat_mul
+let mat_mul (a : Addable, Mulable, Default) r k : [c : Nat] -> Matrix r k a -> Matrix k c a -> Matrix r c a
+    = @ x, y -> mat_mul_t x (transpose y) ;
+;
+
+let mat_mul_t (a : Addable, Mulable, Default) r k c : Matrix r k a -> Matrix c k a -> Matrix r c a
+    = @ x, yt -> vec_map (@ row -> vec_map (vec_dot row) yt ;) x ;
+;
+
+export mat_vec
+let mat_vec (a : Addable, Mulable, Default) r c : Matrix r c a -> Vec c a -> Vec r a
+    = @ m, v -> vec_map (@ row -> vec_dot row v ;) m ;
+;
+
+# the identity of size n+1 is a 1 above a row of zeros, next to the identity of size n
+let identity_n a : (n : Nat) -> a -> a -> Matrix n n a
+    = @ ? Nat:Zero, _, _      -> Vec:Nil
+        ? Nat:Succ k, o, z    ->
+            Vec:Cons (Vec:Cons (o * vec_replicate_n k z)
+                      * vec_map (@ row -> Vec:Cons (z * row) ;) (identity_n k o z))
+    ;
+;
+
+export identity
+let identity (a : One, Default) : [n : Nat] -> Matrix n n a
+    = identity_n n one default
+;
+
+export diag
+let diag a : [n : Nat] -> Matrix n n a -> Vec n a
+    = @ m -> vec_zip_with vec_index m (vec_indices_n n) ;
+;
+
+export trace
+let trace (a : Addable, Default) : [n : Nat] -> Matrix n n a -> a
+    = @ m -> vec_foldl add default (diag m) ;
+;
+
+# ---- Tensor: a nested vector of any rank, indexed by its shape ----
+#
+# `Tensor (Dim (2 * Dim (3 * Scalar))) a` is a 2x3 matrix; `Scalar` is rank 0. (`List Nat` cannot
+# be an index, so the shape has its own type.) The `Cons`/`Nil` constructors build the outermost
+# dimension, so a tensor is read the same way as a `Vec` of sub-tensors.
+
+export Shape
+type Shape = Scalar + Dim (Nat * Shape);
+
+export Tensor
+let Tensor (s : Shape) a : Type
+    = Scalar a : Tensor Shape:Scalar a
+    + Nil : Tensor (Shape:Dim (pair 0 ds)) a
+    + Cons (Tensor ds a * Tensor (Shape:Dim (pair d ds)) a) : Tensor (Shape:Dim (pair (Nat:Succ d) ds)) a
+;
+
+export tensor_map
+let tensor_map a b s : (a -> b) -> Tensor s a -> Tensor s b
+    = @ ? f, Tensor:Scalar x         -> Tensor:Scalar (f x)
+        ? _, Tensor:Nil              -> Tensor:Nil
+        ? f, Tensor:Cons (t * rest)  -> Tensor:Cons (tensor_map f t * tensor_map f rest)
+    ;
+;
+
+export tensor_zip_with
+let tensor_zip_with a b c s : (a -> b -> c) -> Tensor s a -> Tensor s b -> Tensor s c
+    = @ ? f, Tensor:Scalar x, Tensor:Scalar y         -> Tensor:Scalar (f x y)
+        ? _, Tensor:Nil, Tensor:Nil                   -> Tensor:Nil
+        ? f, Tensor:Cons (t * ts), Tensor:Cons (u * us) ->
+            Tensor:Cons (tensor_zip_with f t u * tensor_zip_with f ts us)
+    ;
+;
+
+export tensor_foldr
+let tensor_foldr a b s : (a -> b -> b) -> b -> Tensor s a -> b
+    = @ ? f, z, Tensor:Scalar x         -> f x z
+        ? _, z, Tensor:Nil              -> z
+        ? f, z, Tensor:Cons (t * rest)  -> tensor_foldr f (tensor_foldr f z rest) t
+    ;
+;
+
+# all the elements, row-major
+export tensor_to_list
+let tensor_to_list a s : Tensor s a -> List a
+    = tensor_foldr (@ x, xs -> List:Cons (x * xs) ;) []
+;
+
+export tensor_sum
+let tensor_sum (a : Addable, Default) s : Tensor s a -> a
+    = tensor_foldr add default
+;
+
+export tensor_add
+let tensor_add (a : Addable) s : Tensor s a -> Tensor s a -> Tensor s a
+    = tensor_zip_with add
+;
+
+export tensor_scale
+let tensor_scale (a : Mulable) s : a -> Tensor s a -> Tensor s a
+    = @ k -> tensor_map (mul k) ;
+;
+
+# the number of elements
+export tensor_size
+let tensor_size a s : Tensor s a -> Nat
+    = tensor_foldr (@ x, n -> Nat:Succ n ;) 0
+;
+
+# a tensor of the given shape with every element `x`; the shape is read off the expected type
+let tensor_fill_s a : (s : Shape) -> a -> Tensor s a
+    = @ ? Shape:Scalar, x                  -> Tensor:Scalar x
+        ? Shape:Dim (Nat:Zero * _), _      -> Tensor:Nil
+        ? Shape:Dim (Nat:Succ d * ds), x   -> Tensor:Cons (tensor_fill_s ds x * tensor_fill_s (Shape:Dim (d * ds)) x)
+    ;
+;
+
+export tensor_fill
+let tensor_fill a : [s : Shape] -> a -> Tensor s a
+    = @ x -> tensor_fill_s s x ;
+;
+
+export zeros
+let zeros (a : Default) : [s : Shape] -> Tensor s a
+    = tensor_fill_s s default
+;
+
+export ones
+let ones (a : One) : [s : Shape] -> Tensor s a
+    = tensor_fill_s s one
+;
+
+instance Functor (Tensor s) |=
+    let map a b : (a -> b) -> Tensor s a -> Tensor s b = tensor_map;
+;
+
+instance Foldable (Tensor s) |=
+    let foldr a b : (a -> b -> b) -> b -> Tensor s a -> b = tensor_foldr;
+    let foldl a b : (b -> a -> b) -> b -> Tensor s a -> b
+        = @ f, z, t -> foldr (@ x, k -> @ acc -> k (f acc x) ; ;) id t z ;
+    ;
 ;

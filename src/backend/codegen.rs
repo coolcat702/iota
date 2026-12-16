@@ -1884,6 +1884,14 @@ impl<'ctx, 'p> CodeGen<'ctx, 'p> {
 				let f = self.rt(RT_FTOI, Some(i32t.into()), &[self.ctx.f64_type().into()]);
 				self.call(f, &[a[0]]).unwrap()
 			}
+			// `Float` math: the libm function of that name (the executable links `-lm`)
+			FSqrt | FCbrt | FFloor | FCeil | FTrunc | FRound | FSin | FCos | FTan | FAsin | FAcos | FAtan | FSinh | FCosh | FTanh | FExp | FLog | FLog2 | FLog10 | FPow | FAtan2 => {
+				let (sym, n) = p.libm().unwrap();
+				let f64t = self.ctx.f64_type();
+				let ptys: Vec<BasicMetadataTypeEnum<'ctx>> = vec![f64t.into(); n];
+				let f = self.rt(sym, Some(f64t.into()), &ptys);
+				self.call(f, &a[..n]).unwrap()
+			}
 			Rt(i) => {
 				use crate::rtprims::{self, Kind};
 				let sig = rtprims::get(i);

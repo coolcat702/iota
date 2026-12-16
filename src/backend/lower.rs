@@ -247,7 +247,9 @@ impl<'a> L<'a> {
 									if crate::types::is_index_ty(a) || matches!(a, Ty::Var(_)) {
 										Ty::Unit
 									} else {
-										a.clone()
+										// nested too: `Vec 2 (Vec 3 Int)` and `Vec 2 (Vec _ Int)`
+										// are one layout
+										crate::types::erase_index_args(a)
 									}
 								})
 								.collect();
@@ -783,6 +785,10 @@ impl<'a> L<'a> {
 			| FAdd | FSub | FMul | FDiv | FEq | FNeq | FGr | FGre | FLs | FLse | ShowInt
 			| ShowFloat | FloatRepr | IAnd | IOr | IXor | IShl | IShr | ISar | CharOrd
 			| CharChr | IToF | FToI => ret_r(
+				ret.clone(),
+				MValue::Prim(op, (0..params.len()).map(a).collect()),
+			),
+			FSqrt | FCbrt | FFloor | FCeil | FTrunc | FRound | FSin | FCos | FTan | FAsin | FAcos | FAtan | FSinh | FCosh | FTanh | FExp | FLog | FLog2 | FLog10 | FPow | FAtan2 => ret_r(
 				ret.clone(),
 				MValue::Prim(op, (0..params.len()).map(a).collect()),
 			),

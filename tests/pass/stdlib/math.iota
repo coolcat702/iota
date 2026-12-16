@@ -1,0 +1,62 @@
+# std/math.iota
+# out: 1.41421
+# out: 2
+# out: 3
+# out: 3
+# out: -3
+# out: 1024
+# out: 5
+# out: 3
+# out: 1
+# out: 45
+# out: True
+# out: True
+# out: 6
+# out: 12
+# out: 243
+# out: 24
+# out: 9
+# out: 120
+# out: 120
+# out: True
+# out: False
+# out: 55
+# out: Val 3
+# out: -1
+# out: 6
+# out: 0.75
+# out: 3
+# out: 2.71828
+module Main |=
+import std/math.iota
+
+let main : IO Unit =
+    println (Math:sqrt 2.0)
+    > then (println (Math:floor 2.7))
+    > then (println (Math:ceil 2.1))
+    > then (println (Math:round 2.5))
+    > then (println (Math:round_int (neg 2.5)))
+    > then (println (Math:pow 2.0 10.0))
+    > then (println (Math:hypot 3.0 4.0))
+    > then (println (Math:log_base 2.0 8.0))
+    > then (println (Math:sin (div Math:pi 2.0)))
+    > then (println (Math:to_degrees (Math:atan2 1.0 1.0)))
+    > then (println (Math:is_nan Math:nan))
+    > then (println (Math:is_infinite Math:infinity))
+    > then (println (Math:gcd 12 18))
+    > then (println (Math:lcm 4 6))
+    > then (println (Math:ipow 3 5))
+    > then (println (Math:mod_pow 2 10 1000))
+    > then (println (Math:isqrt 99))
+    > then (println (Math:factorial 5))
+    > then (println (Math:binomial 10 3))
+    > then (println (Math:is_prime 97))
+    > then (println (Math:is_prime 91))
+    > then (println (Math:fib 10))
+    > then (println (Math:mean [1.0, 2.0, 6.0]))
+    > then (println (Math:signum (neg 3.5)))
+    > then (println (Math:gcd (neg 12) 18))
+    > then (println (Math:fract 3.75))
+    > then (println (Math:cbrt 27.0))
+    > then (println Math:e)
+;

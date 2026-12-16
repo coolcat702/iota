@@ -158,11 +158,23 @@ pub struct MethodInfo {
 	pub own: usize,
 }
 
+/// a superclass of a class: its dictionary is one more field of the class's record
+#[derive(Clone)]
+pub struct SuperInfo {
+	/// the superclass's record type
+	pub class: Name,
+	/// the selector global: the class's dictionary -> the superclass's dictionary
+	pub selector: Name,
+	/// the position of the field in the record (the methods come first, then the superclasses)
+	pub field: usize,
+}
+
 #[derive(Clone)]
 pub struct ClassInfo {
 	pub kname: Name,
 	pub nparams: usize,
 	pub methods: Vec<MethodInfo>,
+	pub supers: Vec<SuperInfo>,
 }
 
 /// A dictionary that has to be found: `meta` stands for it, and `ty` is `C args`. Goals are

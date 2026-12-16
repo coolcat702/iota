@@ -1,0 +1,67 @@
+# Functor <- Applicative <- Monad, Foldable and Traversable, and what is derived from them
+# out: [11, 12, 21, 22]
+# out: Val 7
+# out: Nil
+# out: [4, 5, 5, 6]
+# out: 10
+# out: 24
+# out: True
+# out: False
+# out: Val 3
+# out: Val 5
+# out: Val 1
+# out: Val [2, 3, 4]
+# out: Nil
+# out: Val 12
+# out: 6
+# out: [1]
+# out: [1, 2, 3]
+# out: Val [1, 2]
+# out: Right 5
+# out: 42
+# out: 1
+# out: 2
+# out: 3
+# out: Val 3
+module Main |=
+
+# with only `Monad m` in scope, `map` (Functor) and `pure` (Applicative) are available too
+let both_ways (m : Monad) : m Int -> m Int -> m Int
+    = @ x, y -> bind (@ a -> map (add a) y ;) x ;
+;
+
+let twice_via_return (m : Monad) : Int -> m Int
+    = @ n -> return (mul n 2) ;
+;
+
+let safe_div : Int -> Int -> Maybe Int
+    = @ a, b -> cond (eq b 0) Maybe:Nil (Maybe:Val (div a b)) ;
+;
+
+let r4 : Either String Int = Either:Right 4;
+let r12 : Maybe Int = twice_via_return 6;
+
+let main : IO Unit =
+    println (apply (map (@ a, b -> add (mul a 10) b ;) [1, 2]) [1, 2])
+    > then (println (both_ways (Maybe:Val 3) (Maybe:Val 4)))
+    > then (println (both_ways (Maybe:Val 3) Maybe:Nil))
+    > then (println (lift2 add [1, 2] [3, 4]))
+    > then (println (sum [1, 2, 3, 4]))
+    > then (println (product [1, 2, 3, 4]))
+    > then (println (any (eq 3) [1, 2, 3]))
+    > then (println (all (eq 3) [1, 2, 3]))
+    > then (println (find (@ x -> gr x 2 ;) [1, 2, 3, 4]))
+    > then (println (maximum [3, 5, 1]))
+    > then (println (minimum (Maybe:Val 1)))
+    > then (println (traverse (@ x -> Maybe:Val (add x 1) ;) [1, 2, 3]))
+    > then (println (traverse (safe_div 12) [1, 0, 3]))
+    > then (println r12)
+    > then (println (add (len (Maybe:Val 1)) (len [1, 2, 3, 4, 5])))
+    > then (println (to_list (Maybe:Val 1)))
+    > then (println (fold_map id [[1, 2], [3]]))
+    > then (println (fold [Maybe:Val [1], Maybe:Nil, Maybe:Val [2]]))
+    > then (println (map (add 1) r4))
+    > then (bind println (lift2 add (pure 20) (pure 22)))
+    > then (for_each println [1, 2, 3])
+    > then (println (sequence [Maybe:Val 1, Maybe:Val 2, Maybe:Val 3] > map last > or_else Maybe:Nil))
+;

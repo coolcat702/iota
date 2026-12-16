@@ -244,7 +244,7 @@ impl Checker {
 						m.ctors.entry(c).or_default().push(tname.clone());
 					}
 				}
-				TopLevel::ClassDef(name, _, bindings) => {
+				TopLevel::ClassDef(name, _, _, bindings) => {
 					let m = self.mods.get_mut(module).unwrap();
 					m.classes.insert(name.item.clone());
 					for b in bindings {
@@ -431,7 +431,10 @@ impl Checker {
 				}
 				TopLevel::Binding(b) => self.binding(b),
 				TopLevel::TypeDef(name, _, body, _) => self.type_def(&name.item, body),
-				TopLevel::ClassDef(_, _, bindings) => {
+				TopLevel::ClassDef(_, _, supers, bindings) => {
+					for s in supers {
+						self.check_name(&s.item, CLASS_KINDS, s.span);
+					}
 					for b in bindings {
 						self.constraints(&b.item.constraints);
 						self.ty(&b.item.typ);

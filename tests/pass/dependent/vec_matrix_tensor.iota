@@ -1,0 +1,61 @@
+# Vec, Matrix and Tensor: sizes in the types, nested indexed families, Foldable/Functor on them
+# out: 1
+# out: [2, 3]
+# out: [11, 12, 13]
+# out: 60
+# out: [1, 2, 3, 10, 10, 10]
+# out: 2
+# out: [1, 2, 3]
+# out: 6
+# out: 3
+# out: [2, 3, 4]
+# out: [[1, 2], [2, 4], [3, 6]]
+# out: [[14, 28], [28, 56]]
+# out: [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+# out: 3
+# out: [14, 28]
+# out: [5, 20, 45]
+# out: [[2, 4, 6], [4, 8, 12]]
+# out: [[7, 7], [7, 7]]
+# out: [1, 1, 1, 1, 1, 1]
+# out: [0, 0]
+# out: 6
+# out: 18
+# out: 12
+module Main |=
+
+let v3 : Vec 3 Int = Vec:Cons (1 * Vec:Cons (2 * Vec:Cons (3 * Vec:Nil)));
+let w3 : Vec 3 Int = vec_replicate 10;
+let m23 : Matrix 2 3 Int = Vec:Cons (v3 * Vec:Cons (vec_map (mul 2) v3 * Vec:Nil));
+let m32 : Matrix 3 2 Int = transpose m23;
+let i3 : Matrix 3 3 Int = identity;
+let nested : Vec 2 (Vec 2 Int) = vec_replicate (vec_replicate 7);
+
+let t23 : Tensor (Shape:Dim (pair 2 (Shape:Dim (pair 3 Shape:Scalar)))) Int = ones;
+let z2 : Tensor (Shape:Dim (pair 2 Shape:Scalar)) Int = zeros;
+
+let main : IO Unit =
+    println (vec_head v3)
+    > then (println (vec_to_list (vec_tail v3)))
+    > then (println (vec_to_list (vec_add v3 w3)))
+    > then (println (vec_dot v3 w3))
+    > then (println (vec_to_list (vec_append v3 w3)))
+    > then (println (vec_index v3 (Fin:There Fin:Here)))
+    > then (println (v3))
+    > then (println (sum v3))
+    > then (println (len v3))
+    > then (println (to_list (map (add 1) v3)))
+    > then (println (mat_to_lists m32))
+    > then (println (mat_to_lists (mat_mul m23 m32)))
+    > then (println (mat_to_lists i3))
+    > then (println (trace i3))
+    > then (println (vec_to_list (mat_vec m23 v3)))
+    > then (println (vec_to_list (diag (mat_mul m32 m23))))
+    > then (println (mat_to_lists (mat_add m23 m23)))
+    > then (println (mat_to_lists nested))
+    > then (println (tensor_to_list t23))
+    > then (println (tensor_to_list z2))
+    > then (println (tensor_size t23))
+    > then (println (tensor_sum (tensor_scale 3 t23)))
+    > then (println (sum (map (add 1) t23)))
+;

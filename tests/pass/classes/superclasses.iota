@@ -1,0 +1,43 @@
+# superclasses (class C (a : Super)) and a user-defined Functor / Applicative / Monad stack
+# out: 7hello 7
+# out: 2
+# out: 7
+# out: 42
+module Main |=
+
+class Named a |=
+    let name : a -> String;
+;
+
+class Greeter (a : Named) |=
+    let greet : a -> String;
+;
+
+instance Named Int |= let name : Int -> String = show;;
+instance Greeter Int |= let greet : Int -> String = @ n -> concat "hello " (name n) ;;;
+
+# only `Greeter a` is written, but `name` is available
+let intro (a : Greeter) : a -> String = @ x -> concat (name x) (greet x) ;;
+
+# a user-defined monad: each layer needs the one below it
+type Box a = Box a;
+
+instance Functor Box |=
+    let map a b : (a -> b) -> Box a -> Box b = @ ? f, Box:Box x -> Box:Box (f x) ;;
+;
+instance Applicative Box |=
+    let pure a : a -> Box a = Box:Box;
+    let apply a b : Box (a -> b) -> Box a -> Box b = @ ? Box:Box f, Box:Box x -> Box:Box (f x) ;;
+;
+instance Monad Box |=
+    let bind a b : (a -> Box b) -> Box a -> Box b = @ ? f, Box:Box x -> f x ;;
+;
+
+let unbox a : Box a -> a = @ ? Box:Box x -> x ;;
+
+let main : IO Unit =
+    println (intro 7)
+    > then (println (unbox (map (add 1) (Box:Box 1))))
+    > then (println (unbox (lift2 add (pure 3) (Box:Box 4))))
+    > then (println (unbox (bind (@ x -> return (mul x 2) ;) (Box:Box 21))))
+;

@@ -118,6 +118,8 @@ struct Er<'a> {
 	class_datas: HashSet<Name>,
 	/// selector -> (class, method index)
 	selectors: HashMap<Name, (Name, usize)>,
+	/// superclass selector -> (class, index of the superclass's field in its record)
+	super_selectors: HashMap<Name, (Name, usize)>,
 }
 
 fn spine_t(t: &T) -> (&T, Vec<&T>) {
@@ -156,9 +158,13 @@ impl<'a> Er<'a> {
 	fn new(e: &'a mut Elab, lang: &'a Lang, span: Span) -> Er<'a> {
 		let class_datas = e.classes.keys().cloned().collect();
 		let mut selectors = HashMap::new();
+		let mut super_selectors = HashMap::new();
 		for (c, info) in &e.classes {
 			for (j, m) in info.methods.iter().enumerate() {
 				selectors.insert(m.selector.clone(), (c.clone(), j));
+			}
+			for s in &info.supers {
+				super_selectors.insert(s.selector.clone(), (c.clone(), s.field));
 			}
 		}
 		Er {
@@ -175,6 +181,7 @@ impl<'a> Er<'a> {
 			span,
 			class_datas,
 			selectors,
+			super_selectors,
 		}
 	}
 
@@ -543,6 +550,14 @@ impl<'a> Er<'a> {
 				}
 			}
 			Term::Global(n, _) => {
+				// a superclass of a dictionary: the field the dictionary's instance holds for it
+				if let Some((_, field)) = self.super_selectors.get(n).cloned() {
+					let inner = args
+						.last()
+						.ok_or("a superclass selector without a dictionary")?;
+					let d0 = self.close_dict(inner)?;
+					return self.super_field(&d0, field);
+				}
 				let mut sig = self.global_sig(n)?;
 				let mut dargs = Vec::new();
 				for a in args {
@@ -563,6 +578,58 @@ impl<'a> Er<'a> {
 			}
 			_ => Err("unsupported dictionary expression".into()),
 		}
+	}
+
+	/// The superclass dictionary stored in field `field` of the closed dictionary `d0`: the
+	/// instance's own binders are entered (types erased, dictionaries as `d0` has them) and the
+	/// field's term closed there.
+	fn super_field(&mut self, d0: &Dict, field: usize) -> R<Dict> {
+		let mark = self.locs.len();
+		let r = self.super_field_in(d0, field);
+		while self.locs.len() > mark {
+			self.pop_locals(1);
+		}
+		r
+	}
+
+	fn super_field_in(&mut self, d0: &Dict, field: usize) -> R<Dict> {
+		let class = self.instance_class(&d0.inst)?;
+		let np = self.e.classes[&class].nparams;
+		let mut term = self
+			.e
+			.k
+			.globals
+			.get(&d0.inst)
+			.and_then(|g| g.body.clone())
+			.ok_or("an instance without a body")?;
+		let mut ty = self.global_sig(&d0.inst)?;
+		let mut dicts = d0.args.iter();
+		while let Term::Lam(q, _, body) = &*term.clone() {
+			let f = self.fo(&ty)?;
+			let Value::Pi(_, dom, cl) = &*f else {
+				return Err("a lambda against a non-function type".into());
+			};
+			let d = self.locs.len();
+			let ent = match self.bk(*q, dom)? {
+				Bk::Erased => Ent::Erased,
+				Bk::Dict => Ent::Dict(
+					dicts
+						.next()
+						.ok_or("a dictionary argument is missing")?
+						.clone(),
+				),
+				Bk::Rt => return Err("an instance with a run-time argument".into()),
+			};
+			self.push_var(ent, dom.clone())?;
+			ty = self.inst(cl, var(d))?;
+			term = body.clone();
+		}
+		let (_, args) = spine_t(&term);
+		let field_t = args
+			.get(np + field)
+			.map(|a| (*a).clone())
+			.ok_or("a superclass field is missing")?;
+		self.close_dict(&field_t)
 	}
 
 	// ------------------------------------------------------------ applications
@@ -645,7 +712,12 @@ impl<'a> Er<'a> {
 	}
 
 	fn unit_atom(&mut self) -> R<Atom> {
-		if self.e.k.globals.contains_key("unit") {
+		// A global named `unit` stands for every `Unit` value (one shared constant), unless it
+		// is itself just the unit constructor, which would make it refer to itself.
+		let user_unit = self.e.k.globals.get("unit").is_some_and(|g| {
+			!matches!(g.body.as_deref(), Some(Term::Con(n, _, _)) if &**n == "Unit")
+		});
+		if user_unit {
 			let ir = self.request(Base::Global("unit".into()), vec![])?;
 			return Ok(Atom::Global(ir, Ty::Unit));
 		}

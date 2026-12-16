@@ -74,6 +74,28 @@ pub fn is_index_ty(t: &Ty) -> bool {
 	}
 }
 
+/// `t` with every type-level number (and unsolved variable) argument replaced by `Unit`, at any
+/// depth: the shape of a type as a layout sees it, so `Vec 2 (Vec 3 Int)`, `Vec 2 (Vec 0 Int)`
+/// and `Vec 2 (Vec _ Int)` are one layout.
+pub fn erase_index_args(t: &Ty) -> Ty {
+	match t {
+		Ty::Fn(a, b) => Ty::Fn(Box::new(erase_index_args(a)), Box::new(erase_index_args(b))),
+		Ty::Product(a, b) => {
+			Ty::Product(Box::new(erase_index_args(a)), Box::new(erase_index_args(b)))
+		}
+		Ty::Sum(a, b) => Ty::Sum(Box::new(erase_index_args(a)), Box::new(erase_index_args(b))),
+		Ty::App(f, a) if !is_index_ty(t) => {
+			let a = if is_index_ty(a) || matches!(**a, Ty::Var(_)) {
+				Ty::Unit
+			} else {
+				erase_index_args(a)
+			};
+			Ty::App(Box::new(erase_index_args(f)), Box::new(a))
+		}
+		other => other.clone(),
+	}
+}
+
 pub fn default_vars(t: &Ty) -> Ty {
 	match t {
 		Ty::Var(_) => Ty::Unit,

@@ -1,0 +1,244 @@
+module Math |=
+
+# Numeric functions and constants.
+#
+#     import std/math.iota
+#
+#     let hyp : Float = Math:sqrt (add (mul 3.0 3.0) (mul 4.0 4.0)) ;;     # 5.0
+#     let g : Int = Math:gcd 12 18 ;;                                         # 6
+#
+# The Float functions call the C math library, so they follow IEEE 754: `sqrt` of a negative
+# number is `nan`, `ln 0.0` is `-inf`, and so on. Int is 32 bits, so `factorial` stops fitting at
+# 13 and `ipow` wraps like `mul` does. The prelude's Int `div` and `mod` round toward negative
+# infinity, so `mod` is never negative.
+
+# ---- constants ----
+
+export pi
+let pi : Float = 3.141592653589793 ;
+export tau
+let tau : Float = 6.283185307179586 ;
+export e
+let e : Float = 2.718281828459045 ;
+export phi
+let phi : Float = 1.618033988749895 ;
+export sqrt2
+let sqrt2 : Float = 1.4142135623730951 ;
+export ln2
+let ln2 : Float = 0.6931471805599453 ;
+export ln10
+let ln10 : Float = 2.302585092994046 ;
+export epsilon
+let epsilon : Float = div 1.0 4503599627370496.0 ;
+export infinity
+let infinity : Float = div 1.0 0.0 ;
+export nan
+let nan : Float = div 0.0 0.0 ;
+
+# ---- rounding and roots ----
+
+export sqrt
+let sqrt : Float -> Float = _;
+export cbrt
+let cbrt : Float -> Float = _;
+
+# the largest whole number <= x, the smallest >= x, the nearest (halves away from zero),
+# and x without its fraction (toward zero); all four stay Floats
+export floor
+let floor : Float -> Float = _;
+export ceil
+let ceil : Float -> Float = _;
+export round
+let round : Float -> Float = _;
+export trunc
+let trunc : Float -> Float = _;
+
+export floor_int
+let floor_int : Float -> Int = float_to_int ~ floor;
+export ceil_int
+let ceil_int : Float -> Int = float_to_int ~ ceil;
+export round_int
+let round_int : Float -> Int = float_to_int ~ round;
+
+# x minus its whole part, with the sign of x
+export fract
+let fract : Float -> Float = @ x -> sub x (trunc x) ;;
+
+# ---- powers and logarithms ----
+
+export pow
+let pow : Float -> Float -> Float = _;
+export exp
+let exp : Float -> Float = _;
+export ln
+let ln : Float -> Float = _;
+export log2
+let log2 : Float -> Float = _;
+export log10
+let log10 : Float -> Float = _;
+
+# the logarithm of x in the given base: `log_base 2.0 8.0` is 3.0
+export log_base
+let log_base : Float -> Float -> Float = @ b, x -> div (ln x) (ln b) ;;
+
+# ---- trigonometry (angles in radians) ----
+
+export sin
+let sin : Float -> Float = _;
+export cos
+let cos : Float -> Float = _;
+export tan
+let tan : Float -> Float = _;
+export asin
+let asin : Float -> Float = _;
+export acos
+let acos : Float -> Float = _;
+export atan
+let atan : Float -> Float = _;
+export sinh
+let sinh : Float -> Float = _;
+export cosh
+let cosh : Float -> Float = _;
+export tanh
+let tanh : Float -> Float = _;
+
+# the angle of the point (x, y), in (-pi, pi]: `atan2 y x`
+export atan2
+let atan2 : Float -> Float -> Float = _;
+
+export to_radians
+let to_radians : Float -> Float = @ d -> mul d (div pi 180.0) ;;
+export to_degrees
+let to_degrees : Float -> Float = @ r -> mul r (div 180.0 pi) ;;
+
+# the length of the hypotenuse: sqrt (x*x + y*y)
+export hypot
+let hypot : Float -> Float -> Float
+    = @ x, y -> sqrt (add (mul x x) (mul y y)) ;
+;
+
+# ---- other Float helpers ----
+
+export is_nan
+let is_nan : Float -> Bool = @ x -> neq x x ;;
+export is_infinite
+let is_infinite : Float -> Bool = @ x -> eq (abs x) infinity ;;
+export is_finite
+let is_finite : Float -> Bool = @ x -> not (or (is_nan x) (is_infinite x)) ;;
+
+# -1.0, 0.0 or 1.0; nan stays nan
+export signum
+let signum : Float -> Float
+    = @ x -> cond (is_nan x) x (cond (gr x 0.0) 1.0 (cond (ls x 0.0) (neg 1.0) 0.0)) ;
+;
+
+# `lerp a b t` is a at t = 0.0 and b at t = 1.0
+export lerp
+let lerp : Float -> Float -> Float -> Float
+    = @ a, b, t -> add a (mul (sub b a) t) ;
+;
+
+# are two numbers within `tol` of each other?
+export approx_eq
+let approx_eq : Float -> Float -> Float -> Bool
+    = @ tol, x, y -> lse (abs (sub x y)) tol ;
+;
+
+# the mean of a list of numbers, or Nil for an empty list
+export mean
+let mean : List Float -> Maybe Float
+    = @ xs -> cond (is_empty xs) Maybe:Nil
+        (Maybe:Val (div (sum xs) (int_to_float (len xs)))) ;
+;
+
+# ---- Int functions ----
+
+export sign
+let sign : Int -> Int
+    = @ n -> cond (gr n 0) 1 (cond (ls n 0) (neg 1) 0) ;
+;
+
+export is_even
+let is_even : Int -> Bool = @ n -> eq (mod n 2) 0 ;;
+export is_odd
+let is_odd : Int -> Bool = @ n -> eq (mod n 2) 1 ;;
+
+# the greatest common divisor, never negative: `gcd 12 18` is 6 and `gcd 0 5` is 5
+export gcd
+let gcd : Int -> Int -> Int
+    = @ a, b -> cond (eq b 0) (abs a) (gcd b (mod a b)) ;
+;
+
+# the least common multiple, never negative; 0 if either is 0
+export lcm
+let lcm : Int -> Int -> Int
+    = @ a, b -> cond (or (eq a 0) (eq b 0)) 0 (abs (mul (div a (gcd a b)) b)) ;
+;
+
+let square : Int -> Int = @ n -> mul n n ;;
+
+# `ipow b n` is b to the power n by repeated squaring; a negative n gives 1
+export ipow
+let ipow : Int -> Int -> Int
+    = @ b, n -> cond (lse n 0) 1
+        (cond (is_even n) (square (ipow b (div n 2))) (mul b (ipow b (sub n 1)))) ;
+;
+
+# `mod_pow b n m` is b^n mod m without ever forming b^n; for 0 < m < 46341
+export mod_pow
+let mod_pow : Int -> Int -> Int -> Int
+    = @ b, n, m -> cond (lse n 0) (mod 1 m)
+        (cond (is_even n)
+            (mod (square (mod_pow b (div n 2) m)) m)
+            (mod (mul b (mod_pow b (sub n 1) m)) m)) ;
+;
+
+let fix_isqrt : Int -> Int -> Int
+    = @ n, r -> cond (gr (mul r r) n) (sub r 1) r ;
+;
+
+# the largest r with r*r <= n (0 for a negative n)
+export isqrt
+let isqrt : Int -> Int
+    = @ n -> cond (ls n 1) 0 (fix_isqrt n (floor_int (sqrt (int_to_float n)))) ;
+;
+
+export is_square
+let is_square : Int -> Bool = @ n -> cond (ls n 0) Bool:False (eq (square (isqrt n)) n) ;;
+
+# n!; 12! is the last that fits an Int
+export factorial
+let factorial : Int -> Int
+    = @ n -> cond (lse n 1) 1 (mul n (factorial (sub n 1))) ;
+;
+
+let binomial_go : Int -> Int -> Int -> Int -> Int
+    = @ n, k, i, acc -> cond (gr i k) acc
+        (binomial_go n k (add i 1) (div (mul acc (add (sub n k) i)) i)) ;
+;
+
+# n choose k: 0 if k is out of range
+export binomial
+let binomial : Int -> Int -> Int
+    = @ n, k -> cond (or (ls k 0) (gr k n)) 0 (binomial_go n (min k (sub n k)) 1 1) ;
+;
+
+let no_divisor_from : Int -> Int -> Bool
+    = @ n, d -> cond (gr (mul d d) n) Bool:True
+        (cond (eq (mod n d) 0) Bool:False (no_divisor_from n (add d 1))) ;
+;
+
+export is_prime
+let is_prime : Int -> Bool
+    = @ n -> cond (ls n 2) Bool:False (no_divisor_from n 2) ;
+;
+
+let fib_go : Int -> Int -> Int -> Int
+    = @ n, a, b -> cond (lse n 0) a (fib_go (sub n 1) b (add a b)) ;
+;
+# the Fibonacci number: fib 0 = 0, fib 1 = 1; 46 is the last that fits an Int
+export fib
+let fib : Int -> Int
+    = @ n -> fib_go n 0 1 ;
+;
+

@@ -1,0 +1,7 @@
+# zipping two vectors of different lengths is a type error
+# error: mismatch
+module Main |=
+
+let a : Vec 2 Int = vec_replicate 1;
+let b : Vec 3 Int = vec_replicate 2;
+let main : IO Unit = println (vec_to_list (vec_zip_with add a b));

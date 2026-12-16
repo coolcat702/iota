@@ -1,0 +1,15 @@
+# an instance needs an instance of each superclass at the same type
+# error: superclass
+module Main |=
+
+class Named a |=
+    let name : a -> String;
+;
+
+class Greeter (a : Named) |=
+    let greet : a -> String;
+;
+
+instance Greeter Int |= let greet : Int -> String = @ n -> "hi" ;;;
+
+let main : IO Unit = println (greet 1);
