@@ -16,8 +16,8 @@
 //!   instances are order-independent.
 
 use super::expr::S;
-use super::trace;
 use super::termutil::{Arity, levels_of, map_children, map_levels, shift, subst};
+use super::trace;
 use super::{Binder, ER, Elab, ElabError, GEntry, eerr};
 use crate::dtt::GlobalDef;
 use crate::dtt::check::Ctx;
@@ -394,7 +394,9 @@ impl Elab {
 				if let Some(r) = unroll_compose(&zargs, &fc) {
 					return Ok(r);
 				}
-				return Ok(zargs.iter().fold(head.clone(), |f, a| Rc::new(Term::App(f, a.clone()))));
+				return Ok(zargs
+					.iter()
+					.fold(head.clone(), |f, a| Rc::new(Term::App(f, a.clone()))));
 			}
 		}
 		let mut error: Option<ElabError> = None;
@@ -493,7 +495,9 @@ impl Elab {
 		}
 		self.retry_postponed().map_err(|e| e.at(span))?;
 		// nothing more will be learned: an arity that the types leave open is one argument
-		while !self.postponed.is_empty() && self.narrow_postponed(true, 0).map_err(|e| e.at(span))? {
+		while !self.postponed.is_empty()
+			&& self.narrow_postponed(true, 0).map_err(|e| e.at(span))?
+		{
 			self.retry_postponed().map_err(|e| e.at(span))?;
 			self.solve_goals(false).map_err(|e| e.at(span))?;
 		}
@@ -647,19 +651,36 @@ impl Elab {
 		let cmark = self.created.len();
 		let lmark = self.local_defs.len();
 		for attempt in 0..8 {
-			self.tnote(|| format!("`{key}`: attempt {}/8, {} inferred constraint(s)", attempt + 1, extra.len()));
+			self.tnote(|| {
+				format!(
+					"`{key}`: attempt {}/8, {} inferred constraint(s)",
+					attempt + 1,
+					extra.len()
+				)
+			});
 			let r = self.elab_binding_with(b, &key, span, &extra);
 			self.local_defs.truncate(lmark);
 			match r {
 				Err(e) if e.generalize.is_some() => {
 					let n = e.generalize.unwrap_or(0);
-					self.tlog(|| format!("  retry `{key}` (attempt {}): generalize over {n} type parameter(s)", attempt + 1));
+					self.tlog(|| {
+						format!(
+							"  retry `{key}` (attempt {}): generalize over {n} type parameter(s)",
+							attempt + 1
+						)
+					});
 					self.generalize.insert(key.clone(), n);
 					self.discard_created(cmark);
 					self.reset_transient();
 				}
 				Err(e) if !e.needs.is_empty() => {
-					self.tlog(|| format!("  retry `{key}` (attempt {}): needs {:?}", attempt + 1, e.needs));
+					self.tlog(|| {
+						format!(
+							"  retry `{key}` (attempt {}): needs {:?}",
+							attempt + 1,
+							e.needs
+						)
+					});
 					let mut added = false;
 					for n in &e.needs {
 						if !extra.contains(n) {
@@ -785,7 +806,9 @@ impl Elab {
 		let mut state = vec![0u8; units.len()];
 		for i in 0..n {
 			if !tied[i] {
-				self.elab_clause_unit(b, key, &names, &deps, &tied, &unit_of, &units, unit_of[i], &mut state)?;
+				self.elab_clause_unit(
+					b, key, &names, &deps, &tied, &unit_of, &units, unit_of[i], &mut state,
+				)?;
 			}
 		}
 		if !tied.iter().any(|&t| t) {
@@ -797,7 +820,10 @@ impl Elab {
 		let mut members: Vec<GroupMember> = Vec::new();
 		for i in (0..n).filter(|&i| tied[i]) {
 			if matches!(cs[i].item.typ.item, Type::Hole) {
-				return Err(untyped_recursive(&cs[i].item, "`&` definitions that call their parent"));
+				return Err(untyped_recursive(
+					&cs[i].item,
+					"`&` definitions that call their parent",
+				));
 			}
 			members.push((
 				module.clone(),
@@ -805,7 +831,8 @@ impl Elab {
 				cs[i].span,
 				Some(format!("{key}&{}", names[i])),
 			));
-			self.local_defs.push((names[i].to_string(), format!("{key}&{}", names[i])));
+			self.local_defs
+				.push((names[i].to_string(), format!("{key}&{}", names[i])));
 		}
 		if matches!(b.typ.item, Type::Hole) {
 			return Err(untyped_recursive(b, "`&` definitions that call it"));
@@ -869,7 +896,9 @@ impl Elab {
 		for &m in &units[u] {
 			for &j in &deps[m] {
 				if !tied[j] && unit_of[j] != u {
-					self.elab_clause_unit(b, key, names, deps, tied, unit_of, units, unit_of[j], state)?;
+					self.elab_clause_unit(
+						b, key, names, deps, tied, unit_of, units, unit_of[j], state,
+					)?;
 				}
 			}
 		}
@@ -897,7 +926,10 @@ impl Elab {
 			let mut members: Vec<GroupMember> = Vec::new();
 			for &i in &units[u] {
 				if matches!(cs[i].item.typ.item, Type::Hole) {
-					return Err(untyped_recursive(&cs[i].item, "`&` definitions that call each other"));
+					return Err(untyped_recursive(
+						&cs[i].item,
+						"`&` definitions that call each other",
+					));
 				}
 				let ckey = format!("{key}&{}", names[i]);
 				self.local_defs.push((names[i].to_string(), ckey.clone()));
@@ -905,7 +937,11 @@ impl Elab {
 			}
 			let label = format!(
 				"group of `&` definitions {{{}}}",
-				units[u].iter().map(|&i| names[i]).collect::<Vec<_>>().join(", ")
+				units[u]
+					.iter()
+					.map(|&i| names[i])
+					.collect::<Vec<_>>()
+					.join(", ")
 			);
 			if let Some(t) = &self.trace {
 				t.enter(label.clone());
@@ -1507,7 +1543,8 @@ impl Elab {
 					.chars()
 					.next()
 					.is_some_and(|c| c.is_lowercase() || c == '_')
-					&& !bound_param && f != tname
+					&& !bound_param
+					&& f != tname
 					&& self.lookup(&f).is_none();
 				if !auto {
 					continue;
@@ -1579,7 +1616,9 @@ impl Elab {
 		pre.map_err(|e| ElabError::new(format!("{e}")).at(span))?;
 
 		let cs = std::mem::take(&mut self.k.constraints);
-		let sol = self.solve_levels(&cs).map_err(|msg| ElabError::new(msg).at(span))?;
+		let sol = self
+			.solve_levels(&cs)
+			.map_err(|msg| ElabError::new(msg).at(span))?;
 		let ar = self.arity_table();
 		let fc = arity_fn(&ar);
 		let params = self.free_levels(
@@ -1649,7 +1688,9 @@ impl Elab {
 		let r = solve_open_progress(cs, &mut |round| {
 			rounds = round + 1;
 			if round > 0 && round % 500 == 0 {
-				t.note(format!("solving {n} universe-level constraints: round {round}"));
+				t.note(format!(
+					"solving {n} universe-level constraints: round {round}"
+				));
 			}
 		});
 		let took = t0.elapsed();
@@ -1709,7 +1750,13 @@ impl Elab {
 				Ok(()) => ("ok  ", String::new()),
 				Err(e) => (
 					"FAIL",
-					e.msg.lines().next().unwrap_or("").chars().take(100).collect::<String>(),
+					e.msg
+						.lines()
+						.next()
+						.unwrap_or("")
+						.chars()
+						.take(100)
+						.collect::<String>(),
 				),
 			};
 			t.line(format!(
@@ -1736,7 +1783,12 @@ impl Elab {
 		let names = std::mem::take(&mut self.all_created);
 		let t0 = std::time::Instant::now();
 		let nerr0 = self.errors.len();
-		self.tnote(|| format!("totality and quantity checks of {} definitions", names.len()));
+		self.tnote(|| {
+			format!(
+				"totality and quantity checks of {} definitions",
+				names.len()
+			)
+		});
 		if let Some(t) = &self.trace {
 			t.enter("totality pass");
 		}
@@ -1995,7 +2047,9 @@ impl Elab {
 			if let Some(t) = &self.trace {
 				t.enter(glabel.clone());
 			}
-			let gr = self.elab_group(&members, vec![Vec::new(); members.len()]).map(|_| ());
+			let gr = self
+				.elab_group(&members, vec![Vec::new(); members.len()])
+				.map(|_| ());
 			if let Some(t) = &self.trace {
 				let took = t.leave();
 				t.line(format!(
@@ -2007,7 +2061,13 @@ impl Elab {
 					let at = e.span.map(|s| t.loc(s)).unwrap_or_default();
 					t.line(format!(
 						"       ^ {}  [{at}]",
-						e.msg.lines().next().unwrap_or("").chars().take(120).collect::<String>()
+						e.msg
+							.lines()
+							.next()
+							.unwrap_or("")
+							.chars()
+							.take(120)
+							.collect::<String>()
 					));
 				}
 			}
@@ -2154,10 +2214,17 @@ fn beta(f: &T, args: &[T], fc: &dyn Fn(&Name, usize) -> usize) -> T {
 
 /// The argument types of a telescope `Cons (a1 * Cons (a2 * .. Nil))`, if it is written out.
 fn telescope_items(t: &T) -> Option<Vec<T>> {
-	match &**t {
+	// a constructor applied to its parameters (a list type has one, erased) and its fields
+	let mut args = Vec::new();
+	let mut head = t;
+	while let Term::App(f, a) = &**head {
+		args.push(a);
+		head = f;
+	}
+	match &**head {
 		Term::Con(_, 0, _) => Some(vec![]),
-		Term::App(c, p) => match (&**c, &**p) {
-			(Term::Con(_, 1, _), Term::Pair(a, rest)) => {
+		Term::Con(_, 1, _) => match args.first().map(|a| &***a) {
+			Some(Term::Pair(a, rest)) => {
 				let mut items = vec![a.clone()];
 				items.extend(telescope_items(rest)?);
 				Some(items)
@@ -2195,7 +2262,12 @@ fn unroll_compose(args: &[T], fc: Arity) -> Option<T> {
 			)),
 		}
 	}
-	let f_ty = Rc::new(Term::Pi(Qty::Many, "_".into(), b.clone(), shift(c, 1, 0, fc)));
+	let f_ty = Rc::new(Term::Pi(
+		Qty::Many,
+		"_".into(),
+		b.clone(),
+		shift(c, 1, 0, fc),
+	));
 	let ty: T = Rc::new(Term::Pi(
 		Qty::Many,
 		"f".into(),
@@ -2215,7 +2287,12 @@ fn unroll_compose(args: &[T], fc: Arity) -> Option<T> {
 	// the kernel re-infers this term, and a lambda or match as an operand has no inferable type.
 	if args.len() >= 5 {
 		let (f, g) = (&args[3], &args[4]);
-		let f_ty: T = Rc::new(Term::Pi(Qty::Many, "_".into(), b.clone(), shift(c, 1, 0, fc)));
+		let f_ty: T = Rc::new(Term::Pi(
+			Qty::Many,
+			"_".into(),
+			b.clone(),
+			shift(c, 1, 0, fc),
+		));
 		let g_ty = arrows(&tys, b, 0, fc);
 		let applied: T = if k == 0 {
 			// let f : b -> c = F in f G
@@ -2250,7 +2327,11 @@ fn unroll_compose(args: &[T], fc: Arity) -> Option<T> {
 			));
 			Rc::new(Term::Let("f".into(), f_ty, f.clone(), with_g))
 		};
-		return Some(args[5..].iter().fold(applied, |h, x| Rc::new(Term::App(h, x.clone()))));
+		return Some(
+			args[5..]
+				.iter()
+				.fold(applied, |h, x| Rc::new(Term::App(h, x.clone()))),
+		);
 	}
 
 	// binders, outermost first: f, g, x1 .. xk
@@ -2268,5 +2349,9 @@ fn unroll_compose(args: &[T], fc: Arity) -> Option<T> {
 		lam = Rc::new(Term::Lam(Qty::Many, n, lam));
 	}
 	let bound: T = Rc::new(Term::Let("compose".into(), ty, lam, var(0)));
-	Some(args[3..].iter().fold(bound, |f, a| Rc::new(Term::App(f, a.clone()))))
+	Some(
+		args[3..]
+			.iter()
+			.fold(bound, |f, a| Rc::new(Term::App(f, a.clone()))),
+	)
 }

@@ -468,8 +468,7 @@ Orderable, Eqable,
 Showable, Parseable,
 Functor, Applicative, Monad,
 Foldable, Traversable,
-Semigroup, Monoid, One,
-Default
+Semigroup, Monoid, One, Zero
 ```
 
 `Monad` implies `Applicative`, which implies `Functor`; see [Superclasses](#superclasses) and
@@ -1192,23 +1191,23 @@ A module's functions are called `Module:name` (or `import Module:name as name`).
 the prelude are visible everywhere without a qualifier. A file in your project with the same
 path takes precedence over the embedded one.
 
-| Import             | Module    | What it has                                                                                                                                                                                                                             |
-| ------------------ | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `std/ffi.iota`     | `FFI`     | fixed-width types, pointers and function pointers for [`extern` declarations](#foreign-functions)                                                                                                                                       |
-| `std/str.iota`     | `Str`     | `split`, `split_str`, `lines`, `words`, `join`, `trim`, `replace`, `starts_with`, `ends_with`, `contains`, `find`, `pad_left`/`pad_right`, `to_upper`/`to_lower`, `repeat`, `parse_int`, `parse_float`, and the ASCII character classes |
-| `std/path.iota`    | `Path`    | `join`, `basename`, `dirname`, `extension`, `stem`, `with_extension`, `normalize`, `components`, `is_absolute` (pure string work, POSIX `/` paths)                                                                                      |
-| `std/fs.iota`      | `Fs`      | `list_dir`, `create_dir`, `create_dir_all`, `remove`, `rename`, `copy_file`, `current_dir`, `canonicalize`, `file_size`, `modified_time`, `read_lines`, `write_lines`                                                                   |
-| `std/sort.iota`    | `Sort`    | stable merge sort: `sort`, `sort_desc`, `sort_by`, `sort_on`, `merge`, `is_sorted`, `dedup`, `sort_unique`                                                                                                                              |
-| `std/search.iota`  | `Search`  | `find`, `find_index`, `any`, `all`, `count`, `contains`, `minimum`/`maximum` (and `_on`), `unique`, `partition`, `last`, `partition_point`                                                                                              |
-| `std/hashmap.iota` | `HashMap` | an immutable hash map: `insert`, `get`, `remove`, `alter`, `fold`, `union`, `filter`, `from_list`, ...                                                                                                                                  |
-| `std/hashset.iota` | `HashSet` | an immutable hash set: `insert`, `member`, `union`, `intersection`, `difference`, `is_subset`, ...                                                                                                                                      |
-| `std/json.iota`    | `Json`    | `parse`, `stringify`, `pretty`, builders, `get`/`at`/`path`, `as_string`/`as_int`/...                                                                                                                                                   |
-| `std/time.iota`    | `Time`    | `now`, `monotonic`, `sleep_ms`, `measure`, dates (`from_unix`, `to_unix`, `format`, `weekday`, ...), `now_local`                                                                                                                        |
+| Import             | Module    | What it has                                                                                                                                                                                                                                 |
+| ------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `std/ffi.iota`     | `FFI`     | fixed-width types, pointers and function pointers for [`extern` declarations](#foreign-functions)                                                                                                                                           |
+| `std/str.iota`     | `Str`     | `split`, `split_str`, `lines`, `words`, `join`, `trim`, `replace`, `starts_with`, `ends_with`, `contains`, `find`, `pad_left`/`pad_right`, `to_upper`/`to_lower`, `repeat`, `parse_int`, `parse_float`, and the ASCII character classes     |
+| `std/path.iota`    | `Path`    | `join`, `basename`, `dirname`, `extension`, `stem`, `with_extension`, `normalize`, `components`, `is_absolute` (pure string work, POSIX `/` paths)                                                                                          |
+| `std/fs.iota`      | `Fs`      | `list_dir`, `create_dir`, `create_dir_all`, `remove`, `rename`, `copy_file`, `current_dir`, `canonicalize`, `file_size`, `modified_time`, `read_lines`, `write_lines`                                                                       |
+| `std/sort.iota`    | `Sort`    | stable merge sort: `sort`, `sort_desc`, `sort_by`, `sort_on`, `merge`, `is_sorted`, `dedup`, `sort_unique`                                                                                                                                  |
+| `std/search.iota`  | `Search`  | `find`, `find_index`, `any`, `all`, `count`, `contains`, `minimum`/`maximum` (and `_on`), `unique`, `partition`, `last`, `partition_point`                                                                                                  |
+| `std/hashmap.iota` | `HashMap` | an immutable hash map: `insert`, `get`, `remove`, `alter`, `fold`, `union`, `filter`, `from_list`, ...                                                                                                                                      |
+| `std/hashset.iota` | `HashSet` | an immutable hash set: `insert`, `member`, `union`, `intersection`, `difference`, `is_subset`, ...                                                                                                                                          |
+| `std/json.iota`    | `Json`    | `parse`, `stringify`, `pretty`, builders, `get`/`at`/`path`, `as_string`/`as_int`/...                                                                                                                                                       |
+| `std/time.iota`    | `Time`    | `now`, `monotonic`, `sleep_ms`, `measure`, dates (`from_unix`, `to_unix`, `format`, `weekday`, ...), `now_local`                                                                                                                            |
 | `std/math.iota`    | `Math`    | `sqrt`, `cbrt`, `floor`, `ceil`, `round`, `trunc`, `pow`, `exp`, `ln`, `log2`, `log10`, trigonometry, `hypot`, `lerp`, `pi`, `tau`, `e`, and on `Int`: `gcd`, `lcm`, `ipow`, `mod_pow`, `isqrt`, `factorial`, `binomial`, `is_prime`, `fib` |
-| `std/rng.iota`     | `Rng`     | seedable pure generators: `seed`, `from_os`, `int_range`, `float`, `choose`, `shuffle`, `split`                                                                                                                                         |
-| `std/process.iota` | `Process` | `run`, `run_with_input`, `shell`, `inherit`, `pid`, `environ`                                                                                                                                                                           |
-| `std/ansi.iota`    | `Ansi`    | colors, styles, cursor and screen control as strings; `strip`, `visible_length`                                                                                                                                                         |
-| `std/term.iota`    | `Term`    | keypresses without Enter, terminal size, resize events, raw mode                                                                                                                                                                        |
+| `std/rng.iota`     | `Rng`     | seedable pure generators: `seed`, `from_os`, `int_range`, `float`, `choose`, `shuffle`, `split`                                                                                                                                             |
+| `std/process.iota` | `Process` | `run`, `run_with_input`, `shell`, `inherit`, `pid`, `environ`                                                                                                                                                                               |
+| `std/ansi.iota`    | `Ansi`    | colors, styles, cursor and screen control as strings; `strip`, `visible_length`                                                                                                                                                             |
+| `std/term.iota`    | `Term`    | keypresses without Enter, terminal size, resize events, raw mode                                                                                                                                                                            |
 
 ### Hash maps and sets
 

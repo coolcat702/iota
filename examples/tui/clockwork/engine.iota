@@ -333,7 +333,7 @@ let order_path
 let path_start
     : List Pt -> Pt
     = @ cmp ->
-        cond (is_default < ends_of cmp) (earliest cmp) (earliest < ends_of cmp)
+        cond (is_zero < ends_of cmp) (earliest cmp) (earliest < ends_of cmp)
     ;
 ;
 

@@ -104,7 +104,7 @@ let classify
 let bfs
     : CwLevel -> List CwAction -> Int -> HashSet (Int * Int) -> List (CwState * String) -> (String * Int)
     = @ lv, acts, limit, seen, frontier ->
-        cond (is_default frontier)
+        cond (is_zero frontier)
             ("" * HashSet:size seen)
       < cond (gr (HashSet:size seen) limit)
             ("limit" * HashSet:size seen)

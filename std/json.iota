@@ -622,8 +622,8 @@ let pretty
 let pretty_at
     : Int -> Json -> String
     = @
-        ? n, Json:JArr xs -> cond (is_default xs) "[]" (pretty_array n xs)
-        ? n, Json:JObj ms -> cond (is_default ms) "{}" (pretty_object n ms)
+        ? n, Json:JArr xs -> cond (is_zero xs) "[]" (pretty_array n xs)
+        ? n, Json:JObj ms -> cond (is_zero ms) "{}" (pretty_object n ms)
         ? _, j            -> stringify j
     ;
 ;

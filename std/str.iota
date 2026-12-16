@@ -65,7 +65,7 @@ let char_to_lower
 export is_empty
 let is_empty
     : String -> Bool
-    = is_default
+    = is_zero
 ;
 
 # True if the string is empty or only white space.

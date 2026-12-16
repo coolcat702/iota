@@ -80,7 +80,7 @@ let get (k : Hashable, Eqable) v
 export get_or
 let get_or (k : Hashable, Eqable) v
     : v -> k -> HashMap k v -> v
-    = @ default, key, m -> or_else default (get key m) ;
+    = @default, key, m -> or_else default (get key m) ;
 ;
 
 export member

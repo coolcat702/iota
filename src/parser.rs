@@ -1698,6 +1698,10 @@ impl Parser {
 		// `Vec : [n : Nat] -> Type` is a name and a signature, `Nat:Succ` a qualified name
 		while self.next_is(&Token::Colon)
 			&& !matches!(self.peek_at(1).map(|t| &t.item), Some(Token::LBracket))
+			&& self.peek().is_some_and(|c| c.span.start == span1.end)
+			&& self
+				.peek_at(1)
+				.is_some_and(|n| n.span.start == self.peek().map_or(0, |c| c.span.end))
 		{
 			self.eat(registry, &Token::Colon)?;
 			let tok1 = self.peek()?.clone();

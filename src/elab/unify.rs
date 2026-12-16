@@ -555,19 +555,43 @@ impl Elab {
 		}
 	}
 
-	/// Is `data` a telescope of argument types: `Nil + Cons (Type * D)`? That is the shape of
-	/// the `Args` that `Fn` recurses on, whatever it is called.
+	/// Is `data` a telescope of argument types? That is the shape of the `Args` that `Fn`
+	/// recurses on, whatever it is called or however it is written: a list of types, either
+	/// its own type, `Nil + Cons (Type * Self)`, or a list type with one parameter,
+	/// `List a = Nil + Cons (a * List a)`, standing for `List Type`.
 	fn is_telescope(&self, data: &Name) -> bool {
 		let Some(d) = self.k.datas.get(data) else {
 			return false;
 		};
-		d.nparams() == 0
-			&& d.mask.is_empty()
-			&& d.ctors.len() == 2
-			&& d.ctors[0].nfields == 0
-			&& d.ctors[1].nfields == 1
-			&& matches!(&*d.ctors[1].ty, Term::Pi(_, _, f, _)
-				if matches!(&**f, Term::Sigma(_, _, a, _) if matches!(&**a, Term::Type(_))))
+		if d.ctors.len() != 2 || d.ctors[0].nfields != 0 || d.ctors[1].nfields != 1 || d.nparams() > 1 {
+			return false;
+		}
+		// `Cons : [a : Type] -> (x : A * Self) -> Self`: step over the parameter binders
+		let mut ty: &Term = &d.ctors[1].ty;
+		for _ in 0..d.nparams() {
+			match ty {
+				Term::Pi(_, _, _, c) => ty = c,
+				_ => return false,
+			}
+		}
+		let Term::Pi(_, _, field, _) = ty else {
+			return false;
+		};
+		let Term::Sigma(_, _, elem, rest) = &**field else {
+			return false;
+		};
+		// the element is `Type`, or the data's one parameter
+		let elem_ok = match &**elem {
+			Term::Type(_) => true,
+			Term::Var(0) => d.nparams() == 1,
+			_ => false,
+		};
+		// and the rest of the list is the same data type
+		let mut head: &Term = rest;
+		while let Term::App(f, _) = head {
+			head = f;
+		}
+		elem_ok && matches!(head, Term::Data(n, _) if n == data)
 	}
 
 	/// The unsolved telescope metavariable a stuck match is waiting on, if any: `Fn ?as b`
@@ -600,12 +624,20 @@ impl Elab {
 	/// with the type the telescope is expected to produce is what solves the `?ti`.
 	fn telescope_solution(&mut self, data: &Name, d: usize, k: usize) -> ER<V> {
 		// the types in the telescope are small: `Type 0`
-		let lv = vec![Level::zero(); self.k.datas.get(data).map_or(0, |d| d.nlevels as usize)];
-		let mut t: T = Rc::new(Term::Con(data.clone(), 0, lv.clone()));
+		// (and a list of `Type`s lives one universe up)
+		let up = if self.k.datas.get(data).is_some_and(|d| d.nparams() > 0) { 1 } else { 0 };
+		let lv = vec![Level::konst(up); self.k.datas.get(data).map_or(0, |d| d.nlevels as usize)];
+		// a list type with a parameter (`List a`) takes it first: here the element type, `Type`
+		let nparams = self.k.datas.get(data).map_or(0, |d| d.nparams());
+		let params: Vec<T> = (0..nparams).map(|_| Rc::new(Term::Type(Level::zero()))).collect();
+		let nil: T = Rc::new(Term::Con(data.clone(), 0, lv.clone()));
+		let mut t: T = Term::app(nil, params.clone());
 		for _ in 0..k {
 			let ty = self.fresh_meta_at(d);
 			let cons: T = Rc::new(Term::Con(data.clone(), 1, lv.clone()));
-			t = Term::app(cons, [Rc::new(Term::Pair(ty, t))]);
+			let mut args = params.clone();
+			args.push(Rc::new(Term::Pair(ty, t)));
+			t = Term::app(cons, args);
 		}
 		for _ in 0..d {
 			t = Rc::new(Term::Lam(Qty::Many, "x".into(), t));
