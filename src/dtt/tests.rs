@@ -1480,3 +1480,68 @@ fn open_levels_resolve_transitively() {
 		assert!(l.leq_rigid(&Level::zero()), "?{m} is 0");
 	}
 }
+
+fn lc(lhs: Level, rhs: Level) -> LevelConstraint {
+	LevelConstraint {
+		lhs,
+		rhs,
+		why: String::new(),
+	}
+}
+
+/// the solution of variable `m`, with everything solved substituted
+fn solved(sol: &std::collections::HashMap<u32, Level>, m: u32) -> Level {
+	let mut l = Level::meta(m);
+	for _ in 0..=sol.len() {
+		l = l.subst_solved(sol);
+	}
+	l
+}
+
+#[test]
+fn equal_open_levels_are_one_level() {
+	use super::level::solve_open;
+	// ?0 = ?1 and nothing bounds them: both stay free, and are the same variable
+	let cs = [lc(Level::meta(0), Level::meta(1)), lc(Level::meta(1), Level::meta(0))];
+	let sol = solve_open(&cs).unwrap();
+	assert_eq!(solved(&sol, 0), solved(&sol, 1));
+	assert_eq!(solved(&sol, 0).metas().len(), 1, "one free variable stands for both");
+	// a bound on either is a bound on both
+	let mut with_bound = cs.to_vec();
+	with_bound.push(lc(Level::konst(2), Level::meta(1)));
+	let sol = solve_open(&with_bound).unwrap();
+	assert_eq!(solved(&sol, 0), Level::konst(2));
+	assert_eq!(solved(&sol, 1), Level::konst(2));
+	// an offset is not equality: ?0 <= ?1 and ?1 + 1 <= ?0 cannot both hold
+	let cs = [
+		lc(Level::meta(0), Level::meta(1)),
+		lc(Level::meta(1), Level::meta(0)),
+		lc(Level::meta(1).add(1), Level::meta(0)),
+	];
+	assert!(solve_open(&cs).is_err(), "a level cannot be larger than itself");
+	// a rigid bound above two equal variables
+	let cs = [
+		lc(Level::meta(0), Level::meta(1)),
+		lc(Level::meta(1), Level::meta(0)),
+		lc(Level::meta(0), Level::konst(3)),
+		lc(Level::konst(5), Level::meta(1)),
+	];
+	assert!(solve_open(&cs).is_err(), "5 <= ?1 = ?0 <= 3 is impossible");
+}
+
+#[test]
+fn a_long_run_of_equal_open_levels_solves() {
+	use super::level::solve_open;
+	// what a string literal of n characters produces: a ?i = ?(i+1) for each, one bound at the end
+	let n = 3000u32;
+	let mut cs = Vec::new();
+	for i in 0..n {
+		cs.push(lc(Level::meta(i), Level::meta(i + 1)));
+		cs.push(lc(Level::meta(i + 1), Level::meta(i)));
+	}
+	cs.push(lc(Level::konst(1), Level::meta(n)));
+	let sol = solve_open(&cs).unwrap();
+	for m in [0, 1, n / 2, n] {
+		assert_eq!(solved(&sol, m), Level::konst(1), "?{m}");
+	}
+}

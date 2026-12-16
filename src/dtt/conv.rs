@@ -40,6 +40,9 @@ pub enum Unif {
 	Stuck(String),
 }
 
+/// how many of the latest level constraints `level_leq` compares a new one with, to drop repeats
+const RECENT_CONSTRAINTS: usize = 16;
+
 impl Kernel {
 	pub fn level_leq(&mut self, a: &Level, b: &Level, why: &str) -> Res<()> {
 		if !a.has_meta() && !b.has_meta() {
@@ -47,6 +50,20 @@ impl Kernel {
 				return Ok(());
 			}
 			return err(format!("universe level {a} is not below {b} ({why})"));
+		}
+		// A constraint that holds with the variables left as they are holds for every solution,
+		// and the solver would skip it; a repeat of a recent one adds nothing either. Both are
+		// common (every constructor application of a long literal makes several), and are a
+		// fuck ton of work for the solver.
+		if a.leq_rigid(b)
+			|| self
+				.constraints
+				.iter()
+				.rev()
+				.take(RECENT_CONSTRAINTS)
+				.any(|c| c.lhs == *a && c.rhs == *b)
+		{
+			return Ok(());
 		}
 		self.constraints.push(LevelConstraint {
 			lhs: a.clone(),

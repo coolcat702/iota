@@ -295,6 +295,90 @@ pub fn solve_open_progress(
 	cs: &[LevelConstraint],
 	progress: &mut dyn FnMut(usize),
 ) -> Result<HashMap<u32, Level>, String> {
+	// variables that must be equal are one variable (see `merge_equal_metas`)
+	let (merged, cs) = merge_equal_metas(cs);
+	let mut sol = solve_open_merged(&cs, progress)?;
+	for (m, rep) in merged {
+		let l = sol.get(&rep).cloned().unwrap_or_else(|| Level::meta(rep));
+		sol.insert(m, l);
+	}
+	Ok(sol)
+}
+
+/// `?a <= ?b` and `?b <= ?a`, with no offsets, make the two variables equal. Unifying two
+/// types that carry universe levels produces a pair like this for every pair of levels, and a
+/// long string (each character is a constructor application) makes a ton of them. So make them
+/// one variable (the smallest of the class stands for it) before solving, which also makes those
+/// constraints `?r <= ?r`, to be dropped. Returns the variable each merged variable was replaced
+/// by, and the constraints that remain.
+fn merge_equal_metas(cs: &[LevelConstraint]) -> (Vec<(u32, u32)>, Vec<LevelConstraint>) {
+	// the variable a level is, when it is nothing else
+	fn plain(l: &Level) -> Option<u32> {
+		if l.c != 0 || l.vars.len() != 1 {
+			return None;
+		}
+		match l.vars.iter().next() {
+			Some((LVar::Meta(m), 0)) => Some(*m),
+			_ => None,
+		}
+	}
+	let mut edges: std::collections::HashSet<(u32, u32)> = Default::default();
+	for c in cs {
+		if let (Some(a), Some(b)) = (plain(&c.lhs), plain(&c.rhs)) {
+			edges.insert((a, b));
+		}
+	}
+	// union-find, the smallest variable being the root of its class
+	let mut parent: HashMap<u32, u32> = HashMap::new();
+	fn find(parent: &mut HashMap<u32, u32>, x: u32) -> u32 {
+		let mut root = x;
+		while let Some(&p) = parent.get(&root) {
+			root = p;
+		}
+		let mut cur = x;
+		while let Some(&p) = parent.get(&cur) {
+			parent.insert(cur, root);
+			cur = p;
+		}
+		root
+	}
+	for &(a, b) in &edges {
+		if a != b && edges.contains(&(b, a)) {
+			let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+			if ra != rb {
+				parent.insert(ra.max(rb), ra.min(rb));
+			}
+		}
+	}
+	if parent.is_empty() {
+		return (Vec::new(), cs.to_vec());
+	}
+	let members: Vec<u32> = parent.keys().copied().collect();
+	let mut merged: Vec<(u32, u32)> = members.iter().map(|&m| (m, find(&mut parent, m))).collect();
+	merged.sort();
+	let to_rep: HashMap<u32, Level> = merged.iter().map(|&(m, r)| (m, Level::meta(r))).collect();
+	let rest = cs
+		.iter()
+		.filter_map(|c| {
+			let lhs = c.lhs.subst_solved(&to_rep);
+			let rhs = c.rhs.subst_solved(&to_rep);
+			if lhs.leq_rigid(&rhs) {
+				return None;
+			}
+			Some(LevelConstraint {
+				lhs,
+				rhs,
+				why: c.why.clone(),
+			})
+		})
+		.collect();
+	(merged, rest)
+}
+
+fn solve_open_merged(
+	cs: &[LevelConstraint],
+	progress: &mut dyn FnMut(usize),
+) -> Result<HashMap<u32, Level>, String> {
 	let mut sol: HashMap<u32, Level> = HashMap::new();
 	for round in 0..10_000 {
 		progress(round);
@@ -329,7 +413,6 @@ pub fn solve_open_progress(
 					}
 					let old = sol.get(&m).cloned().unwrap_or_default();
 					let new = old.max(&need);
-					// an offset this large only arises from a level that must exceed itself
 					if new.c > 1_000_000 || new.vars.values().any(|k| *k > 1_000_000) {
 						return Err("universe levels do not converge: a level would have to be larger than itself".to_string());
 					}
