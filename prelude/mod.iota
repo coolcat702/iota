@@ -143,28 +143,25 @@ let over a b c : (b -> b -> c) -> (a -> b) -> a -> a -> c
 # types leave several arities open, as in `id ~ add`, one argument is used, which is what `~`
 # always meant before it was variadic.
 
-export Args
-let Args : Type = List Type;
-
 # `Fn [a1, ..., an] b` is `a1 -> ... -> an -> b`.
 export Fn
-let Fn : Args -> Type -> Type
+let Fn : List Type -> Type -> Type
     = @ ? List:Nil,             b -> b
         ? List:Cons (a * rest), b -> a -> Fn rest b
     ;
 ;
 
 export B
-let B (as : Args) b c : (b -> c) -> Fn as b -> Fn as c
+let B (as : List Type) b c : (b -> c) -> Fn as b -> Fn as c
     = go as
-& go b c : (as : Args) -> (b -> c) -> Fn as b -> Fn as c
+& go b c : (as : List Type) -> (b -> c) -> Fn as b -> Fn as c
     = @ ? List:Nil,             f, g -> f g
         ? List:Cons (a * rest), f, g -> @x -> go rest f (g x);
     ;
 ;
 
 export comp
-let comp (as : Args) b c : (b -> c) -> Fn as b -> Fn as c
+let comp (as : List Type) b c : (b -> c) -> Fn as b -> Fn as c
     = B
 ;
 
@@ -648,14 +645,35 @@ let then (m : Monad) a b : m b -> m a -> m b
 export flat_map
 let flat_map (m : Monad) a b : (a -> m b) -> m a -> m b = bind;
 
-export lift2
-let lift2 (f : Applicative) a b c : (a -> b -> c) -> f a -> f b -> f c
-    = @ g, x, y -> apply (map g x) y ;
+# `FnA f [a1, ..., an] b` is `f a1 -> ... -> f an -> f b`: `Fn`, with every argument and the
+# result inside the applicative `f`.
+export FnA
+let FnA : (Type -> Type) -> List Type -> Type -> Type
+    = @ ? f, List:Nil,             b -> f b
+        ? f, List:Cons (a * rest), b -> f a -> FnA f rest b
+    ;
 ;
 
-export lift3
-let lift3 (f : Applicative) a b c d : (a -> b -> c -> d) -> f a -> f b -> f c -> f d
-    = @ g, x, y, z -> apply (apply (map g x) y) z ;
+# `lift g x1 ... xn` applies a pure `n`-argument function to `n` actions, running them in order:
+# `lift2` and `lift3` for any `n`, the way `B` is `.` for any number of arguments.
+#
+#     lift g x1 ... xn = apply (... (apply (map g x1) x2) ...) xn
+#
+# `lift g = pure g`, `lift g x = map g x`, `lift g x y = lift2 g x y`, and so on. As with `B`,
+# `as` is the telescope of the argument types of `g`; it is never written but worked out from
+# the type of `g` (a function `a1 -> ... -> an -> b`) or from how many actions follow, and it is
+# unrolled at elaboration time when it is known.
+export lift
+let lift (as : List Type) (f : Applicative) b : Fn as b -> FnA f as b
+    = lift_start as
+& lift_start (f : Applicative) b : (as : List Type) -> Fn as b -> FnA f as b
+    = @ ? List:Nil,             g -> pure g
+        ? List:Cons (a * rest), g -> @x -> lift_step rest (map g x);
+    ;
+& lift_step (f : Applicative) b : (as : List Type) -> f (Fn as b) -> FnA f as b
+    = @ ? List:Nil,             acc -> acc
+        ? List:Cons (a * rest), acc -> @x -> lift_step rest (apply acc x);
+    ;
 ;
 
 # runs both, keeps the result of the second (`*>`); `ap_left` keeps the first (`<*`)
@@ -1626,7 +1644,7 @@ instance Foldable List |=
 instance Traversable List |=
     let traverse (g : Applicative) a b : (a -> g b) -> List a -> g (List b)
         = @ ? _, [] -> pure []
-            ? f, List:Cons (x * xs) -> lift2 cons (f x) (traverse f xs)
+            ? f, List:Cons (x * xs) -> lift cons (f x) (traverse f xs)
         ;
     ;
 ;
@@ -2537,11 +2555,8 @@ let trace (a : Addable, Zero) : [n : Nat] -> Matrix n n a -> a
 # be an index, so the shape has its own type.) The `Cons`/`Nil` constructors build the outermost
 # dimension, so a tensor is read the same way as a `Vec` of sub-tensors.
 
-export Shape
-let Shape : Type = List Nat;
-
 export Tensor
-let Tensor (s : Shape) a : Type
+let Tensor (s : List Nat) a : Type
     = Scalar a : Tensor [] a
     + Nil : Tensor (cons 0 ds) a
     + Cons (Tensor ds a * Tensor (cons d ds) a) : Tensor (cons (succ d) ds) a
@@ -2600,7 +2615,7 @@ let tensor_size a s : Tensor s a -> Nat
 ;
 
 # a tensor of the given shape with every element `x`; the shape is read off the expected type
-let tensor_fill_s a : (s : Shape) -> a -> Tensor s a
+let tensor_fill_s a : (s : List Nat) -> a -> Tensor s a
     = @ ? List:Nil, x                  -> Tensor:Scalar x
         ? List:Cons (Nat:Zero * _), _      -> Tensor:Nil
         ? List:Cons (Nat:Succ d * ds), x   -> Tensor:Cons (tensor_fill_s ds x * tensor_fill_s (cons d ds) x)
@@ -2608,17 +2623,17 @@ let tensor_fill_s a : (s : Shape) -> a -> Tensor s a
 ;
 
 export tensor_fill
-let tensor_fill a : [s : Shape] -> a -> Tensor s a
+let tensor_fill a : [s : List Nat] -> a -> Tensor s a
     = @ x -> tensor_fill_s s x ;
 ;
 
 export zeros
-let zeros (a : Zero) : [s : Shape] -> Tensor s a
+let zeros (a : Zero) : [s : List Nat] -> Tensor s a
     = tensor_fill_s s zero
 ;
 
 export ones
-let ones (a : One) : [s : Shape] -> Tensor s a
+let ones (a : One) : [s : List Nat] -> Tensor s a
     = tensor_fill_s s one
 ;
 

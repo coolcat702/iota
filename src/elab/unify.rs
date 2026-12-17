@@ -713,6 +713,31 @@ impl Elab {
 		Ok(false)
 	}
 
+	/// `f` is stuck on an unsolved telescope (`Fn ?as b`, `FnA ?f ?as b`) and `k` more arguments
+	/// are about to be applied to it. When the types so far did not settle the arity (the
+	/// result type of the function being lifted or composed is free, as in `lift add x y`), the
+	/// arguments that follow do: take the telescope that makes the call a full application, one
+	/// argument type per argument. It is kept only if every constraint and class goal still
+	/// holds; otherwise nothing changes. Returns whether the telescope was solved.
+	pub(super) fn arity_from_args(&mut self, f: &V, k: usize) -> ER<bool> {
+		let Some((m, depth, data)) = self.blocking_arity_meta(f)? else {
+			return Ok(false);
+		};
+		if k == 0 || k > 32 || !self.meta_unsolved(m) {
+			return Ok(false);
+		}
+		let (mark, goals, postponed) = (self.mark(), self.goals.clone(), self.postponed.clone());
+		let sol = self.telescope_solution(&data, depth, k)?;
+		self.set_solution(m, sol);
+		if self.retry_postponed().is_ok() && self.solve_goals(false).is_ok() {
+			return Ok(true);
+		}
+		self.rollback(mark);
+		self.goals = goals;
+		self.postponed = postponed;
+		Ok(false)
+	}
+
 	fn rename_under(&mut self, pr: &mut PRen, c: &crate::dtt::nbe::Closure) -> ER<T> {
 		let x = var(pr.cod);
 		pr.ren.insert(pr.cod, pr.dom);

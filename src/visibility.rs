@@ -483,6 +483,10 @@ impl Checker {
 			for cn in &c.item.class_names {
 				self.check_name(&cn.item, CLASS_KINDS, cn.span);
 			}
+			// `(l : List Int)`: the names in a type written as the binder's annotation
+			if let Some(crate::parser::KindAst::Term(ann)) = &c.item.kind {
+				self.ty(&ann.0);
+			}
 		}
 	}
 
@@ -572,6 +576,8 @@ impl Checker {
 			Expr::Literal(Literal::Constructor(q)) => self.check_ref(&q.0, EXPR_KINDS, e.span),
 			Expr::Literal(_) | Expr::Hole => {}
 			Expr::Type(t) => self.ty(t),
+			// the name is the callee's parameter, not a reference from here
+			Expr::Named(_, v) => self.expr(v),
 			Expr::Fn(param, body) => {
 				self.locals.push(param.item.clone());
 				self.expr(body);

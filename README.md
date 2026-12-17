@@ -552,6 +552,22 @@ it matches: in `append`, matching `Cons` against a relevant `n` binds the hidden
 so the recursive call has its `n`. Only `Nat` successor patterns are recovered this way; an index
 the patterns do not determine from a relevant one is still an error (erase it with `[0 n : Nat]`).
 
+An implicit parameter can also be given by name, as `[name = e]` after the function it belongs to:
+
+```
+let f : Int -> Int -> Int = B [as = [Int, Int]] succ add;
+let g : Int -> Int = B [b = Int] [c = Int] [as = [Int]] succ succ;   # any order
+```
+
+`e` is checked against the parameter's type, so the arity of `B` (or `lift`) can be written out
+instead of being worked out from the arguments. Only the implicit parameters of a definition or
+a constructor can be named, by the names in its signature; an unknown or repeated name is an
+error that lists the ones there are. `[n = e]` is never a list: a list has no top-level `=`.
+
+When the arity of a variadic function is left to inference and the types alone fit several
+(`lift add x y` leaves the result type of `add` open), the arguments that follow decide: a call
+with two arguments after the function it lifts is a two-argument call.
+
 How implicit arguments are solved: by higher-order pattern unification (`?m x y =?= t` with
 distinct variables), with pruning of metavariables that mention variables out of scope,
 intersection for flex-flex problems (`?m x y =?= ?m y x`), first-order approximation against rigid

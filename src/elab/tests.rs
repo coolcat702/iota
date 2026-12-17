@@ -2284,3 +2284,93 @@ let bad : Nat -> Nat -> Nat = compn (Nat:mul 2) apply;\n"
 		);
 	});
 }
+
+const NAMED_COMPN: &str = "\
+let compn (as : Args) b c : (b -> c) -> Fn as b -> Fn as c\n\
+    = @ f, g -> go as f g ;\n\
+& go b c : (as : Args) -> (b -> c) -> Fn as b -> Fn as c\n\
+    = @\n\
+        ? Args:Nil,             f, g -> f g\n\
+        ? Args:Cons (a * rest), f, g -> @ x -> go rest f (g x) ;\n\
+    ;\n\
+;\n";
+
+#[test]
+fn implicit_arguments_can_be_passed_by_name() {
+	run(|| {
+		let two = "Args:Cons (Nat * Args:Cons (Nat * Args:Nil))";
+		ok(&format!(
+			"{ARGS_PRELUDE}{NAMED_COMPN}\
+let a : Nat -> Nat -> Nat = compn [as = {two}] (Nat:mul 2) Nat:add;\n\
+let b : Equal Nat (compn [as = {two}] (Nat:mul 2) Nat:add 1 2) 6 = Equal:Refl;\n\
+let c : Equal Nat (compn [b = Nat] [as = {two}] [c = Nat] (Nat:mul 2) Nat:add 1 2) 6 = Equal:Refl;\n\
+let d : Equal Nat (compn [as = Args:Nil] (Nat:mul 2) 5) 10 = Equal:Refl;\n"
+		));
+		// a name that is not an implicit parameter of the function says which ones are
+		fails(
+			&format!(
+				"{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat = compn [nope = Nat] (Nat:mul 2) 5;\n"
+			),
+			"no implicit parameter `nope`",
+		);
+		fails(
+			&format!(
+				"{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat = compn [nope = Nat] (Nat:mul 2) 5;\n"
+			),
+			"as, b, c",
+		);
+		// the same parameter twice
+		fails(
+			&format!(
+				"{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat = compn [as = Args:Nil] [as = Args:Nil] (Nat:mul 2) 5;\n"
+			),
+			"given twice",
+		);
+		// the value is checked against the parameter's type
+		fails(
+			&format!("{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat = compn [as = 5] (Nat:mul 2) 5;\n"),
+			"type mismatch",
+		);
+		// a wrong arity named by hand is still caught against the arguments
+		fails(
+			&format!(
+				"{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat -> Nat = compn [as = Args:Nil] (Nat:mul 2) Nat:add;\n"
+			),
+			"",
+		);
+		// only a definition takes implicit arguments by name
+		fails(
+			&format!("{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat = (@ f -> f 1 ;) [n = 2] (Nat:add 1);\n"),
+			"named",
+		);
+	});
+}
+
+#[test]
+fn a_list_is_not_mistaken_for_a_named_argument() {
+	run(|| {
+		ok(&format!(
+			"{ARGS_PRELUDE}{NAMED_COMPN}let l : Args = Args:Cons (Nat * Args:Nil);\n\
+let m : Equal Nat (compn (Nat:mul 2) (Nat:add 1) 1) 4 = Equal:Refl;\n"
+		));
+	});
+}
+
+#[test]
+fn the_arguments_that_follow_settle_an_open_arity() {
+	run(|| {
+		// `idn` leaves the result type open, so the types alone fit arities 0, 1 and 2; the two
+		// arguments that follow make it a call with two arguments
+		ok(&format!(
+			"{ARGS_PRELUDE}{COMPN}let idn : [t : Type] -> t -> t = @ x -> x ;;\n\
+let p : Equal Nat (compn idn Nat:add 1 2) 3 = Equal:Refl;\n\
+let q : Equal Nat (compn idn Nat:add 4 5) 9 = Equal:Refl;\n"
+		));
+		// with no arguments after, the old default (one argument) still holds
+		ok(&format!(
+			"{ARGS_PRELUDE}{COMPN}let idn : [t : Type] -> t -> t = @ x -> x ;;\n\
+let amb : Nat -> Nat -> Nat = compn idn Nat:add;\n\
+let p : Equal Nat (amb 1 2) 3 = Equal:Refl;\n"
+		));
+	});
+}

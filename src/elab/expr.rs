@@ -50,6 +50,8 @@ enum Node<'a> {
 	Sum(S<'a>, S<'a>),
 	Hole,
 	Match(MatchSrc<'a>),
+	/// `[name = e]`, an argument that names an implicit parameter
+	Named(&'a Spanned<String>, S<'a>),
 	Bad(&'static str),
 }
 
@@ -64,6 +66,7 @@ fn node(s: S<'_>) -> Node<'_> {
 			Expr::Product(a, b) => Node::Prod(S::E(a), S::E(b), false),
 			Expr::Hole => Node::Hole,
 			Expr::Type(t) => node(S::T(t)),
+			Expr::Named(n, v) => Node::Named(n, S::E(v)),
 		},
 		S::T(t) => match &t.item {
 			Type::Unit => Node::Name("Unit".into()),
@@ -223,6 +226,13 @@ impl Elab {
 				Ok((t, ty))
 			}
 			Node::Match(src) => self.elab_match_infer(cx, src, span),
+			Node::Named(n, _) => eerr(
+				span,
+				format!(
+					"`[{} = ..]` names an implicit parameter, so it must follow the function it is passed to",
+					n.item
+				),
+			),
 			Node::Bad(m) => eerr(span, m),
 		}
 	}
@@ -488,6 +498,144 @@ impl Elab {
 		Ok((t, ty))
 	}
 
+	/// the names of the leading binders of a signature
+	fn pi_names(t: &T) -> Vec<String> {
+		let mut names = Vec::new();
+		let mut t = t.clone();
+		while let Term::Pi(_, x, _, b) = &*t.clone() {
+			names.push(x.to_string());
+			t = b.clone();
+		}
+		names
+	}
+
+	/// The head of an application that passes implicit arguments by name: a definition or a
+	/// constructor, whose implicit binders are found in its signature by name.
+	fn infer_head_named(&mut self, cx: &Ctx, head: S, named: &[S]) -> ER<(T, V)> {
+		let span = head.span();
+		let Node::Name(n) = node(head) else {
+			return eerr(
+				span,
+				"implicit arguments can only be passed by name to a function that is named",
+			);
+		};
+		if self.local(cx, &n).is_some() {
+			return eerr(
+				span,
+				format!("`{n}` is a local variable: only definitions take implicit arguments by name"),
+			);
+		}
+		let Some(entry) = self.lookup(&n) else {
+			return Err(ElabError::new(format!("unbound name `{n}`")).at(span));
+		};
+		let (t, ty, binders, sig) = match entry {
+			GEntry::Def { kname, binders } => {
+				let def = self
+					.k
+					.globals
+					.get(&kname)
+					.cloned()
+					.ok_or_else(|| ElabError::new(format!("`{kname}` is not defined yet")))?;
+				let lv = self.fresh_levels(def.nlevels);
+				let ty = self.k.eval(&Env::new(lv.clone()), &def.ty)?;
+				(Rc::new(Term::Global(kname, lv)), ty, binders, def.ty.clone())
+			}
+			GEntry::Ctor { data, idx, binders } => {
+				let d = self
+					.k
+					.datas
+					.get(&data)
+					.cloned()
+					.ok_or_else(|| ElabError::new(format!("`{data}` is not defined yet")))?;
+				let lv = self.fresh_levels(d.nlevels);
+				let ty = self.k.eval(&Env::new(lv.clone()), &d.ctors[idx].ty)?;
+				(Rc::new(Term::Con(data, idx, lv)), ty, binders, d.ctors[idx].ty.clone())
+			}
+			_ => {
+				return eerr(
+					span,
+					format!("`{n}` has no implicit parameters to pass by name"),
+				);
+			}
+		};
+		let names = Self::pi_names(&sig);
+		self.insert_implicits_named(cx, t, ty, &binders, &names, named, &n, span)
+	}
+
+	/// `insert_implicits`, except that an implicit binder named in `named` is given that
+	/// argument (checked against the binder's type) instead of a metavariable.
+	#[allow(clippy::too_many_arguments)]
+	fn insert_implicits_named(
+		&mut self,
+		cx: &Ctx,
+		mut t: T,
+		mut ty: V,
+		binders: &[Binder],
+		names: &[String],
+		named: &[S],
+		fname: &str,
+		span: Span,
+	) -> ER<(T, V)> {
+		let mut pending: Vec<(&Spanned<String>, S)> = named
+			.iter()
+			.filter_map(|a| match node(*a) {
+				Node::Named(n, v) => Some((n, v)),
+				_ => None,
+			})
+			.collect();
+		for (i, b) in binders.iter().enumerate() {
+			if *b == Binder::Explicit {
+				break;
+			}
+			let f = self.whnf(&ty)?;
+			let Value::Pi(_, dom, c) = &*f else { break };
+			let given = match (b, names.get(i)) {
+				(Binder::Implicit, Some(nm)) => pending.iter().position(|(n, _)| n.item == *nm),
+				_ => None,
+			};
+			if let Some(pos) = given {
+				let (_, v) = pending.remove(pos);
+				let at = self.check(cx, v, dom)?;
+				let av = self.k.eval(&cx.env, &at)?;
+				t = Rc::new(Term::App(t, at));
+				ty = self.k.inst(c, av)?;
+				continue;
+			}
+			let (mt, mv) = self.fresh_meta(cx);
+			if *b == Binder::Implicit && Self::is_kind_value(dom) {
+				if let Value::Neutral(Head::Meta(m), _) = &*mv {
+					self.type_metas.insert(*m);
+				}
+			}
+			if *b == Binder::Instance {
+				self.new_goal(cx, &mv, dom);
+			}
+			t = Rc::new(Term::App(t, mt));
+			ty = self.k.inst(c, mv)?;
+		}
+		if let Some((n, v)) = pending.first() {
+			let avail: Vec<&str> = binders
+				.iter()
+				.zip(names)
+				.take_while(|(b, _)| **b != Binder::Explicit)
+				.filter(|(b, nm)| **b == Binder::Implicit && !nm.starts_with('§'))
+				.map(|(_, nm)| nm.as_str())
+				.collect();
+			let _ = span;
+			return Err(ElabError::new(format!(
+				"`{fname}` has no implicit parameter `{}` (or it is given twice)",
+				n.item
+			))
+			.at(v.span())
+			.help(if avail.is_empty() {
+				format!("`{fname}` has no implicit parameters")
+			} else {
+				format!("its implicit parameters are: {}", avail.join(", "))
+			}));
+		}
+		Ok((t, ty))
+	}
+
 	fn collect_app<'a>(&self, mut s: S<'a>) -> (S<'a>, Vec<S<'a>>) {
 		let mut args = Vec::new();
 		while let Node::App(f, a) = node(s) {
@@ -501,6 +649,10 @@ impl Elab {
 	fn elab_app(&mut self, cx: &Ctx, s: S, expected: Option<&V>) -> ER<(T, V)> {
 		let span = s.span();
 		let (head, args) = self.collect_app(s);
+		// `f [n = 2] x`: the named implicit arguments belong to `f`, wherever they stand
+		let (named, args): (Vec<S>, Vec<S>) = args
+			.into_iter()
+			.partition(|a| matches!(node(*a), Node::Named(..)));
 
 		// `Type n`
 		if let Node::Name(n) = node(head) {
@@ -527,7 +679,11 @@ impl Elab {
 			}
 		}
 
-		let (mut ft, mut fty) = self.infer(cx, head)?;
+		let (mut ft, mut fty) = if named.is_empty() {
+			self.infer(cx, head)?
+		} else {
+			self.infer_head_named(cx, head, &named)?
+		};
 
 		// propagate the expected type into the result type, so the arguments see it
 		if let Some(exp) = expected {
@@ -552,7 +708,8 @@ impl Elab {
 			}
 		}
 
-		for arg in args {
+		let nargs = args.len();
+		for (i, arg) in args.into_iter().enumerate() {
 			let mut f = self.whnf(&fty)?;
 			// `compn f g x`: the type of `compn f g` is `Fn ?as b`, stuck until the
 			// arity is known, and the arguments so far may already determine it
@@ -564,6 +721,15 @@ impl Elab {
 					self.retry_postponed().map_err(|e| e.at(span))?;
 				}
 				f = self.whnf(&fty)?;
+				// still open (`lift add x y`: `Fn ?as ?b` fits any number of arguments of
+				// `add`): the arguments that follow are the arity
+				if !matches!(&*f, Value::Pi(..) | Value::Neutral(Head::Meta(_), _))
+					&& self
+						.arity_from_args(&f, nargs - i)
+						.map_err(|e| e.at(span))?
+				{
+					f = self.whnf(&fty)?;
+				}
 			}
 			let (dom, cl) = match &*f {
 				Value::Pi(_, dom, cl) => (dom.clone(), cl.clone()),

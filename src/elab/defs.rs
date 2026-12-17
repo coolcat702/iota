@@ -116,6 +116,8 @@ fn kind_is_type_like(k: &KindAst) -> bool {
 		KindAst::Type => true,
 		KindAst::Data(_) => false,
 		KindAst::Arrow(_, b) => kind_is_type_like(b),
+		// `(l : List Int)`: a value, whatever the type is
+		KindAst::Term(_) => false,
 	}
 }
 
@@ -185,6 +187,7 @@ fn free_names_expr(e: &Spanned<Expr>, bound: &mut Vec<String>, out: &mut Vec<Str
 			bound.pop();
 		}
 		Expr::Type(t) => free_names_ty(t, bound, out),
+		Expr::Named(_, v) => free_names_expr(v, bound, out),
 		_ => {}
 	}
 }
@@ -263,6 +266,7 @@ fn expr_refs(e: &Spanned<Expr>, bound: &mut Vec<String>, out: &mut Vec<String>) 
 				bound.truncate(mark);
 			}
 		}
+		Expr::Named(_, v) => expr_refs(v, bound, out),
 		Expr::Type(_) | Expr::Hole | Expr::Literal(_) => {}
 	}
 }
@@ -433,7 +437,7 @@ impl Elab {
 	}
 
 	/// a kind written out: its term, and the value that is the binder's type
-	fn kind_type(&mut self, k: &KindAst, span: Span) -> ER<(T, V)> {
+	fn kind_type(&mut self, cx: &Ctx, k: &KindAst, span: Span) -> ER<(T, V)> {
 		match k {
 			KindAst::Type => {
 				let l = self.fresh_level();
@@ -442,9 +446,16 @@ impl Elab {
 				Ok((t, v))
 			}
 			KindAst::Data(n) => self.data_kind(n, span),
+			// `(l : List Int)`, `(xs : Vec n a)`: elaborated where the binder stands, so it may
+			// use the binders before it
+			KindAst::Term(ann) => {
+				let (t, _) = self.infer_sort(cx, S::T(&ann.0))?;
+				let v = self.k.eval(&cx.env, &t)?;
+				Ok((t, v))
+			}
 			KindAst::Arrow(a, b) => {
-				let (ta, _) = self.kind_type(a, span)?;
-				let (tb, _) = self.kind_type(b, span)?;
+				let (ta, _) = self.kind_type(cx, a, span)?;
+				let (tb, _) = self.kind_type(cx, b, span)?;
 				let t = Rc::new(Term::Pi(Qty::Many, "_".into(), ta, tb));
 				let v = self.eval_closed(&t)?;
 				Ok((t, v))
@@ -562,7 +573,7 @@ impl Elab {
 				);
 			}
 			let (dom_t, dom_v, q) = if let Some(k) = &c.kind {
-				let (t, v) = self.kind_type(k, span)?;
+				let (t, v) = self.kind_type(&cx, k, span)?;
 				(
 					t,
 					v,
@@ -1255,7 +1266,7 @@ impl Elab {
 		let mut infos = Vec::new();
 		for (i, p) in params.iter().enumerate() {
 			let (dt, dv) = match header.param_kinds.get(i).cloned().flatten() {
-				Some(k) => self.kind_type(&k, p.span)?,
+				Some(k) => self.kind_type(&cx, &k, p.span)?,
 				None => self.fresh_kind_in(&cx, &mut kinds),
 			};
 			cx = cx.bind(&p.item, dv, Qty::Many);
@@ -1309,7 +1320,7 @@ impl Elab {
 		let mut cx0 = Ctx::new(vec![]);
 		for (i, p) in params.iter().enumerate() {
 			let (dt, dv) = match header.param_kinds.get(i).cloned().flatten() {
-				Some(k) => self.kind_type(&k, p.span)?,
+				Some(k) => self.kind_type(&cx0, &k, p.span)?,
 				None => self.fresh_kind_in(&cx0, &mut kinds),
 			};
 			cx0 = cx0.bind(&p.item, dv, Qty::Many);
@@ -1417,11 +1428,13 @@ impl Elab {
 		let mut kinds = Vec::new();
 		let mut kind_t = Vec::new();
 		let mut kind_v = Vec::new();
+		let mut kcx = Ctx::new(vec![]);
 		for i in 0..m {
 			let (t, v) = match header.param_kinds.get(i).cloned().flatten() {
-				Some(k) => self.kind_type(&k, span)?,
+				Some(k) => self.kind_type(&kcx, &k, span)?,
 				None => self.fresh_kind(&mut kinds),
 			};
+			kcx = kcx.bind(&names[i], v.clone(), Qty::Many);
 			kind_t.push(t);
 			kind_v.push(v);
 		}

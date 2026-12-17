@@ -380,6 +380,10 @@ pub enum Expr {
 	Hole,
 	/// A type in term position: `Int -> Int`, `(n : Nat) -> Vec n a`, `A + B`. Types are terms.
 	Type(Box<Spanned<Type>>),
+	/// `[name = e]` as an argument: passes the implicit parameter `name` of the function it is
+	/// applied to, instead of leaving it to unification. Only the parser makes one, and only in
+	/// an argument position (`B [as = [Int, Int]] id add`).
+	Named(Spanned<String>, Box<Spanned<Expr>>),
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -420,13 +424,30 @@ pub enum Quantity {
 	Omega,
 }
 
-/// A kind as written in source: `Type`, a promoted data type, or `K1 -> K2`.
+/// A kind as written in source: `Type`, a promoted data type, `K1 -> K2`, or any other type
+/// (`(l : List Int)`, `(xs : Vec n a)`), which is then the binder's type as it stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum KindAst {
 	Type,
 	Data(String),
 	Arrow(Box<KindAst>, Box<KindAst>),
+	/// a type that is not just a kind or a class name. It may mention the binders before it.
+	Term(TypeAnn),
 }
+
+/// A full type written as a binder's annotation. Wrapped so that `KindAst` keeps its `Eq`
+/// (`Type` has none): two annotations are equal when they were parsed from the same text.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct TypeAnn(pub Box<Spanned<Type>>);
+
+impl PartialEq for TypeAnn {
+	fn eq(&self, other: &Self) -> bool {
+		format!("{:?}", self.0) == format!("{:?}", other.0)
+	}
+}
+
+impl Eq for TypeAnn {}
 
 /// The parts of a `type` declaration header that the old grammar had no room for:
 /// `type Vec (n : Nat) a : Type = ...`. Parallel to the declaration's parameter list.
@@ -1188,8 +1209,10 @@ impl Parser {
 
 		self.eat(registry, &Token::Colon)?;
 
-		// `(f : Type -> Type)`, `(f : (Type -> Type) -> Type)`, `(a : Type)`: a kind
-		if self.starts_explicit_kind() {
+		// `(f : Type -> Type)`, `(a : Type)`: a kind. `(l : List Int)`, `(xs : Vec n a)`: any other
+		// type, which is the binder's type as written. Only `(x : C)` and `(x : C, D)` are
+		// classes (or a promoted data type, which the kind checker tells apart).
+		if !self.class_list_ahead() {
 			let kind = self.parse_kind(registry)?;
 			self.eat(registry, &Token::RParen)?;
 			return Some(Spanned {
@@ -1297,11 +1320,64 @@ impl Parser {
 		matches!(tok(i), Some(Token::Ident(n)) if n == "Type")
 	}
 
-	fn starts_explicit_kind(&self) -> bool {
-		match self.peek().map(|t| &t.item) {
-			Some(Token::LParen) => true,
-			Some(Token::Ident(n)) => n == "Type" || self.nth_is(1, &Token::Arrow),
-			_ => false,
+	/// At a binder's annotation: is it `C` or `C, D, ...` followed by the closing `)`, names
+	/// that are classes or a promoted data type? `Type` is a kind, not a class.
+	fn class_list_ahead(&self) -> bool {
+		let mut i = 0;
+		loop {
+			match self.peek_at(i).map(|t| &t.item) {
+				Some(Token::Ident(n)) if n != "Type" => {}
+				_ => return false,
+			}
+			// `Nat:Succ` is a qualified name written without spaces, so a type
+			if self.nth_is(i + 1, &Token::Colon) {
+				return false;
+			}
+			match self.peek_at(i + 1).map(|t| &t.item) {
+				Some(Token::RParen) => return true,
+				Some(Token::Comma) => i += 2,
+				_ => return false,
+			}
+		}
+	}
+
+	/// Does a kind (up to the `)` / `]` / `=` / `;` that ends it) consist only of `Type`, names
+	/// and `->`, with parentheses just for grouping? `Nat -> Type` and `(Type -> Type) -> Type`
+	/// do; `List Int` and `Vec n a -> Type` have an application in them, so they are types.
+	fn plain_kind_ahead(&self) -> bool {
+		let mut depth = 0usize;
+		let mut after_name = false;
+		let mut i = 0;
+		loop {
+			match self.peek_at(i).map(|t| &t.item) {
+				Some(Token::Ident(_)) => {
+					if after_name {
+						return false;
+					}
+					after_name = true;
+				}
+				Some(Token::Arrow) => after_name = false,
+				Some(Token::LParen) => {
+					if after_name {
+						return false;
+					}
+					depth += 1;
+				}
+				Some(Token::RParen) => {
+					if depth == 0 {
+						return true;
+					}
+					depth -= 1;
+					after_name = true;
+				}
+				Some(Token::RBracket | Token::Comma | Token::Eq | Token::Semi) | None
+					if depth == 0 =>
+				{
+					return true;
+				}
+				_ => return false,
+			}
+			i += 1;
 		}
 	}
 
@@ -1332,6 +1408,10 @@ impl Parser {
 	}
 
 	fn parse_kind(&mut self, registry: &mut SourceRegistry) -> Option<KindAst> {
+		if !self.plain_kind_ahead() {
+			let t = self.parse_type(registry)?;
+			return Some(KindAst::Term(TypeAnn(Box::new(t))));
+		}
 		let tok = self.peek()?.clone();
 		let left = match tok.item {
 			Token::Ident(n) => {
@@ -1383,13 +1463,38 @@ impl Parser {
 			)
 		) {
 			let func = Box::new(expr.clone());
-			let arg = self.parse_atom(registry)?;
+			let arg = if self.named_arg_ahead() {
+				self.parse_named_arg(registry)?
+			} else {
+				self.parse_atom(registry)?
+			};
 			expr = Spanned {
 				span: Span::new(self.source_id, expr.span.start, arg.span.end),
 				item: Expr::App(func, Box::new(arg)),
 			};
 		}
 		Some(expr)
+	}
+
+	/// At `[name = ...`: a named implicit argument, not a list. A list never has a top-level `=`,
+	/// so the two cannot be confused.
+	fn named_arg_ahead(&self) -> bool {
+		self.next_is(&Token::LBracket)
+			&& matches!(self.peek_at(1).map(|t| &t.item), Some(Token::Ident(_)))
+			&& self.nth_is(2, &Token::Eq)
+	}
+
+	/// `[name = expr]`
+	fn parse_named_arg(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Expr>> {
+		let start = self.eat(registry, &Token::LBracket)?.start;
+		let name = self.parse_ident(registry)?;
+		self.eat(registry, &Token::Eq)?;
+		let value = self.parse_expr(registry)?;
+		let end = self.eat(registry, &Token::RBracket)?.end;
+		Some(Spanned {
+			item: Expr::Named(name, Box::new(value)),
+			span: Span::new(self.source_id, start, end),
+		})
 	}
 
 	// Does the next token begin an operand of `op`? Atoms do. `*` also takes a `~` expression
@@ -2285,7 +2390,16 @@ impl Parser {
 		let mut typ = self.parse_type_atom(registry)?;
 
 		while self.starts_type_atom() && !self.dep_binder_ahead() {
-			let arg = self.parse_type_atom(registry)?;
+			// `f [n = 2]` in a type (`Equal T (lift [as = [A]] g x) y`): a named implicit argument
+			let arg = if self.named_arg_ahead() {
+				let e = self.parse_named_arg(registry)?;
+				Spanned {
+					span: e.span,
+					item: Type::Term(Box::new(e)),
+				}
+			} else {
+				self.parse_type_atom(registry)?
+			};
 			typ = Spanned {
 				span: Span::new(self.source_id, typ.span.start, arg.span.end),
 				item: Type::App(Box::new(typ), Box::new(arg)),
@@ -2964,6 +3078,81 @@ mod unified_grammar {
 		assert!(parses(
 			"module T |=\nlet f\n    : (Maybe Int + Int) -> Int\n    = @ ? (Maybe:Nil +) -> 0 ? (+ Maybe:Nil) -> 1 ? (Maybe:Val y +) -> y ? (+ Maybe:Val z) -> z\n    ;\n;\n"
 		));
+	}
+
+	// ---- binder annotations and named implicit arguments ----
+
+	/// the annotation of the first header binder of `let f <binder> ... = _;`
+	fn first_binder(header: &str) -> Constraint {
+		binding(&format!("let f {header} : Int = _;")).constraints[0]
+			.item
+			.clone()
+	}
+
+	#[test]
+	fn a_binder_annotation_may_be_any_type() {
+		// a class, a promoted data type and a kind are what they were
+		let c = first_binder("(m : Monad)");
+		assert!(c.kind.is_none() && c.class_names.len() == 1);
+		let c = first_binder("(a : Eq, Ord)");
+		assert!(c.kind.is_none() && c.class_names.len() == 2);
+		assert_eq!(
+			first_binder("(a : Type)").kind,
+			Some(KindAst::Type),
+		);
+		assert!(matches!(
+			first_binder("(f : Type -> Type)").kind,
+			Some(KindAst::Arrow(..))
+		));
+		assert!(matches!(
+			first_binder("(f : (Type -> Type) -> Type)").kind,
+			Some(KindAst::Arrow(..))
+		));
+		// anything with an application in it is a type of its own
+		for src in [
+			"(l : List Int)",
+			"(xs : Vec n a)",
+			"(p : (Int * Int))",
+			"(g : Int -> List Int)",
+			"(h : List (List Int) -> Nat)",
+		] {
+			let c = first_binder(src);
+			assert!(
+				matches!(c.kind, Some(KindAst::Term(_))) && c.class_names.is_empty(),
+				"{src}"
+			);
+		}
+		// as an implicit binder in a signature too
+		assert!(parses(
+			"module T |=\nlet f : [xs : List Int] -> Int = _;\n;\n"
+		));
+		assert!(!parses("module T |=\nlet f (l : List Int : Int = _;\n;\n"));
+	}
+
+	#[test]
+	fn a_named_argument_is_not_a_list() {
+		// `[n = 2]` names a parameter; `[n, 2]` and `[2]` are still lists
+		let Expr::App(f, arg) = val("g [n = 2]") else {
+			panic!("not an application")
+		};
+		assert!(matches!(f.item, Expr::Qualified(_)));
+		assert!(matches!(&arg.item, Expr::Named(n, _) if n.item == "n"));
+		let Expr::App(_, arg) = val("g [n, 2]") else {
+			panic!("not an application")
+		};
+		assert!(!matches!(arg.item, Expr::Named(..)));
+		// several, between explicit arguments, with a full expression as the value
+		let Expr::App(_, last) = val("B [as = [Int, Int]] [b = Int] id add") else {
+			panic!("not an application")
+		};
+		assert!(matches!(last.item, Expr::Qualified(_)));
+		// in a type, as the argument of an application
+		assert!(parses(
+			"module T |=\nlet x : Equal Nat (f [n = 2] 1) 3 = Equal:Refl;\n;\n"
+		));
+		// not a parameter list: a name and `=` must both be there
+		assert!(!parses("module T |=\nlet x : Int = g [n = ];\n;\n"));
+		assert!(!parses("module T |=\nlet x : Int = g [n = 2;\n;\n"));
 	}
 
 	// ---- what must still be rejected ----
