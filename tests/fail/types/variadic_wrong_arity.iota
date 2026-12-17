@@ -1,0 +1,5 @@
+# `add` takes two arguments, so `n = 3` cannot be right
+# error: applied to too many arguments
+module Main |=
+
+let main : IO Unit = println (B [n = 3] (mul 2) add 3 4);

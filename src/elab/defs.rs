@@ -390,12 +390,13 @@ impl Elab {
 		}
 		// a composition: look at the whole spine, once its arguments are solved
 		if let Term::Global(name, _) = &*head {
-			if matches!(&**name, "B" | "comp") && args.len() >= 3 {
+			if matches!(&**name, "B" | "comp") && args.len() >= 4 {
 				let mut zargs = Vec::new();
 				for a in &args {
 					zargs.push(self.zonk_rec(a, ar, depth)?);
 				}
-				if let Some(r) = unroll_compose(&zargs, &fc) {
+				// `B n as b c f g`: the arity `n` only exists to be given by name
+				if let Some(r) = unroll_compose(&zargs[1..], &fc) {
 					return Ok(r);
 				}
 				return Ok(zargs
@@ -505,6 +506,7 @@ impl Elab {
 			}
 		}
 		self.retry_postponed().map_err(|e| e.at(span))?;
+		self.tie_solved_telescopes().map_err(|e| e.at(span))?;
 		// nothing more will be learned: an arity that the types leave open is one argument
 		while !self.postponed.is_empty()
 			&& self.narrow_postponed(true, 0).map_err(|e| e.at(span))?
@@ -512,6 +514,7 @@ impl Elab {
 			self.retry_postponed().map_err(|e| e.at(span))?;
 			self.solve_goals(false).map_err(|e| e.at(span))?;
 		}
+		self.tie_solved_telescopes().map_err(|e| e.at(span))?;
 		if let Some(p) = self.postponed.first() {
 			let (a, b) = (
 				self.k.show(p.depth, &p.a, &[]),

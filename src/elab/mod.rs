@@ -216,6 +216,9 @@ pub struct Elab {
 	/// metavariables standing for an implicit type argument: one left unsolved (a type
 	/// that nothing constrains, like the result of a function that never returns) is `Unit`
 	pub type_metas: std::collections::HashSet<usize>,
+	/// the declared type of an implicit argument's metavariable, when it was inserted at a
+	/// reference to a definition: the arity narrowing reads the length index off it (`Vec ?n Type`)
+	pub meta_decl: std::collections::HashMap<usize, (V, usize)>,
 	pub cur_span: Option<Span>,
 	/// pattern variables visible to a right-hand side: name -> context level
 	pub aliases: Vec<(String, usize)>,
@@ -271,6 +274,7 @@ impl Elab {
 			mono_levels: false,
 			local_defs: Vec::new(),
 			type_metas: Default::default(),
+			meta_decl: Default::default(),
 			solving_final: false,
 			import_aliases: Default::default(),
 			clause_families: Default::default(),

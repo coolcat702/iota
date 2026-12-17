@@ -555,22 +555,37 @@ impl Elab {
 		}
 	}
 
-	/// Is `data` a telescope of argument types? That is the shape of the `Args` that `Fn`
-	/// recurses on, whatever it is called or however it is written: a list of types, either
-	/// its own type, `Nil + Cons (Type * Self)`, or a list type with one parameter,
-	/// `List a = Nil + Cons (a * List a)`, standing for `List Type`.
+	/// Is `data` a telescope of argument types? That is the shape of the arguments `Fn`
+	/// recurses on, whatever it is called or however it is written: a list of types, either its
+	/// own type, `Nil + Cons (Type * Self)`, or a list type with one parameter,
+	/// `List a = Nil + Cons (a * List a)` or `Vec n a = Nil + Cons (a * Vec n a)`, standing for
+	/// a list of `Type`s. A list type may be indexed by its length, a `Nat`, which `Cons` then
+	/// binds as an erased field: `Vec (n + 1) a`.
 	fn is_telescope(&self, data: &Name) -> bool {
 		let Some(d) = self.k.datas.get(data) else {
 			return false;
 		};
-		if d.ctors.len() != 2 || d.ctors[0].nfields != 0 || d.ctors[1].nfields != 1 || d.nparams() > 1 {
+		let nindices = d.mask.iter().filter(|p| !**p).count();
+		if d.ctors.len() != 2 || d.ctors[0].nfields != 0 || d.nparams() > 1 || nindices > 1 {
 			return false;
 		}
-		// `Cons : [a : Type] -> (x : A * Self) -> Self`: step over the parameter binders
-		let mut ty: &Term = &d.ctors[1].ty;
-		for _ in 0..d.nparams() {
+		let cons = &d.ctors[1];
+		// the field is the pair; the others are the length, erased
+		if cons.nfields < 1 || cons.nfields > 1 + nindices {
+			return false;
+		}
+		let erased = cons.nfields - 1;
+		// `Cons : [a : Type] -> [n : Nat] -> (x : A * Self) -> Self`: step over the binders
+		let mut ty: &Term = &cons.ty;
+		for _ in 0..cons.nparams {
 			match ty {
 				Term::Pi(_, _, _, c) => ty = c,
+				_ => return false,
+			}
+		}
+		for _ in 0..erased {
+			match ty {
+				Term::Pi(Qty::Zero, _, dom, c) if matches!(&**dom, Term::Data(n, _) if &**n == "Nat") => ty = c,
 				_ => return false,
 			}
 		}
@@ -583,7 +598,7 @@ impl Elab {
 		// the element is `Type`, or the data's one parameter
 		let elem_ok = match &**elem {
 			Term::Type(_) => true,
-			Term::Var(0) => d.nparams() == 1,
+			Term::Var(i) => d.nparams() == 1 && *i == erased,
 			_ => false,
 		};
 		// and the rest of the list is the same data type
@@ -625,17 +640,23 @@ impl Elab {
 	fn telescope_solution(&mut self, data: &Name, d: usize, k: usize) -> ER<V> {
 		// the types in the telescope are small: `Type 0`
 		// (and a list of `Type`s lives one universe up)
-		let up = if self.k.datas.get(data).is_some_and(|d| d.nparams() > 0) { 1 } else { 0 };
-		let lv = vec![Level::konst(up); self.k.datas.get(data).map_or(0, |d| d.nlevels as usize)];
+		let decl = self.k.datas.get(data);
+		let nparams = decl.map_or(0, |d| d.nparams());
+		let erased = decl.map_or(0, |d| d.ctors[1].nfields.saturating_sub(1));
+		let up = if nparams > 0 { 1 } else { 0 };
+		let lv = vec![Level::konst(up); decl.map_or(0, |d| d.nlevels as usize)];
 		// a list type with a parameter (`List a`) takes it first: here the element type, `Type`
-		let nparams = self.k.datas.get(data).map_or(0, |d| d.nparams());
 		let params: Vec<T> = (0..nparams).map(|_| Rc::new(Term::Type(Level::zero()))).collect();
 		let nil: T = Rc::new(Term::Con(data.clone(), 0, lv.clone()));
 		let mut t: T = Term::app(nil, params.clone());
-		for _ in 0..k {
+		for i in 0..k {
 			let ty = self.fresh_meta_at(d);
 			let cons: T = Rc::new(Term::Con(data.clone(), 1, lv.clone()));
 			let mut args = params.clone();
+			if erased == 1 {
+				// the length of the rest of the list
+				args.push(Rc::new(Term::Lit(Lit::Nat(BigUint::from(i)))));
+			}
 			args.push(Rc::new(Term::Pair(ty, t)));
 			t = Term::app(cons, args);
 		}
@@ -643,6 +664,87 @@ impl Elab {
 			t = Rc::new(Term::Lam(Qty::Many, "x".into(), t));
 		}
 		Ok(self.k.eval(&Env::new(vec![]), &t)?)
+	}
+
+	/// A telescope of `k` types was chosen for the metavariable `m`: if it was declared as an
+	/// indexed list, `as : Vec n Type`, its length index is `k`. This keeps `B [n = 2] f g` to
+	/// two arguments, and solves an `n` that was left out. False if the index says otherwise.
+	fn tie_index(&mut self, m: usize, data: &Name, depth: usize, k: usize) -> ER<bool> {
+		let Some((decl, _)) = self.meta_decl.get(&m).cloned() else {
+			return Ok(true);
+		};
+		let decl = self.k.force(&decl)?;
+		let Value::Data(name, _, args) = &*decl else {
+			return Ok(true);
+		};
+		if name != data {
+			return Ok(true);
+		}
+		let mask = self.k.datas.get(data).map(|d| d.mask.clone()).unwrap_or_default();
+		for (i, is_param) in mask.iter().enumerate() {
+			if !*is_param {
+				if let Some(a) = args.get(i) {
+					if self.unify(depth, a, &lit_nat(BigUint::from(k))).is_err() {
+						return Ok(false);
+					}
+				}
+			}
+		}
+		Ok(true)
+	}
+
+	/// The length of a telescope that is written out, `Cons (a * Cons (b * Nil))`.
+	fn telescope_len(&mut self, v: &V) -> ER<Option<usize>> {
+		let v = self.k.force(v)?;
+		let Value::Con(_, i, _, args) = &*v else {
+			return Ok(None);
+		};
+		if *i == 0 {
+			return Ok(Some(0));
+		}
+		let Some(last) = args.last() else {
+			return Ok(None);
+		};
+		let last = self.k.force(last)?;
+		let Value::Pair(_, rest) = &*last else {
+			return Ok(None);
+		};
+		Ok(self.telescope_len(rest)?.map(|n| n + 1))
+	}
+
+	/// A telescope that unification solved (`?as1 := ?as2`, narrowed later through `?as2`) never
+	/// went through `narrow_postponed`, so its declared length index (`Vec ?n Type`) is still
+	/// open. Now that it is written out, the index is its length.
+	pub fn tie_solved_telescopes(&mut self) -> ER<()> {
+		let metas: Vec<(usize, V, usize)> = self
+			.meta_decl
+			.iter()
+			.map(|(m, (v, d))| (*m, v.clone(), *d))
+			.collect();
+		for (m, decl, depth) in metas {
+			if self.meta_unsolved(m) {
+				continue;
+			}
+			let f = self.k.force(&decl)?;
+			let Value::Data(name, _, _) = &*f else {
+				continue;
+			};
+			if !self.is_telescope(name) {
+				continue;
+			}
+			let name = name.clone();
+			// the solution is `\x1..xd. Cons ..`: step under the lambdas
+			let mut sol = self.k.force(&Rc::new(Value::Neutral(Head::Meta(m), vec![])))?;
+			for l in 0..depth {
+				let Value::Lam(_, c) = &*sol else { break };
+				let c = c.clone();
+				sol = self.k.inst(&c, var(l))?;
+			}
+			if let Some(k) = self.telescope_len(&sol)? {
+				self.tie_index(m, &name, depth, k)?;
+			}
+		}
+		Ok(())
 	}
 
 	/// Narrowing for postponed constraints that wait on a telescope of argument types (the
@@ -684,7 +786,9 @@ impl Elab {
 				self.set_solution(m, sol);
 				// the candidate must also leave the class goals satisfiable: an argument type
 				// that the types alone allow but no instance does (`Add (a -> b)`) is no fit
-				let held = self.unify(p.depth, &p.a, &p.b).is_ok() && self.solve_goals(false).is_ok();
+				let held = self.tie_index(m, &data, p.depth, k)?
+					&& self.unify(p.depth, &p.a, &p.b).is_ok()
+					&& self.solve_goals(false).is_ok();
 				if held {
 					if self.postponed.is_empty() {
 						fits.push(k);
@@ -707,6 +811,7 @@ impl Elab {
 			if let Some(k) = pick {
 				let sol = self.telescope_solution(&data, depth, k)?;
 				self.set_solution(m, sol);
+				self.tie_index(m, &data, p.depth, k)?;
 				return Ok(true);
 			}
 		}
@@ -729,7 +834,10 @@ impl Elab {
 		let (mark, goals, postponed) = (self.mark(), self.goals.clone(), self.postponed.clone());
 		let sol = self.telescope_solution(&data, depth, k)?;
 		self.set_solution(m, sol);
-		if self.retry_postponed().is_ok() && self.solve_goals(false).is_ok() {
+		if self.tie_index(m, &data, depth, k)?
+			&& self.retry_postponed().is_ok()
+			&& self.solve_goals(false).is_ok()
+		{
 			return Ok(true);
 		}
 		self.rollback(mark);

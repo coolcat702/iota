@@ -483,6 +483,9 @@ impl Elab {
 			let f = self.whnf(&ty)?;
 			let Value::Pi(_, dom, c) = &*f else { break };
 			let (mt, mv) = self.fresh_meta(cx);
+			if let Value::Neutral(Head::Meta(m), _) = &*mv {
+				self.meta_decl.insert(*m, (dom.clone(), cx.depth()));
+			}
 			if *b == Binder::Implicit && Self::is_kind_value(dom) {
 				if let Value::Neutral(Head::Meta(m), _) = &*mv {
 					self.type_metas.insert(*m);
@@ -602,6 +605,9 @@ impl Elab {
 				continue;
 			}
 			let (mt, mv) = self.fresh_meta(cx);
+			if let Value::Neutral(Head::Meta(m), _) = &*mv {
+				self.meta_decl.insert(*m, (dom.clone(), cx.depth()));
+			}
 			if *b == Binder::Implicit && Self::is_kind_value(dom) {
 				if let Value::Neutral(Head::Meta(m), _) = &*mv {
 					self.type_metas.insert(*m);

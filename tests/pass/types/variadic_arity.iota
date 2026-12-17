@@ -1,0 +1,18 @@
+# the arity of a variadic function is the length `n` of its `as : Vec n Type`, and can be given
+# by name; left out, it is inferred
+# out: 14
+# out: 14
+# out: -10
+# out: 42
+# out: 3
+# out: 3
+module Main |=
+
+let main : IO Unit =
+    println ((mul 2 ~ add) 3 4)
+    > then (println (B [n = 2] (mul 2) add 3 4))
+    > then (println (B [n = 1] (mul 2) neg 5))
+    > then (println (B [n = 0] (mul 2) 21))
+    > then (println (B [n = 2] id add 1 2))
+    > then (println ((id ~ add) 1 2))
+;

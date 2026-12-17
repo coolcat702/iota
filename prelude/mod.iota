@@ -143,25 +143,34 @@ let over a b c : (b -> b -> c) -> (a -> b) -> a -> a -> c
 # types leave several arities open, as in `id ~ add`, one argument is used, which is what `~`
 # always meant before it was variadic.
 
+# `Vec n a` is a list of exactly `n` elements (more below, with `Matrix` and `Tensor`). The
+# argument types of a variadic function are a `Vec n Type`, so the arity `n` is in the type and
+# can be given by name: `B [n = 2] f g`.
+export Vec
+let Vec (n : Nat) a : Type
+    = Nil : Vec 0 a
+    + Cons (a * Vec n a) : Vec (Nat:Succ n) a
+;
+
 # `Fn [a1, ..., an] b` is `a1 -> ... -> an -> b`.
 export Fn
-let Fn : List Type -> Type -> Type
-    = @ ? List:Nil,             b -> b
-        ? List:Cons (a * rest), b -> a -> Fn rest b
+let Fn n : Vec n Type -> Type -> Type
+    = @ ? Vec:Nil,              b -> b
+        ? Vec:Cons (a * rest),  b -> a -> Fn rest b
     ;
 ;
 
 export B
-let B (as : List Type) b c : (b -> c) -> Fn as b -> Fn as c
+let B (n : Nat) (as : Vec n Type) b c : (b -> c) -> Fn as b -> Fn as c
     = go as
-& go b c : (as : List Type) -> (b -> c) -> Fn as b -> Fn as c
-    = @ ? List:Nil,             f, g -> f g
-        ? List:Cons (a * rest), f, g -> @x -> go rest f (g x);
+& go b c n : (as : Vec n Type) -> (b -> c) -> Fn as b -> Fn as c
+    = @ ? Vec:Nil,              f, g -> f g
+        ? Vec:Cons (a * rest),  f, g -> @x -> go rest f (g x);
     ;
 ;
 
 export comp
-let comp (as : List Type) b c : (b -> c) -> Fn as b -> Fn as c
+let comp (n : Nat) (as : Vec n Type) b c : (b -> c) -> Fn as b -> Fn as c
     = B
 ;
 
@@ -648,9 +657,9 @@ let flat_map (m : Monad) a b : (a -> m b) -> m a -> m b = bind;
 # `FnA f [a1, ..., an] b` is `f a1 -> ... -> f an -> f b`: `Fn`, with every argument and the
 # result inside the applicative `f`.
 export FnA
-let FnA : (Type -> Type) -> List Type -> Type -> Type
-    = @ ? f, List:Nil,             b -> f b
-        ? f, List:Cons (a * rest), b -> f a -> FnA f rest b
+let FnA n : (Type -> Type) -> Vec n Type -> Type -> Type
+    = @ ? f, Vec:Nil,              b -> f b
+        ? f, Vec:Cons (a * rest),  b -> f a -> FnA f rest b
     ;
 ;
 
@@ -664,15 +673,15 @@ let FnA : (Type -> Type) -> List Type -> Type -> Type
 # the type of `g` (a function `a1 -> ... -> an -> b`) or from how many actions follow, and it is
 # unrolled at elaboration time when it is known.
 export lift
-let lift (as : List Type) (f : Applicative) b : Fn as b -> FnA f as b
+let lift (n : Nat) (as : Vec n Type) (f : Applicative) b : Fn as b -> FnA f as b
     = lift_start as
-& lift_start (f : Applicative) b : (as : List Type) -> Fn as b -> FnA f as b
-    = @ ? List:Nil,             g -> pure g
-        ? List:Cons (a * rest), g -> @x -> lift_step rest (map g x);
+& lift_start (f : Applicative) b n : (as : Vec n Type) -> Fn as b -> FnA f as b
+    = @ ? Vec:Nil,              g -> pure g
+        ? Vec:Cons (a * rest),  g -> @x -> lift_step rest (map g x);
     ;
-& lift_step (f : Applicative) b : (as : List Type) -> f (Fn as b) -> FnA f as b
-    = @ ? List:Nil,             acc -> acc
-        ? List:Cons (a * rest), acc -> @x -> lift_step rest (apply acc x);
+& lift_step (f : Applicative) b n : (as : Vec n Type) -> f (Fn as b) -> FnA f as b
+    = @ ? Vec:Nil,              acc -> acc
+        ? Vec:Cons (a * rest),  acc -> @x -> lift_step rest (apply acc x);
     ;
 ;
 
@@ -2325,12 +2334,6 @@ let io_and_then a b e
 #
 # There is deliberately no `Applicative (Vec n)`: `pure` would need `n` at run time, and an
 # instance method cannot ask for one. Use `vec_replicate` for that.
-
-export Vec
-let Vec (n : Nat) a : Type
-    = Nil : Vec 0 a
-    + Cons (a * Vec n a) : Vec (Nat:Succ n) a
-;
 
 export vec_head
 let vec_head a n : Vec (Nat:Succ n) a -> a

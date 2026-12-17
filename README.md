@@ -555,12 +555,15 @@ the patterns do not determine from a relevant one is still an error (erase it wi
 An implicit parameter can also be given by name, as `[name = e]` after the function it belongs to:
 
 ```
-let f : Int -> Int -> Int = B [as = [Int, Int]] succ add;
-let g : Int -> Int = B [b = Int] [c = Int] [as = [Int]] succ succ;   # any order
+let f : Int -> Int -> Int = B [n = 2] succ add;
+let g : Int -> Int = B [b = Int] [c = Int] [n = 1] succ succ;   # any order
 ```
 
 `e` is checked against the parameter's type, so the arity of `B` (or `lift`) can be written out
-instead of being worked out from the arguments. Only the implicit parameters of a definition or
+instead of being worked out from the arguments. The argument types of a variadic function are
+a `Vec n Type` (`as`), so `n` is its arity: `B [n = 2] f g` is `\x, y -> f (g x y)`, and a
+different number of arguments is a type error. `as` itself is never written; it is a list of
+fresh types, one per argument, that unification then fills in. Only the implicit parameters of a definition or
 a constructor can be named, by the names in its signature; an unknown or repeated name is an
 error that lists the ones there are. `[n = e]` is never a list: a list has no top-level `=`.
 
