@@ -17,6 +17,9 @@ module Main |=
 # SRS-X (SRS + 180 kicks from Heboris)
 # lock delay restarts on move or rotate
 #
+# The well is a `Matrix 23 10 Square` and every tetromino is a `Vec 4 Cell`, so the sizes
+# are checked by the type system.
+#
 # The timers are a GADT (`Clock`) indexed by whether the piece is airborne or grounded, so the
 # lock deadline can only exist, and only be read, while the piece is resting.
 
@@ -26,12 +29,13 @@ import std/rng.iota
 import std/time.iota
 import std/str.iota
 import std/search.iota
+import std/math.iota
 
 # x right, y down
-type Cell = Int * Int;
+let Cell : Type = Int * Int;
 
-type Kind =
-    KI
+let Kind : Type
+  = KI
   + KO
   + KT
   + KS
@@ -39,20 +43,19 @@ type Kind =
   + KJ
   + KL;
 
-type Rot =
-    North
+let Rot : Type
+  = North
   + East
   + South
   + West;
 
-type Turn =
-    Cw
+let Turn : Type
+  = Cw
   + Half
   + Ccw;
 
 # equality on the piece kinds and rotations, through their position in the declaration
-let kind_index
-    : Kind -> Int
+let kind_index : Kind -> Int
     = @ ? Kind:KI -> 0
         ? Kind:KO -> 1
         ? Kind:KT -> 2
@@ -62,8 +65,7 @@ let kind_index
         ? Kind:KL -> 6;
 ;
 
-let rot_index
-    : Rot -> Int
+let rot_index : Rot -> Int
     = @ ? Rot:North -> 0
         ? Rot:East  -> 1
         ? Rot:South -> 2
@@ -84,49 +86,52 @@ instance Eqable Rot |=
         = over neq Main:rot_index;
 ;
 
-type Square =
-    Vacant
+let Square : Type
+  = Vacant
   + Filled Kind;
 
-type Board = List (List Square);
+let Board : Type = Matrix 23 10 Square;
 
-type Piece =
-    Kind
+# a tetromino always has four cells
+let Shape : Type = Vec 4 Cell;
+
+let Piece : Type
+  = Kind
   * Rot
   * Cell; # top left of bounding box
 
-type Preview =
-    Hidden
+let Preview : Type
+  = Hidden
   + Lit Kind
   + Dimmed Kind;
 
-type Held =
-    NoHold
+let Held : Type
+  = NoHold
   + Ready Kind
   + Spent Kind;
 
-type Status = Playing + Over;
+let Status : Type = Playing + Over;
 
-type Bag = List Kind * Gen;
+let Bag : Type = List Kind * Gen;
 
-type Stats =
-    Int  # score
+let Stats : Type
+  = Int  # score
   * Int; # lines
 
-type Spawned =
-    Placed Piece
+let Spawned : Type
+  = Placed Piece
   + Blocked Piece;
 
-type Game =
-    Board
+let Game : Type
+  = Board
   * Piece
   * Held
   * Bag
   * Stats
   * Status;
 
-type Act =
-    MoveL
+let Act : Type
+  = MoveL
   + MoveR
   + Spin Turn
   + Soft
@@ -140,17 +145,17 @@ type Act =
 # The timers of a running game.
 # A piece that can still fall has only its next gravity step to wait for,
 # a piece resting on something also has a lock deadline.
-type CState = Airborne + Grounded;
+let CState : Type = Falling + Resting;
 
-type Clock s =
-    Falling Int         : Clock CState:Airborne # gravity due
-  + Resting (Int * Int) : Clock CState:Grounded # gravity due, lock due
+let Clock s : Type
+  = Falling Int         : Clock CState:Falling # gravity due
+  + Resting (Int * Int) : Clock CState:Resting # gravity due, lock due
 ;
 
 # A game together with a clock of the right kind. `settle` is the only place that decides which.
-type Settled =
-    InAir (Game * Clock CState:Airborne)
-  + OnGround (Game * Clock CState:Grounded);
+let Settled : Type
+  = Falling (Game * Clock CState:Falling)
+  + Resting (Game * Clock CState:Resting);
 
 let width : Int = 10;
 
@@ -168,10 +173,31 @@ let top : Int = 2;
 let spaces : Int -> String
     = flip repeat " ";
 
-let update_nth a : Int -> (a -> a) -> List a -> List a
-    = @ ? _, _, []                 -> []
-        ? 0, f, List:Cons (x * xs) -> List:Cons (f x * xs)
-        ? i, f, List:Cons (x * xs) -> List:Cons (x * update_nth (pred i) f xs);
+# the element at a runtime index, or a default outside the vector
+let vec_nth_or a n : Int -> a -> Vec n a -> a
+    = @ ? _, d, Vec:Nil              -> d
+        ? i, d, Vec:Cons (x * xs)    -> cond (eq i 0) x (vec_nth_or (pred i) d xs);
+;
+
+# changes the element at a runtime index; any other index leaves the vector alone
+let vec_update a n : Int -> (a -> a) -> Vec n a -> Vec n a
+    = @ ? _, _, Vec:Nil              -> Vec:Nil
+        ? i, f, Vec:Cons (x * xs)    -> Vec:Cons (cond (eq i 0) (f x) x * vec_update (pred i) f xs);
+;
+
+# the first `n` elements of a list, padded with `d` if it is short
+let vec_from_list_n a : (n : Nat) -> a -> List a -> Vec n a
+    = @ ? Nat:Zero, _, _             -> Vec:Nil
+        ? Nat:Succ k, d, []          -> Vec:Cons (d * vec_from_list_n k d [])
+        ? Nat:Succ k, d, List:Cons (x * xs) -> Vec:Cons (x * vec_from_list_n k d xs);
+;
+
+let vec_from_list a (n : Nat) : a -> List a -> Vec n a
+    = @d, xs -> vec_from_list_n n d xs;
+;
+
+let quad a : a -> a -> a -> a -> Vec 4 a
+    = @w, x, y, z -> Vec:Cons (w * Vec:Cons (x * Vec:Cons (y * Vec:Cons (z * Vec:Nil))));
 ;
 
 let iter a : Int -> (a -> a) -> a -> a
@@ -183,14 +209,14 @@ let iter a : Int -> (a -> a) -> a -> a
 # ======================================================================================
 
 # the cells of each piece in its spawn orientation, inside its bounding box
-let base : Kind -> List Cell
-    = @ ? Kind:KI -> [(0 * 1), (1 * 1), (2 * 1), (3 * 1)]
-        ? Kind:KO -> [(1 * 0), (2 * 0), (1 * 1), (2 * 1)]
-        ? Kind:KT -> [(1 * 0), (0 * 1), (1 * 1), (2 * 1)]
-        ? Kind:KS -> [(1 * 0), (2 * 0), (0 * 1), (1 * 1)]
-        ? Kind:KZ -> [(0 * 0), (1 * 0), (1 * 1), (2 * 1)]
-        ? Kind:KJ -> [(0 * 0), (0 * 1), (1 * 1), (2 * 1)]
-        ? Kind:KL -> [(2 * 0), (0 * 1), (1 * 1), (2 * 1)];
+let base : Kind -> Shape
+    = @ ? Kind:KI -> quad (0 * 1) (1 * 1) (2 * 1) (3 * 1)
+        ? Kind:KO -> quad (1 * 0) (2 * 0) (1 * 1) (2 * 1)
+        ? Kind:KT -> quad (1 * 0) (0 * 1) (1 * 1) (2 * 1)
+        ? Kind:KS -> quad (1 * 0) (2 * 0) (0 * 1) (1 * 1)
+        ? Kind:KZ -> quad (0 * 0) (1 * 0) (1 * 1) (2 * 1)
+        ? Kind:KJ -> quad (0 * 0) (0 * 1) (1 * 1) (2 * 1)
+        ? Kind:KL -> quad (2 * 0) (0 * 1) (1 * 1) (2 * 1);
 ;
 
 # the size of the bounding box
@@ -226,12 +252,12 @@ let rotated : Turn -> Rot -> Rot
 ;
 
 # a quarter turn clockwise inside an n x n box
-let turn_cw : Int -> List Cell -> List Cell
+let turn_cw : Int -> Shape -> Shape
     = @n -> map (fork pair (sub (pred n) ~ rst) fst);
 ;
 
 # the O piece looks the same in every rotation
-let shape : Kind -> Rot -> List Cell
+let shape : Kind -> Rot -> Shape
     = @ ? Kind:KO, _ -> base Kind:KO
         ? k, r      -> iter (steps r) (turn_cw (box k)) (base k)
     ;
@@ -241,7 +267,7 @@ let current_kind : Game -> Kind
     = fst ~ piece_of;
 
 # the cells a piece covers on the board
-let cells : Piece -> List Cell
+let cells : Piece -> Shape
     = @? (k * r * x * y) -> map (fork pair (add x ~ fst) (add y ~ rst)) (shape k r);
 ;
 
@@ -256,14 +282,14 @@ let fall : Piece -> Piece
 # The board
 # ======================================================================================
 
-let empty_row : List Square
-    = repeat width [Square:Vacant];
+let empty_row : Vec 10 Square
+    = vec_replicate Square:Vacant;
 
 let empty_board : Board
-    = repeat height [empty_row];
+    = vec_replicate empty_row;
 
 let square_at : Board -> Int -> Int -> Square
-    = @b, x, y -> Search:nth_or x Square:Vacant (Search:nth_or y [] b);
+    = @b, x, y -> vec_nth_or x Square:Vacant (vec_nth_or y empty_row b);
 ;
 
 let filled : Square -> Bool
@@ -279,26 +305,28 @@ let blocked : Board -> Int -> Int -> Bool
 ;
 
 let fits : Board -> Piece -> Bool
-    = @b, p -> Search:all (not ~ fork (blocked b) fst rst) (cells p);
+    = @b, p -> all (not ~ fork (blocked b) fst rst) (cells p);
 ;
 
 let put : Square -> Board -> Cell -> Board
-    = @? v, b, (x * y) -> update_nth y (update_nth x (const v)) b;
+    = @? v, b, (x * y) -> vec_update y (vec_update x (const v)) b;
 ;
 
 let lock : Board -> Piece -> Board
     = @? b, p $ (k * _) -> foldl (put (Square:Filled k)) b (cells p);
 ;
 
-let is_full : List Square -> Bool
-    = Search:all filled;
+let is_full : Vec 10 Square -> Bool
+    = all filled;
 
 # (number of lines cleared, the new board)
 let clear_lines : Board -> (Int * Board)
-    = fork fill_top (len ~ filter is_full) (filter < not ~ is_full);
+    = @b -> fill_top (count_if is_full b) (filter (not ~ is_full) < vec_to_list b);
+;
 
-let fill_top : Int -> Board -> (Int * Board)
-    = @n, kept -> (n * append (repeat n [empty_row]) kept);
+# the surviving rows sink to the bottom and empty rows fill the top again
+let fill_top : Int -> List (Vec 10 Square) -> (Int * Board)
+    = @n, kept -> (n * vec_from_list empty_row (append (repeat n [empty_row]) kept));
 ;
 
 # where a piece ends up if it falls as far as it can
@@ -357,7 +385,7 @@ let kicks : Kind -> Turn -> Rot -> List Cell
 # turns a piece by `t`, using the first kick that fits, or leaves it
 let turned : Turn -> Board -> Piece -> Piece
     = @? t, b, p $ (k * r * px * py) ->
-        or_else p < Search:find (fits b)
+        or_else p < find (fits b)
             < map (@? (kx * ky) -> (k * rotated t r * add px kx * sub py ky);)
                   (kicks k t r)
     ;
@@ -444,9 +472,9 @@ let add_score : Int -> Game -> Game
 let level_of : Int -> Int
     = min 15 ~ succ ~ flip div 10;
 
-# milliseconds per row of gravity
+# milliseconds per row of gravity: (0.8 - 0.007 (lv - 1)) ^ (lv - 1) seconds, the guideline curve
 let interval : Int -> Int
-    = @lv -> Search:nth_or (pred lv) 7 [1000, 793, 618, 473, 355, 262, 190, 135, 94, 64, 43, 28, 18, 11, 7];
+    = @lv -> Math:round_int < mul 1000.0 < Math:pow (sub 0.8 < mul 0.007 < int_to_float < pred lv) (int_to_float < pred lv);
 ;
 
 let line_score : Int -> Int -> Int
@@ -579,7 +607,7 @@ let cleared : Piece -> Int -> (Int * Board) -> Game -> Game
 ;
 
 let lock_out : Piece -> Game -> Game
-    = @d, g -> cond (Search:all (gr hidden ~ rst) (cells d)) (end_game g) g;
+    = @d, g -> cond (all (gr hidden ~ rst) (cells d)) (end_game g) g;
 ;
 
 # a new piece may be swapped with the held one
@@ -661,14 +689,14 @@ let center : Int -> String -> String
 
 # ---- preview of a kind (HOLD and NEXT) ----
 
-let norm : List Cell -> List Cell
+let norm : Shape -> Shape
     = join < fork shift_to (foldl min 9 ~ map fst) (foldl min 9 ~ map rst);
 
-let shift_to : Int -> Int -> List Cell -> List Cell
+let shift_to : Int -> Int -> Shape -> Shape
     = @mx, my, cs -> map (fork pair (flip sub mx ~ fst) (flip sub my ~ rst)) cs;
 ;
 
-let span : List Cell -> Int
+let span : Shape -> Int
     = succ ~ foldl max 0 ~ map fst;
 
 # one row of a piece drawn small, centred in 8 columns
@@ -681,10 +709,10 @@ let preview_row : Preview -> Int -> String
 ;
 
 # `on` is what a filled cell looks like
-let preview_cells : List Cell -> String -> Int -> String
+let preview_cells : Shape -> String -> Int -> String
     = @cs, on, r -> flatten [
         spaces < sub 4 < span cs,
-        flat_map (@ x -> cond (Search:contains (x * r) cs) on "  " ;) (range 0 < span cs),
+        flat_map (@ x -> cond (elem (x * r) cs) on "  " ;) (range 0 < span cs),
         spaces < sub 4 < span cs
     ];
 ;
@@ -747,10 +775,10 @@ let right_panel : Kind -> Int -> Int -> Int -> Int -> String
 
 # ---- the well ----
 
-let board_cell : Board -> List Cell -> List Cell -> Kind -> Int -> Int -> String
+let board_cell : Board -> Shape -> Shape -> Kind -> Int -> Int -> String
     = @b, pc, gc, k, y, x ->
-        cond (Search:contains (x * y) pc) (solid k)
-      < cond (Search:contains (x * y) gc) dimmed
+        cond (elem (x * y) pc) (solid k)
+      < cond (elem (x * y) gc) dimmed
       < look (square_at b x y);
 ;
 
@@ -759,7 +787,7 @@ let look : Square -> String
         ? Square:Filled k -> solid k;
 ;
 
-let well_row : Board -> List Cell -> List Cell -> Kind -> Int -> String
+let well_row : Board -> Shape -> Shape -> Kind -> Int -> String
     = @b, pc, gc, k, y -> flat_map (board_cell b pc gc k y) (range 0 width);
 ;
 
@@ -901,8 +929,8 @@ let lock_deadline a : Clock a -> Maybe Int
 
 # the clock of a game: gravity is due at `dl`, and the piece locks at `deadline` if it rests
 let settle : Int -> Maybe Int -> Game -> Settled
-    = @ ? dl, Maybe:Val ld, g -> Settled:OnGround (g * Clock:Resting (dl * ld))
-        ? dl, Maybe:Nil, g    -> Settled:InAir (g * Clock:Falling dl);
+    = @ ? dl, Maybe:Val ld, g -> Settled:Resting (g * Clock:Resting (dl * ld))
+        ? dl, Maybe:Nil, g    -> Settled:Falling (g * Clock:Falling dl);
 ;
 
 # a new piece starts its gravity clock and lock timer afresh
@@ -945,8 +973,8 @@ let advance a : Float -> Int -> Game -> Clock a -> Game -> Int -> IO Unit
 ;
 
 let proceed : Float -> Settled -> IO Unit
-    = @ ? t0, Settled:InAir (g * c)    -> loop t0 g c
-        ? t0, Settled:OnGround (g * c) -> loop t0 g c;
+    = @ ? t0, Settled:Resting (g * c)    -> loop t0 g c
+        ? t0, Settled:Falling (g * c) -> loop t0 g c;
 ;
 
 let step a : Float -> Game -> Clock a -> Act -> IO Unit
