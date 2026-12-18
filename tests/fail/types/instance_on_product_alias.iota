@@ -1,0 +1,12 @@
+# error: is an alias
+module Main |=
+
+let Twin a : Type = (a * a);
+
+instance Functor Twin |=
+    let map a b : (a -> b) -> Twin a -> Twin b
+        = @? f, (x * y) -> (f x * f y);
+    ;
+;
+
+let main : IO Unit = return unit;

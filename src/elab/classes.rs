@@ -391,6 +391,20 @@ impl Elab {
 			);
 		}
 
+		// an instance is found by the head of the type, and an alias has already been unfolded
+		// by the time one is looked for, so an instance on an alias could never be selected
+		for a in args {
+			if let Some(alias) = self.alias_head(a) {
+				return eerr(
+					a.span,
+					format!(
+						"`{alias}` is an alias, so an instance on it cannot be told from an instance on what it stands for; \
+						 declare a type with its own constructor instead (`type {alias} .. = {alias} (..)`)"
+					),
+				);
+			}
+		}
+
 		// the instance's own type variables
 		let mut free = Vec::new();
 		for a in args {
@@ -934,6 +948,32 @@ impl Elab {
 			cur = self.k.apply(&f, cur)?;
 		}
 		Ok(cur)
+	}
+
+	/// the name of an alias at the head of an instance's type that stands for something with no
+	/// head to select by: `let Pair a : Type = (a * a)` used as `Pair`, a type constructor that
+	/// unfolds to a product or a function. Aliases of data types (`String` for `List Char`) are
+	/// selected by the data type they unfold to, so they are fine.
+	fn alias_head(&self, t: &Spanned<Type>) -> Option<String> {
+		let mut cur = &t.item;
+		let mut applied = 0;
+		while let Type::App(f, _) = cur {
+			cur = &f.item;
+			applied += 1;
+		}
+		let Type::Var(n) = cur else {
+			return None;
+		};
+		let Some(GEntry::Def { kname, .. }) = self.lookup(n) else {
+			return None;
+		};
+		let mut body = self.k.globals.get(&kname)?.body.as_ref()?;
+		let mut params = 0;
+		while let Term::Lam(_, _, b) = &**body {
+			body = b;
+			params += 1;
+		}
+		(applied < params && matches!(&**body, Term::Sigma(..) | Term::Pi(..))).then(|| n.clone())
 	}
 
 	/// how much structure an instance's head has: the non-variable nodes of its arguments

@@ -1606,21 +1606,24 @@ instance Monad (Either e) |=
     ;
 ;
 
-let Pair a : Type = (a * a);
+# two of a thing. A type with its own constructor, not an alias of `(a * a)`: an instance is
+# found by the head of a type, and an alias leaves it none
+export Pair
+type Pair a = Pair (a * a);
 
 instance Functor Pair |=
     let map a b : (a -> b) -> Pair a -> Pair b =
-        @? f, (ax * ay) -> (f ax * f ay);
+        @? f, Pair:Pair (ax * ay) -> Pair:Pair (f ax * f ay);
     ;
 ;
 
 instance Applicative Pair |=
     let pure x : x -> Pair x
-        = @x -> (x * x);
+        = @x -> Pair:Pair (x * x);
     ;
 
     let apply a b : Pair (a -> b) -> Pair a -> Pair b
-        = @? (f * g), (x * y) -> (f x * g y);
+        = @? Pair:Pair (f * g), Pair:Pair (x * y) -> Pair:Pair (f x * g y);
     ;
 ;
 
