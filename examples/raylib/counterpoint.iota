@@ -1,0 +1,874 @@
+module Main |=
+
+# COUNTERPOINT: a rhythm game about polymeter
+#
+#     iota examples/raylib/counterpoint.iota -L /path/to/raylib/lib --link-arg=-Wl,-rpath,/path/to/raylib/lib --run
+#
+# Two balls stand on separate tracks of a row of tracks. Gems and rocks scroll down towards the
+# line at the bottom, one row per beat. Each ball has its own rhythm, a repeating pattern of
+# lit and dark beats. A ball is only solid on its lit beats: on those it collects a gem of its
+# own color, and it is hurt by a rock or a gem of the other color. On a dark beat it passes
+# through everything.
+#
+#     start       1 2 3         swap (SPACE)   1 2 3       shift (LEFT / RIGHT)   1 2 3
+#                 A B                          B A                                  B A
+
+import std/rng.iota
+import std/search.iota
+import audio.iota
+import balls.iota
+import raylib.iota
+
+type Item
+    = Empty
+    + Rock
+    + Gem Ball;
+
+type Row = List Item;
+
+type Pattern = List Bool;
+
+type Rhythm = Duo Pattern;
+
+type Dir = Left + Right;
+
+type Move = Swap + Shift Dir;
+
+type Stats 
+    = Int  # score
+    * Int  # combo
+    * Int; # lives
+
+# the last thing that happened, and when (in ms from the start of the level)
+type Event
+    = Quiet
+    + Collected (Ball * Int)
+    + Hurt (Ball * Int);
+
+# level number, tracks, beat length in ms, rhythm, rows (row t reaches the line at t * beat)
+type Level = Level (Int * Int * Int * Rhythm * List Row);
+
+# the track of each ball, rows judged so far, stats, last event, sixteenth steps of music played
+type Play = Play (Duo Int * Int * Stats * Event * Int);
+
+type Run = Run (Level * Play);
+
+type Result = Cleared + Lost + Won;
+
+type Screen
+    = Title Run
+    + Playing Run
+    + Over (Result * Run);
+
+# space, left, right, r
+type Keys = Bool * Bool * Bool * Bool;
+
+# tracks, beat length in ms, rows, odds (in 100) of a move, rhythm
+type Spec = Int * Int * Int * Int * Rhythm;
+
+let level_count : Int = 5;
+
+# the beats before the first gem
+let lead : Int = 4;
+
+let pat : String -> Pattern
+    = map (neq '.');
+
+let rhythm : String -> String -> Rhythm
+    = @a, b -> Balls:duo (pat a) (pat b);
+;
+
+let spec : Int -> Spec
+    = @ ? 1 -> (2 * 600 * 40 * 40 * rhythm "x.." "x...")
+        ? 2 -> (3 * 536 * 48 * 45 * rhythm "x.x.." "x..")
+        ? 3 -> (3 * 484 * 56 * 50 * rhythm "x..x..x." "x.x..")
+        ? 4 -> (4 * 441 * 64 * 50 * rhythm "x..x." "x.x...x")
+        ? _ -> (5 * 405 * 72 * 55 * rhythm "xx.x..x." "x..x..x");
+;
+
+# ======================================================================================
+# Rhythm and moves
+# ======================================================================================
+
+let pat_on : Pattern -> Int -> Bool
+    = @p, t -> Search:nth_or (mod t (len p)) Bool:False p;
+;
+
+# is the ball solid on beat `t`
+let solid : Rhythm -> Ball -> Int -> Bool
+    = @rh, b, t -> pat_on (Balls:at b rh) t;
+;
+
+let any_solid : Rhythm -> Int -> Bool
+    = @rh, t -> any (@b -> solid rh b t;) Balls:balls;
+;
+
+let dir_step : Dir -> Int
+    = @ ? Dir:Left  -> -1
+        ? Dir:Right -> 1;
+;
+
+# a shift may not push a ball off the end
+let legal : Int -> Duo Int -> Move -> Bool
+    = @ ? _, _, Move:Swap          -> Bool:True
+        ? n, pos, Move:Shift d     -> all (@l -> and (gre (add l (dir_step d)) 0) (ls (add l (dir_step d)) n);) pos;
+;
+
+let moved : Int -> Move -> Duo Int -> Duo Int
+    = @ ? n, mv, pos -> cond (not < legal n pos mv) pos < apply_move mv pos;
+;
+
+let apply_move : Move -> Duo Int -> Duo Int
+    = @ ? Move:Swap, pos       -> Balls:swapped pos
+        ? Move:Shift d, pos    -> map (add (dir_step d)) pos;
+;
+
+let moves_from : Int -> Duo Int -> List Move
+    = @n, pos -> filter (legal n pos) [Move:Swap, Move:Shift Dir:Left, Move:Shift Dir:Right];
+;
+
+let key_move : Keys -> Maybe Move
+    = @? (sp * lf * rt * _) ->
+        cond sp (Maybe:Val Move:Swap)
+      < cond lf (Maybe:Val (Move:Shift Dir:Left))
+      < cond rt (Maybe:Val (Move:Shift Dir:Right))
+        Maybe:Nil;
+;
+
+# ======================================================================================
+# Level generation
+#
+# `Rand a` is a computation that draws random numbers: a `Monad`, so the generator can be
+# threaded with `bind`. A hidden "answer" path of moves is chosen first, and the rows are
+# built around it: so there is always a way through.
+# ======================================================================================
+
+type Rand a = Rand (Gen -> (a * Gen));
+
+let run_rand a : Rand a -> Gen -> (a * Gen)
+    = @? Rand:Rand f, g -> f g;
+;
+
+let map_draw a b : (a -> b) -> (a * Gen) -> (b * Gen)
+    = @? f, (x * g) -> (f x * g);
+;
+
+let apply_draw a b : (Gen -> (a * Gen)) -> ((a -> b) * Gen) -> (b * Gen)
+    = @? mx, (f * g) -> map_draw f (mx g);
+;
+
+let bind_draw a b : (a -> Rand b) -> (a * Gen) -> (b * Gen)
+    = @? k, (x * g) -> run_rand (k x) g;
+;
+
+instance Functor Rand |=
+    let map a b : (a -> b) -> Rand a -> Rand b
+        = @? f, Rand:Rand m -> Rand:Rand (@g -> map_draw f (m g););
+    ;
+;
+
+instance Applicative Rand |=
+    let pure a : a -> Rand a
+        = @x -> Rand:Rand (@g -> (x * g););
+    ;
+
+    let apply a b : Rand (a -> b) -> Rand a -> Rand b
+        = @? Rand:Rand mf, Rand:Rand mx -> Rand:Rand (@g -> apply_draw mx (mf g););
+    ;
+;
+
+instance Monad Rand |=
+    let bind a b : (a -> Rand b) -> Rand a -> Rand b
+        = @? k, Rand:Rand m -> Rand:Rand (@g -> bind_draw k (m g););
+    ;
+;
+
+# a number from 0 up to, not including, `n`
+let roll : Int -> Rand Int
+    = @n -> Rand:Rand (Rng:int_range 0 n);
+;
+
+let pick : List Move -> Rand Move
+    = @mvs -> map (@k -> Search:nth_or k Move:Swap mvs;) (roll (len mvs));
+;
+
+# something harmless to ball `b`, because it is dark on this beat, but it is a trap for a ball
+# that ends up here on a lit beat
+let decoy : Ball -> Rand Item
+    = @b -> map (decoy_of b) (roll 10);
+;
+
+let decoy_of : Ball -> Int -> Item
+    = @b, r -> cond (ls r 6) Item:Rock < cond (ls r 9) (Item:Gem (Balls:other b)) Item:Empty;
+;
+
+# a track the answer path leaves empty
+let free_cell : Rand Item
+    = bind (@r -> map (free_of r) (roll 2);) (roll 10);
+
+let free_of : Int -> Int -> Item
+    = @r, k -> cond (ls r 6) Item:Rock
+             < cond (ls r 9) (Item:Gem (cond (eq k 0) Ball:First Ball:Second)) Item:Empty;
+;
+
+# the ball standing on track `l`, if any
+let ball_on : Int -> Duo Int -> Maybe Ball
+    = @l, pos -> find (@b -> eq (Balls:at b pos) l;) Balls:balls;
+;
+
+# track `l` of row `t`, when the balls sit as in `pos` on the way through the level
+let cell : Rhythm -> Duo Int -> Int -> Int -> Rand Item
+    = @rh, pos, t, l -> cell_for rh t (ball_on l pos);
+;
+
+let cell_for : Rhythm -> Int -> Maybe Ball -> Rand Item
+    = @ ? rh, t, Maybe:Val b -> cond (solid rh b t) (pure (Item:Gem b)) (decoy b)
+        ? _, _, Maybe:Nil    -> free_cell;
+;
+
+let empty_row : Int -> Row
+    = @n -> repeat n [Item:Empty];
+;
+
+let make_row : Rhythm -> Int -> Duo Int -> Int -> Int -> Rand Row
+    = @rh, n, pos, t, l -> cond (gre l n) (pure [])
+        < bind (@it -> map (cons it) (make_row rh n pos t (succ l));) (cell rh pos t l);
+;
+
+# the rows from beat `t` on. `pos` is the answer path, where each ball is meant to be and
+# `last` is the beat of the latest move, so that two moves are never close together.
+let make_rows : Rhythm -> Int -> Int -> Int -> Int -> Duo Int -> Int -> Rand (List Row)
+    = @rh, n, beats, odds, t, pos, last -> cond (gre t beats) (pure [])
+        < bind (@r -> decide rh n beats odds t pos last r;) (roll 100);
+;
+
+let decide : Rhythm -> Int -> Int -> Int -> Int -> Duo Int -> Int -> Int -> Rand (List Row)
+    = @rh, n, beats, odds, t, pos, last, r ->
+        cond (and (and (gre t lead) (gre (sub t last) 3)) (and (ls r odds) (any_solid rh t)))
+            (bind (@mv -> emit rh n beats odds t (moved n mv pos) t;) (pick (moves_from n pos)))
+            (emit rh n beats odds t pos last);
+;
+
+let emit : Rhythm -> Int -> Int -> Int -> Int -> Duo Int -> Int -> Rand (List Row)
+    = @rh, n, beats, odds, t, pos, last ->
+        cond (ls t lead)
+            (map (cons (empty_row n)) (make_rows rh n beats odds (succ t) pos last))
+        < bind (@row -> map (cons row) (make_rows rh n beats odds (succ t) pos last);)
+            (make_row rh n pos t 0);
+;
+
+let spec_level : Int -> Spec -> Rand Level
+    = @? idx, (n * bm * beats * odds * rh) ->
+        map (@rows -> Level:Level (idx * n * bm * rh * rows);)
+            (make_rows rh n beats odds 0 (Balls:duo 0 1) 0);
+;
+
+# a level, and the generator for whatever comes next
+let new_level : Int -> Gen -> (Level * Gen)
+    = @idx, g -> run_rand (spec_level idx (spec idx)) g;
+;
+
+# ======================================================================================
+# The state of a game
+# ======================================================================================
+
+let index_of : Level -> Int
+    = @? Level:Level (i * _ * _ * _ * _) -> i;
+;
+
+let lanes_of : Level -> Int
+    = @? Level:Level (_ * n * _ * _ * _) -> n;
+;
+
+let beat_ms : Level -> Int
+    = @? Level:Level (_ * _ * bm * _ * _) -> bm;
+;
+
+let rhythm_of : Level -> Rhythm
+    = @? Level:Level (_ * _ * _ * rh * _) -> rh;
+;
+
+let rows_of : Level -> List Row
+    = @? Level:Level (_ * _ * _ * _ * rows) -> rows;
+;
+
+let row_count : Level -> Int
+    = @lv -> len (rows_of lv);
+;
+
+let tracks_of : Play -> Duo Int
+    = @? Play:Play (pos * _ * _ * _ * _) -> pos;
+;
+
+let judged_of : Play -> Int
+    = @? Play:Play (_ * j * _ * _ * _) -> j;
+;
+
+let stats_of : Play -> Stats
+    = @? Play:Play (_ * _ * st * _ * _) -> st;
+;
+
+let event_of : Play -> Event
+    = @? Play:Play (_ * _ * _ * ev * _) -> ev;
+;
+
+let steps_of : Play -> Int
+    = @? Play:Play (_ * _ * _ * _ * ms) -> ms;
+;
+
+let score_of : Play -> Int
+    = @p -> score (stats_of p);
+;
+
+let score : Stats -> Int
+    = @? (sc * _ * _) -> sc;
+;
+
+let combo : Stats -> Int
+    = @? (_ * cb * _) -> cb;
+;
+
+let lives : Stats -> Int
+    = @? (_ * _ * lv) -> lv;
+;
+
+let alive : Play -> Bool
+    = @p -> gr (lives (stats_of p)) 0;
+;
+
+let fresh_stats : Stats = (0 * 0 * 5);
+
+# what carries over to the next level: the score and an extra life
+let carried : Stats -> Stats
+    = @? (sc * _ * lv) -> (sc * 0 * min 5 (succ lv));
+;
+
+let fresh_play : Level -> Stats -> Play
+    = @lv, st -> Play:Play (Balls:duo 0 1 * 0 * st * Event:Quiet * 0);
+;
+
+let set_tracks : Duo Int -> Play -> Play
+    = @pos -> @? Play:Play (_ * j * st * ev * ms) -> Play:Play (pos * j * st * ev * ms);;
+;
+
+let set_event : Event -> Play -> Play
+    = @ev -> @? Play:Play (pos * j * st * _ * ms) -> Play:Play (pos * j * st * ev * ms);;
+;
+
+let on_stats : (Stats -> Stats) -> Play -> Play
+    = @f -> @? Play:Play (pos * j * st * ev * ms) -> Play:Play (pos * j * f st * ev * ms);;
+;
+
+# one beat is over: the next row has been judged
+let bump : Play -> Play
+    = @? Play:Play (pos * j * st * ev * ms) -> Play:Play (pos * succ j * st * ev * ms);
+;
+
+let with_steps : Int -> Play -> Play
+    = @ms -> @? Play:Play (pos * j * st * ev * _) -> Play:Play (pos * j * st * ev * ms);;
+;
+
+# ======================================================================================
+# The rules
+# ======================================================================================
+
+let gain : Stats -> Stats
+    = @? (sc * cb * lv) -> (add sc (add 100 (mul 25 (min cb 8))) * succ cb * lv);
+;
+
+let slip : Stats -> Stats
+    = @? (sc * _ * lv) -> (sc * 0 * pred lv);
+;
+
+let lose_combo : Stats -> Stats
+    = @? (sc * _ * lv) -> (sc * 0 * lv);
+;
+
+let collect : Ball -> Int -> Play -> Play
+    = @b, s, p -> set_event (Event:Collected (b * s)) (on_stats gain p);
+;
+
+let hurt : Ball -> Int -> Play -> Play
+    = @b, s, p -> set_event (Event:Hurt (b * s)) (on_stats slip p);
+;
+
+# what happens to ball `b`, which is solid on this beat, when `it` falls on it
+let outcome : Ball -> Item -> Int -> Play -> Play
+    = @ ? b, Item:Gem c, s, p -> cond (eq c b) (collect b s p) (hurt b s p)
+        ? b, Item:Rock, s, p  -> hurt b s p
+        ? _, Item:Empty, _, p -> on_stats lose_combo p;
+;
+
+let judge_ball : Rhythm -> Int -> Row -> Int -> Duo Int -> Play -> Ball -> Play
+    = @rh, bm, row, t, pos, p, b ->
+        cond (solid rh b t)
+            (outcome b (or_else Item:Empty (Search:idx row (Balls:at b pos))) (mul t bm) p)
+            p;
+;
+
+# judges the next row
+let judge : Level -> Play -> Play
+    = @lv, p -> bump (foldl (judge_ball (rhythm_of lv) (beat_ms lv)
+        (or_else [] (Search:idx (rows_of lv) (judged_of p))) (judged_of p) (tracks_of p)) p Balls:balls);
+;
+
+# judges every row whose time has come
+let advance : Level -> Int -> Play -> Play
+    = @lv, el, p ->
+        cond (or (not < alive p)
+                 (or (gre (judged_of p) (row_count lv))
+                     (gre (mul (judged_of p) (beat_ms lv)) el)))
+            p
+      < advance lv el (judge lv p);
+;
+
+let steer : Level -> Keys -> Play -> Play
+    = @lv, ks, p -> steer_with (key_move ks) lv p;
+;
+
+let steer_with : Maybe Move -> Level -> Play -> Play
+    = @ ? Maybe:Nil, _, p        -> p
+        ? Maybe:Val mv, lv, p    -> set_tracks (moved (lanes_of lv) mv (tracks_of p)) p;
+;
+
+# how the level ends, if it does: out of lives, or two beats after the last row
+let verdict : Int -> Level -> Play -> Maybe Result
+    = @el, lv, p ->
+        cond (not < alive p) (Maybe:Val Result:Lost)
+      < cond (gre el (mul (add (row_count lv) 2) (beat_ms lv)))
+            (Maybe:Val (cond (gre (index_of lv) level_count) Result:Won Result:Cleared))
+            Maybe:Nil;
+;
+
+let screen_for : Run -> Maybe Result -> Screen
+    = @ ? run, Maybe:Val res -> Screen:Over (res * run)
+        ? run, Maybe:Nil     -> Screen:Playing run;
+;
+
+# ======================================================================================
+# Colors and geometry
+# ======================================================================================
+
+let win_w : Int = 960;
+
+let win_h : Int = 640;
+
+let hit_y : Int = 500;
+
+let row_h : Int = 64;
+
+let lane_w : Int = 84;
+
+let ball_color : Ball -> Color
+    = @ ? Ball:First  -> (235 * 80 * 90 * 255)
+        ? Ball:Second -> (70 * 200 * 240 * 255);
+;
+
+let faded : Int -> Color -> Color
+    = @? a, (r * g * b * _) -> (r * g * b * a);
+;
+
+let ball_name : Ball -> String
+    = @ ? Ball:First  -> "A"
+        ? Ball:Second -> "B";
+;
+
+# 0 for the first ball and 1 for the second
+let slot : Ball -> Int
+    = @ ? Ball:First  -> 0
+        ? Ball:Second -> 1;
+;
+
+let white : Color = 245 * 245 * 250 * 255;
+
+let grey : Color = 150 * 155 * 175 * 255;
+
+let dark : Color = 20 * 22 * 32 * 255;
+
+let rock_fill : Color = 70 * 74 * 92 * 255;
+
+let rock_edge : Color = 150 * 158 * 190 * 255;
+
+let red : Color = 235 * 60 * 70 * 255;
+
+let back : Color = 14 * 15 * 24 * 255;
+
+# the left edge of the lanes; the pips of the balls' rhythms sit to the left of it
+let hx : Int -> Int
+    = @n -> 108;
+;
+
+let lane_x : Int -> Int -> Int
+    = @n, l -> add (hx n) (add (mul lane_w l) 42);
+;
+
+let row_y : Int -> Int -> Int -> Int
+    = @bm, el, t -> sub hit_y (div (mul row_h (sub (mul t bm) el)) bm);
+;
+
+let seq : List (IO Unit) -> IO Unit
+    = for_each id;
+
+# ======================================================================================
+# Drawing the field
+# ======================================================================================
+
+let draw_lanes : Int -> IO Unit
+    = @n -> for_each (@l -> Raylib:draw_rectangle (sub (lane_x n l) 42) 20 lane_w 560
+            (cond (eq (mod l 2) 0) (24 * 27 * 40 * 255) (30 * 33 * 50 * 255));) (range 0 n);
+;
+
+let draw_item : Int -> Int -> Int -> Item -> IO Unit
+    = @ ? _, _, _, Item:Empty -> return unit
+        ? n, l, y, Item:Rock -> seq [
+            Raylib:draw_rectangle (sub (lane_x n l) 21) (sub y 21) 42 42 rock_fill,
+            Raylib:draw_rectangle_lines (sub (lane_x n l) 21) (sub y 21) 42 42 rock_edge,
+            Raylib:draw_line (sub (lane_x n l) 12) (sub y 12) (add (lane_x n l) 12) (add y 12) rock_edge,
+            Raylib:draw_line (sub (lane_x n l) 12) (add y 12) (add (lane_x n l) 12) (sub y 12) rock_edge
+          ]
+        ? n, l, y, Item:Gem c -> seq [
+            Raylib:draw_circle (lane_x n l) y 20.0 (ball_color c),
+            Raylib:draw_circle_lines (lane_x n l) y 20.0 white,
+            Raylib:draw_text (ball_name c) (sub (lane_x n l) 6) (sub y 10) 22 dark
+          ];
+;
+
+# the pips left of a row: which balls are solid on that beat
+let draw_pip : Rhythm -> Int -> Int -> Ball -> IO Unit
+    = @rh, y, t, b -> cond (solid rh b t)
+        (Raylib:draw_circle (add 68 (mul 16 (slot b))) y 6.0 (ball_color b))
+        (Raylib:draw_circle (add 68 (mul 16 (slot b))) y 2.0 (faded 90 grey));
+;
+
+let row_at : Rhythm -> Int -> Int -> Int -> Row -> IO Unit
+    = @rh, n, y, t, row -> cond (or (ls y 24) (gre y 566)) (return unit) < seq [
+        Raylib:draw_line (sub (hx n) 6) y (add (hx n) (add 6 (mul lane_w n))) y (faded 50 grey),
+        for_each (draw_pip rh y t) Balls:balls,
+        for_each (@l -> draw_item n l y (or_else Item:Empty (Search:idx row l));) (range 0 n)
+      ];
+;
+
+let draw_row : Level -> Int -> Int -> IO Unit
+    = @lv, el, t -> row_at (rhythm_of lv) (lanes_of lv) (row_y (beat_ms lv) el t) t
+        (or_else [] (Search:idx (rows_of lv) t));
+;
+
+# a ball on the line: solid when it is lit on the coming beat, an empty ring when it is dark
+let draw_ball : Rhythm -> Int -> Duo Int -> Int -> Ball -> IO Unit
+    = @rh, n, pos, j, b -> cond (solid rh b j)
+        (seq [
+            Raylib:draw_circle (lane_x n (Balls:at b pos)) hit_y 27.0 white,
+            Raylib:draw_circle (lane_x n (Balls:at b pos)) hit_y 24.0 (ball_color b),
+            Raylib:draw_text (ball_name b) (sub (lane_x n (Balls:at b pos)) 7) (sub hit_y 12) 26 dark
+          ])
+        (seq [
+            Raylib:draw_circle_lines (lane_x n (Balls:at b pos)) hit_y 24.0 (ball_color b),
+            Raylib:draw_circle_lines (lane_x n (Balls:at b pos)) hit_y 23.0 (ball_color b),
+            Raylib:draw_text (ball_name b) (sub (lane_x n (Balls:at b pos)) 7) (sub hit_y 12) 26 (ball_color b)
+          ]);
+;
+
+# a ring where the ball collected a gem
+let ring : Int -> Int -> Duo Int -> Ball -> Int -> Color -> IO Unit
+    = @n, el, pos, b, et, col -> Raylib:draw_circle_lines (lane_x n (Balls:at b pos)) hit_y
+        (int_to_float (add 28 (div (sub el et) 8)))
+        (faded (max 0 (sub 255 (div (mul 255 (sub el et)) 400))) col);
+;
+
+# a red flash over the whole window
+let flash : Int -> Int -> IO Unit
+    = @el, et -> Raylib:draw_rectangle (sub 0 4000) (sub 0 4000) 9000 9000
+        (faded (max 0 (sub 70 (div (sub el et) 5))) red);
+;
+
+let draw_event : Int -> Int -> Duo Int -> Event -> IO Unit
+    = @ ? _, _, _, Event:Quiet -> return unit
+        ? n, el, pos, Event:Collected (b * et) ->
+            unless (gre (sub el et) 400) (ring n el pos b et (ball_color b))
+        ? n, el, pos, Event:Hurt (b * et) ->
+            unless (gre (sub el et) 400) (flash el et > then < ring n el pos b et red);
+;
+
+let draw_field : Int -> Run -> IO Unit
+    = @? el, Run:Run (lv * p) -> seq [
+        draw_lanes (lanes_of lv),
+        for_each (draw_row lv el) (range (judged_of p) (add (judged_of p) 10)),
+        Raylib:draw_rectangle (sub (hx (lanes_of lv)) 6) (sub hit_y 30) (add 12 (mul lane_w (lanes_of lv))) 60 (faded 40 white),
+        for_each (draw_ball (rhythm_of lv) (lanes_of lv) (tracks_of p) (judged_of p)) Balls:balls,
+        draw_event (lanes_of lv) el (tracks_of p) (event_of p)
+      ];
+;
+
+# ======================================================================================
+# The side panel
+# ======================================================================================
+
+# the panel sits just right of the lanes; it is at most 330 wide
+let hud_x : Int -> Int
+    = @n -> add (hx n) (add (mul lane_w n) 36);
+;
+
+# the picture runs from x = 62 to the end of the panel; this moves it to the middle
+let center_dx : Int -> Int
+    = @n -> sub (div (sub win_w (sub (add (hud_x n) 330) 62)) 2) 62;
+;
+
+let ry : Ball -> Int
+    = @b -> add 270 (mul 48 (slot b));
+;
+
+let pattern_cell : Int -> Rhythm -> Int -> Ball -> Int -> IO Unit
+    = @x, rh, j, b, k -> seq [
+        cond (Search:nth_or k Bool:False (Balls:at b rh))
+            (Raylib:draw_rectangle (add x (add 52 (mul 30 k))) (sub (ry b) 12) 24 24 (ball_color b))
+            (Raylib:draw_rectangle_lines (add x (add 52 (mul 30 k))) (sub (ry b) 12) 24 24 (faded 140 grey)),
+        when (eq k (mod j (len (Balls:at b rh))))
+            (Raylib:draw_rectangle_lines (add x (add 49 (mul 30 k))) (sub (ry b) 15) 30 30 white)
+      ];
+;
+
+let rhythm_row : Int -> Rhythm -> Int -> Ball -> IO Unit
+    = @x, rh, j, b -> seq [
+        Raylib:draw_circle (add x 14) (ry b) 16.0 (ball_color b),
+        Raylib:draw_text (ball_name b) (add x 8) (sub (ry b) 11) 22 dark,
+        for_each (pattern_cell x rh j b) (range 0 (len (Balls:at b rh)))
+      ];
+;
+
+let draw_lives : Int -> Int -> IO Unit
+    = @x, left -> for_each (@k -> Raylib:draw_circle (add x (add 8 (mul 26 k))) 190 9.0
+            (cond (ls k left) red (faded 90 grey));) (range 0 5);
+;
+
+let help : Int -> Int -> IO Unit
+    = @x, n -> seq [
+        Raylib:draw_text "SPACE   swap A and B" x 440 18 white,
+        when (gr n 2) (Raylib:draw_text "LEFT / RIGHT   shift both" x 466 18 white),
+        Raylib:draw_text "A ball is solid only on its lit beats" x 510 15 grey,
+        Raylib:draw_text "(the pips beside each row). Collect gems" x 530 15 grey,
+        Raylib:draw_text "of its own color. Rocks and the other" x 550 15 grey,
+        Raylib:draw_text "color cost a life." x 570 15 grey
+      ];
+;
+
+let hud : Run -> IO Unit
+    = @? Run:Run (lv * p) -> seq [
+        Raylib:draw_text "COUNTERPOINT" (hud_x (lanes_of lv)) 28 34 white,
+        Raylib:draw_text (flatten ["LEVEL ", show (index_of lv), " / ", show level_count]) (hud_x (lanes_of lv)) 74 20 grey,
+        Raylib:draw_text (flatten ["SCORE  ", show (score_of p)]) (hud_x (lanes_of lv)) 108 26 white,
+        Raylib:draw_text (flatten ["COMBO  x", show (combo (stats_of p))]) (hud_x (lanes_of lv)) 142 20 grey,
+        draw_lives (hud_x (lanes_of lv)) (lives (stats_of p)),
+        Raylib:draw_text "RHYTHMS" (hud_x (lanes_of lv)) 222 18 grey,
+        for_each (rhythm_row (hud_x (lanes_of lv)) (rhythm_of lv) (judged_of p)) Balls:balls,
+        help (hud_x (lanes_of lv)) (lanes_of lv)
+      ];
+;
+
+# ======================================================================================
+# Screens
+# ======================================================================================
+
+let run_of : Screen -> Run
+    = @ ? Screen:Title run     -> run
+        ? Screen:Playing run   -> run
+        ? Screen:Over (_ * run) -> run;
+;
+
+let shade_screen : IO Unit
+    = Raylib:draw_rectangle (sub 0 4000) (sub 0 4000) 9000 9000 (0 * 0 * 0 * 190);
+
+let banner : String -> String -> String -> IO Unit
+    = @head, line1, line2 -> seq [
+        shade_screen,
+        Raylib:draw_text head 150 190 56 white,
+        Raylib:draw_text line1 150 280 24 white,
+        Raylib:draw_text line2 150 320 20 grey
+      ];
+;
+
+let overlay : Screen -> IO Unit
+    = @ ? Screen:Title _ -> banner "COUNTERPOINT" "SPACE to start" "Two balls, two rhythms: swap and shift them in time."
+        ? Screen:Over (Result:Cleared * Run:Run (_ * p)) -> banner "LEVEL CLEAR" "SPACE for the next level" (flatten ["Score ", show (score_of p)])
+        ? Screen:Over (Result:Lost * Run:Run (_ * p))    -> banner "OUT OF LIVES" "SPACE or R to try again" (flatten ["Score ", show (score_of p)])
+        ? Screen:Over (Result:Won * Run:Run (_ * p))     -> banner "ALL TRACKS CLEAR" "SPACE for the title" (flatten ["Final score ", show (score_of p)])
+        ? Screen:Playing _ -> return unit;
+;
+
+let elapsed : Float -> Float -> Int
+    = @t0, now -> float_to_int (mul 1000.0 (sub now t0));
+;
+
+# the whole picture is drawn at win_w x win_h and scaled into whatever the window is now
+let zoom : Int -> Int -> Float
+    = @w, h -> min (div (int_to_float w) (int_to_float win_w)) (div (int_to_float h) (int_to_float win_h));
+;
+
+let camera : Int -> Int -> Int -> Camera
+    = @n, w, h -> camera_at (sub 0.0 (int_to_float (center_dx n))) (zoom w h) w h;
+;
+
+let camera_at : Float -> Float -> Int -> Int -> Camera
+    = @tx, z, w, h -> ((mul 0.5 (sub (int_to_float w) (mul z (int_to_float win_w))) * mul 0.5 (sub (int_to_float h) (mul z (int_to_float win_h))))
+        * (tx * 0.0) * 0.0 * z);
+;
+
+let paint : Screen -> Int -> IO Unit
+    = @screen, el -> bind (@w -> bind (@h -> paint_in w h screen el;) Raylib:get_screen_height;)
+        Raylib:get_screen_width;
+;
+
+let paint_in : Int -> Int -> Screen -> Int -> IO Unit
+    = @w, h, screen, el -> Raylib:begin_drawing > then
+      < Raylib:clear_background back > then
+      < Raylib:begin_mode_2d (camera (lanes_of (level_of (run_of screen))) w h) > then
+      < draw_field el (run_of screen) > then
+      < hud (run_of screen) > then
+      < Raylib:end_mode_2d > then
+      < Raylib:begin_mode_2d (camera_at 0.0 (zoom w h) w h) > then
+      < overlay screen > then
+      < Raylib:end_mode_2d > then
+      < Raylib:end_drawing;
+;
+
+let level_of : Run -> Level
+    = @? Run:Run (lv * _) -> lv;
+;
+
+# ======================================================================================
+# Sound
+# ======================================================================================
+
+# each ball sounds its own note on the beats where it is lit
+let beat_sounds : Bank -> Level -> Int -> IO Unit
+    = @bank, lv, t -> for_each (@b -> when (solid (rhythm_of lv) b t) (Audio:sfx bank (Voice:Note b));) Balls:balls;
+;
+
+let event_time : Event -> Int
+    = @ ? Event:Quiet              -> -1
+        ? Event:Collected (_ * t)  -> t
+        ? Event:Hurt (_ * t)       -> t;
+;
+
+let voiced : Bank -> Event -> IO Unit
+    = @ ? _, Event:Quiet          -> return unit
+        ? bank, Event:Collected _ -> Audio:sfx bank Voice:Chime
+        ? bank, Event:Hurt _      -> Audio:sfx bank Voice:Thud;
+;
+
+# a new event is heard once
+let event_sound : Bank -> Event -> Event -> IO Unit
+    = @bank, before, after -> unless (eq (event_time before) (event_time after)) (voiced bank after);
+;
+
+# the sixteenth steps of the track that are due: four to a beat
+let steps_due : Level -> Int -> Int
+    = @lv, el -> cond (ls el 0) 0 (succ (div (mul el 4) (beat_ms lv)));
+;
+
+let sounds : Bank -> Level -> Int -> Play -> Play -> IO Unit
+    = @bank, lv, el, a, b -> seq [
+        for_each (beat_sounds bank lv) (range (judged_of a) (judged_of b)),
+        for_each (Audio:step bank) (range (steps_of a) (steps_due lv el)),
+        event_sound bank (event_of a) (event_of b)
+      ];
+;
+
+# ======================================================================================
+# The game loop
+# ======================================================================================
+
+let read_keys : IO Keys
+    = bind (@sp -> bind (@lf -> bind (@rt ->
+          map (@rs -> (sp * lf * rt * rs);) (Raylib:is_key_pressed Raylib:key_r);)
+          (Raylib:is_key_pressed Raylib:key_right);)
+          (Raylib:is_key_pressed Raylib:key_left);)
+        (Raylib:is_key_pressed Raylib:key_space);
+
+# space or r
+let confirm : Keys -> Bool
+    = @? (sp * _ * _ * rs) -> or sp rs;
+;
+
+# how far into the level a screen that is not playing stands: before the first row, or where it stopped
+let rest_el : Run -> Int
+    = @? Run:Run (lv * p) -> cond (eq (judged_of p) 0) (sub 0 3000) (mul (judged_of p) (beat_ms lv));
+;
+
+# starts a level; the first row is still a second and a half away
+let start : Bank -> Float -> Int -> Stats -> Gen -> IO Unit
+    = @bank, now, idx, st, g -> begin_level bank (add now 1.5) st (new_level idx g);
+;
+
+let begin_level : Bank -> Float -> Stats -> (Level * Gen) -> IO Unit
+    = @? bank, t0, st, (lv * g) -> loop bank t0 (Screen:Playing (Run:Run (lv * fresh_play lv st))) g;
+;
+
+let loop : Bank -> Float -> Screen -> Gen -> IO Unit
+    = @bank, t0, screen, g -> bind (@done -> cond done (return unit) (tick bank t0 screen g);)
+        Raylib:window_should_close;
+;
+
+let tick : Bank -> Float -> Screen -> Gen -> IO Unit
+    = @bank, t0, screen, g -> bind (@now -> bind (@ks -> frame bank t0 now screen g ks;) read_keys;)
+        Raylib:get_time;
+;
+
+let frame : Bank -> Float -> Float -> Screen -> Gen -> Keys -> IO Unit
+    = @ ? bank, t0, now, Screen:Playing run, g, ks -> playing bank t0 now run g ks
+        ? bank, t0, now, screen, g, ks            -> resting bank t0 now screen g ks;
+;
+
+# one frame of play: draw, make the sounds of what just passed, then carry on on whatever
+# screen the game has reached
+let playing : Bank -> Float -> Float -> Run -> Gen -> Keys -> IO Unit
+    = @? bank, t0, now, Run:Run (lv * p), g, ks ->
+        played bank t0 now lv p (advance lv (elapsed t0 now) (steer lv ks p)) g;
+;
+
+let played : Bank -> Float -> Float -> Level -> Play -> Play -> Gen -> IO Unit
+    = @bank, t0, now, lv, p, p2, g ->
+        paint (Screen:Playing (Run:Run (lv * p2))) (elapsed t0 now) > then
+      < sounds bank lv (elapsed t0 now) p p2 > then
+      < loop bank t0
+            (screen_for (Run:Run (lv * with_steps (steps_due lv (elapsed t0 now)) p2))
+                        (verdict (elapsed t0 now) lv p2)) g;
+;
+
+# a screen that waits for a key
+let resting : Bank -> Float -> Float -> Screen -> Gen -> Keys -> IO Unit
+    = @bank, t0, now, screen, g, ks ->
+        paint screen (rest_el (run_of screen)) > then
+      < cond (confirm ks) (leave bank now screen g) (loop bank t0 screen g);
+;
+
+# what the key does on each screen
+let leave : Bank -> Float -> Screen -> Gen -> IO Unit
+    = @ ? bank, now, Screen:Title _, g
+            -> start bank now 1 fresh_stats g
+        ? bank, now, Screen:Over (Result:Cleared * Run:Run (lv * p)), g
+            -> start bank now (succ (index_of lv)) (carried (stats_of p)) g
+        ? bank, now, Screen:Over (Result:Lost * _), g
+            -> start bank now 1 fresh_stats g
+        ? bank, _, _, g
+            -> boot bank g;
+;
+
+# the title screen: a first level in the background
+let boot : Bank -> Gen -> IO Unit
+    = @bank, g -> boot_with bank (new_level 1 g);
+;
+
+let boot_with : Bank -> (Level * Gen) -> IO Unit
+    = @? bank, (lv * g) -> bind (@now ->
+        loop bank now (Screen:Title (Run:Run (lv * fresh_play lv fresh_stats))) g;) Raylib:get_time;
+;
+
+let main : IO Unit
+    = Raylib:set_config_flags Raylib:flag_window_resizable > then
+    < Raylib:init_window win_w win_h "Counterpoint" > then
+    < Raylib:init_audio_device > then
+    < Raylib:set_target_fps 60 > then
+    < bind (@bank -> bind (boot bank) Rng:from_os;) Audio:make_bank > then
+    < Raylib:close_audio_device > then
+    < Raylib:close_window
+;

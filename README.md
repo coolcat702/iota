@@ -270,7 +270,7 @@ In Iota, combinators are available both by their symbols and descriptive names.
 - `Psi`, `over`
      - `Psi f g x y = f (g x) (g y)`
 - `B`, `comp`
-     - `B f g x = f (g x)`
+     - `B f g x = f (g x)` (works with any number of arguments)
 - `T`, `thrust`
      - `T x f = f x`
 - `W`, `join`

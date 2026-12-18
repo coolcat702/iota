@@ -1,0 +1,61 @@
+module Balls |=
+
+export Ball
+type Ball = First + Second;
+
+instance Eqable Ball |=
+    let eq : Ball -> Ball -> Bool
+        = @ ? Ball:First, Ball:First   -> Bool:True
+            ? Ball:Second, Ball:Second -> Bool:True
+            ? _, _                     -> Bool:False;
+    ;
+
+    let neq : Ball -> Ball -> Bool
+        = not ~ eq
+    ;
+;
+
+export balls
+let balls : List Ball
+    = [Ball:First, Ball:Second];
+
+export other
+let other : Ball -> Ball
+    = @ ? Ball:First  -> Ball:Second
+        ? Ball:Second -> Ball:First;
+;
+
+export Duo
+type Duo a = Duo (a * a);
+
+export duo
+let duo a : a -> a -> Duo a
+    = Duo:Duo ~ pair
+;
+
+export at
+let at a : Ball -> Duo a -> a
+    = @ ? Ball:First, Duo:Duo (x * _)  -> x
+        ? Ball:Second, Duo:Duo (_ * y) -> y;
+;
+
+export swapped
+let swapped a : Duo a -> Duo a
+    = @? Duo:Duo (x * y) -> Duo:Duo (y * x);
+;
+
+instance Functor Duo |=
+    let map a b : (a -> b) -> Duo a -> Duo b
+        = @? f, Duo:Duo (x * y) -> Duo:Duo (f x * f y);
+    ;
+;
+
+instance Foldable Duo |=
+    let foldr a b : (a -> b -> b) -> b -> Duo a -> b
+        = @? f, z, Duo:Duo (x * y) -> f x (f y z);
+    ;
+
+    let foldl a b : (b -> a -> b) -> b -> Duo a -> b
+        = @? f, z, Duo:Duo (x * y) -> f (f z x) y;
+    ;
+;

@@ -55,3 +55,104 @@ let draw_circle_v : Vector2 -> Float32 -> Color -> IO Unit = _;
 export close_window
 extern "raylib" "CloseWindow"
 let close_window : IO Unit = _;
+
+export light_gray
+let light_gray : Color = 200 * 200 * 200 * 255;
+
+export key_space
+let key_space : Int32 = 32;
+
+export key_right
+let key_right : Int32 = 262;
+
+export key_left
+let key_left : Int32 = 263;
+
+export key_r
+let key_r : Int32 = 82;
+
+export get_time
+extern "raylib" "GetTime"
+let get_time : IO Float64 = _;
+
+export is_key_pressed
+extern "raylib" "IsKeyPressed"
+let is_key_pressed : Int32 -> IO Bool = _;
+
+export draw_rectangle
+extern "raylib" "DrawRectangle"
+let draw_rectangle : Int32 -> Int32 -> Int32 -> Int32 -> Color -> IO Unit = _;
+
+export draw_rectangle_lines
+extern "raylib" "DrawRectangleLines"
+let draw_rectangle_lines : Int32 -> Int32 -> Int32 -> Int32 -> Color -> IO Unit = _;
+
+export draw_circle
+extern "raylib" "DrawCircle"
+let draw_circle : Int32 -> Int32 -> Float32 -> Color -> IO Unit = _;
+
+export draw_circle_lines
+extern "raylib" "DrawCircleLines"
+let draw_circle_lines : Int32 -> Int32 -> Float32 -> Color -> IO Unit = _;
+
+export draw_line
+extern "raylib" "DrawLine"
+let draw_line : Int32 -> Int32 -> Int32 -> Int32 -> Color -> IO Unit = _;
+
+# ---- audio ----
+
+# a Wave is (frameCount, sampleRate, sampleSize, channels, data)
+export Wave
+type Wave = UInt32 * UInt32 * UInt32 * UInt32 * Ptr Int16;
+
+# a Sound is an AudioStream (buffer, processor, sampleRate, sampleSize, channels) and a frame count
+export Sound
+type Sound = (Ptr Int8 * Ptr Int8 * UInt32 * UInt32 * UInt32) * UInt32;
+
+export init_audio_device
+extern "raylib" "InitAudioDevice"
+let init_audio_device : IO Unit = _;
+
+export close_audio_device
+extern "raylib" "CloseAudioDevice"
+let close_audio_device : IO Unit = _;
+
+export load_sound_from_wave
+extern "raylib" "LoadSoundFromWave"
+let load_sound_from_wave : Wave -> IO Sound = _;
+
+export play_sound
+extern "raylib" "PlaySound"
+let play_sound : Sound -> IO Unit = _;
+
+export set_sound_volume
+extern "raylib" "SetSoundVolume"
+let set_sound_volume : Sound -> Float32 -> IO Unit = _;
+
+# ---- window scaling ----
+
+export Camera
+type Camera = (Float32 * Float32) * (Float32 * Float32) * Float32 * Float32;
+
+export set_config_flags
+extern "raylib" "SetConfigFlags"
+let set_config_flags : Int32 -> IO Unit = _;
+
+export flag_window_resizable
+let flag_window_resizable : Int32 = 4;
+
+export get_screen_width
+extern "raylib" "GetScreenWidth"
+let get_screen_width : IO Int32 = _;
+
+export get_screen_height
+extern "raylib" "GetScreenHeight"
+let get_screen_height : IO Int32 = _;
+
+export begin_mode_2d
+extern "raylib" "BeginMode2D"
+let begin_mode_2d : Camera -> IO Unit = _;
+
+export end_mode_2d
+extern "raylib" "EndMode2D"
+let end_mode_2d : IO Unit = _;

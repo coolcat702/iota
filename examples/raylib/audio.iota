@@ -1,0 +1,185 @@
+module Audio |=
+
+import balls.iota
+import raylib.iota
+import std/ffi.iota
+import std/math.iota
+import std/search.iota
+
+let rate : Int = 22050;
+
+extern "iota" "alloc"
+let alloc_i16 : Int -> IO (Ptr Int16) = _;
+
+extern "iota" "offset"
+let offset_i16 : Ptr Int16 -> Int -> IO (Ptr Int16) = _;
+
+extern "iota" "store"
+let store_i16 : Ptr Int16 -> Int16 -> IO Unit = _;
+
+# a sample is a number in -32000 to 32000
+
+let seconds : Int -> Float
+    = @i -> div (int_to_float i) (int_to_float rate);
+;
+
+# 1 at the start, 0 at the end, bending down; a short fade-in keeps the start from clicking
+let decay : Int -> Int -> Float
+    = @n, i -> mul (min 1.0 (div (int_to_float i) 40.0))
+        (mul (sub 1.0 (div (int_to_float i) (int_to_float n))) (sub 1.0 (div (int_to_float i) (int_to_float n))));
+;
+
+let wave : Float -> Int -> Float
+    = @f, i -> add (Math:sin (mul Math:tau (mul f (seconds i))))
+        (add (mul 0.3 (Math:sin (mul (mul 2.0 Math:tau) (mul f (seconds i)))))
+             (mul 0.15 (Math:sin (mul (mul 3.0 Math:tau) (mul f (seconds i))))));
+;
+
+# white noise in -1 .. 1
+let noise : Int -> Float
+    = @i -> sub (mul 2.0 (fract (mul 43758.5453 (Math:sin (mul 12.9898 (int_to_float i)))))) 1.0;
+;
+
+let fract : Float -> Float
+    = @x -> sub x (Math:floor x);
+;
+
+# a plucked note of `f` hertz that lasts `n` samples
+let note : Float -> Int -> Int -> Float
+    = @f, n, i -> mul 9000.0 (mul (decay n i) (wave f i));
+;
+
+# a sine that starts at 155 Hz and drops to 45 Hz, fast
+let kick : Int -> Float
+    = @i -> mul 24000.0 (mul (decay 4600 i) (Math:sin (mul Math:tau
+        (add (mul 45.0 (seconds i)) (mul 3.93 (sub 1.0 (Math:exp (sub 0.0 (mul 28.0 (seconds i))))))))));
+;
+
+# the high part of noise, very short
+let hat : Int -> Float
+    = @i -> mul 4500.0 (mul (decay 1100 i) (sub (noise i) (noise (pred i))));
+;
+
+let clap : Int -> Float
+    = @i -> mul 9000.0 (mul (decay 3200 i) (add (noise i) (mul 0.5 (wave 190.0 i))));
+;
+
+# a saw-ish note pushed through a soft clip, for the grit
+let bass : Float -> Int -> Float
+    = @f, i -> mul 12000.0 (mul (decay 3900 i) (Math:tanh (mul 2.5 (wave f i))));
+;
+
+# two rising notes
+let chime : Int -> Float
+    = @i -> cond (ls i 2200) (note 1046.5 2200 i) (note 1568.0 4400 (sub i 2200));
+;
+
+# a falling thump
+let thud : Int -> Float
+    = @i -> mul 18000.0 (mul (decay 5500 i)
+        (Math:sin (mul Math:tau (sub (mul 120.0 (seconds i)) (mul 250.0 (mul (seconds i) (seconds i)))))));
+;
+
+# ---- turning a waveform into a Sound ----
+
+let fill : Ptr Int16 -> Int -> Int -> (Int -> Float) -> IO Unit
+    = @buf, i, n, f -> cond (gre i n) (return unit)
+        < bind (@q -> store_i16 q (clamp (sub 0 32000) 32000 (float_to_int (f i))) > then < fill buf (succ i) n f;)
+            (offset_i16 buf i);
+;
+
+let load : Float -> Int -> (Int -> Float) -> IO Sound
+    = @vol, n, f -> bind (@buf ->
+        fill buf 0 n f > then
+      < bind (@s -> Raylib:set_sound_volume s vol > then < return s;)
+            (Raylib:load_sound_from_wave (n * rate * 16 * 1 * buf));) (alloc_i16 n);
+;
+
+# runs the loads in order (not `sequence`, which goes through the variadic `lift`)
+let all_sounds : List (IO Sound) -> IO (List Sound)
+    = @ ? []                    -> return []
+        ? List:Cons (m * ms)    -> bind (@s -> map (@rest -> List:Cons (s * rest);) (all_sounds ms);) m;
+;
+
+# ---- what can be heard ----
+
+# the three bass notes of the loop, in C minor: C, Ab and Bb
+export Chord
+type Chord = Tonic + Sixth + Seventh;
+
+export Voice
+type Voice
+    = Note Ball      # each ball plays its own note on its lit beats
+    + Chime          # something collected
+    + Thud           # something hurt
+    + Kick
+    + Hat
+    + Clap
+    + Bass Chord;
+
+export Bank
+type Bank = Voice -> Sound;
+
+let with_sound a : Float -> Int -> (Int -> Float) -> (Sound -> IO a) -> IO a
+    = @vol, n, f, k -> bind k (load vol n f);
+;
+
+let assemble : Sound -> Sound -> Sound -> Sound -> Sound -> Sound -> Sound -> Sound -> Sound -> Sound -> Bank
+    = @first, second, chime, thud, kick, hat, clap, tonic, sixth, seventh ->
+        @ ? Voice:Note Ball:First  -> first
+          ? Voice:Note Ball:Second -> second
+          ? Voice:Chime            -> chime
+          ? Voice:Thud             -> thud
+          ? Voice:Kick             -> kick
+          ? Voice:Hat              -> hat
+          ? Voice:Clap             -> clap
+          ? Voice:Bass Chord:Tonic   -> tonic
+          ? Voice:Bass Chord:Sixth   -> sixth
+          ? Voice:Bass Chord:Seventh -> seventh
+        ;
+    ;
+;
+
+export make_bank
+let make_bank : IO Bank
+    = with_sound 0.5 6200 (note 261.6 6200) (@first ->
+      with_sound 0.5 6200 (note 311.1 6200) (@second ->
+      with_sound 0.55 6600 chime (@chime_ ->
+      with_sound 0.7 5500 thud (@thud_ ->
+      with_sound 0.85 4600 kick (@kick_ ->
+      with_sound 0.3 1100 hat (@hat_ ->
+      with_sound 0.5 3200 clap (@clap_ ->
+      with_sound 0.5 3900 (bass 65.41) (@tonic ->
+      with_sound 0.5 3900 (bass 51.91) (@sixth ->
+      with_sound 0.5 3900 (bass 58.27) (@seventh ->
+        return (assemble first second chime_ thud_ kick_ hat_ clap_ tonic sixth seventh);););););););););););
+
+export sfx
+let sfx : Bank -> Voice -> IO Unit
+    = @bank, v -> Raylib:play_sound (bank v);
+;
+
+# ---- the track ----
+
+# the bar of sixteen steps is on C, C, Ab, Bb
+let chord_at : Int -> Chord
+    = @s -> chord_of (mod (div s 16) 4);
+;
+
+let chord_of : Int -> Chord
+    = @ ? 0 -> Chord:Tonic
+        ? 1 -> Chord:Tonic
+        ? 2 -> Chord:Sixth
+        ? _ -> Chord:Seventh;
+;
+
+# the sixteenth step `s` of the track. It builds: kick, then hats, then bass, then claps.
+export step
+let step : Bank -> Int -> IO Unit
+    = @bank, s -> for_each id [
+        when (eq (mod s 4) 0) (sfx bank Voice:Kick),
+        when (and (gre s 16) (eq (mod s 4) 2)) (sfx bank Voice:Hat),
+        when (and (gre s 32) (neq (mod s 4) 0)) (sfx bank (Voice:Bass (chord_at s))),
+        when (and (gre s 64) (eq (mod s 8) 4)) (sfx bank Voice:Clap)
+      ];
+;
