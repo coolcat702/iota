@@ -1613,17 +1613,17 @@ type Pair a = Pair (a * a);
 
 instance Functor Pair |=
     let map a b : (a -> b) -> Pair a -> Pair b =
-        @? f, Pair:Pair (ax * ay) -> Pair:Pair (f ax * f ay);
+        @? f, Pair (ax * ay) -> Pair (f ax * f ay);
     ;
 ;
 
 instance Applicative Pair |=
     let pure x : x -> Pair x
-        = @x -> Pair:Pair (x * x);
+        = @x -> Pair (x * x);
     ;
 
     let apply a b : Pair (a -> b) -> Pair a -> Pair b
-        = @? Pair:Pair (f * g), Pair:Pair (x * y) -> Pair:Pair (f x * g y);
+        = @? Pair (f * g), Pair (x * y) -> Pair (f x * g y);
     ;
 ;
 

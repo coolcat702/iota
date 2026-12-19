@@ -394,6 +394,11 @@ impl Elab {
 				Rc::new(Value::Type(l.succ())),
 			));
 		}
+		if self.ctor_pun.iter().any(|p| p == name) {
+			if let Some(entry) = self.pun_entry(name) {
+				return self.infer_global_entry(cx, entry);
+			}
+		}
 		let Some(entry) = self.lookup(name) else {
 			return Err(ElabError::new(format!("unbound name `{name}`")).at(span));
 		};
@@ -652,7 +657,36 @@ impl Elab {
 		(s, args)
 	}
 
+	/// An application. `Pair (2 * 2)` may mean the type `Pair` applied to a type or, when a
+	/// type `Pair` has a constructor `Pair`, the constructor applied to a value. It is read as
+	/// the type first, as it always was; if that fails, as the constructor.
 	fn elab_app(&mut self, cx: &Ctx, s: S, expected: Option<&V>) -> ER<(T, V)> {
+		let mark = self.mark();
+		let first = self.elab_app_once(cx, s, expected);
+		let Err(_) = &first else {
+			return first;
+		};
+		let (head, args) = self.collect_app(s);
+		let mut puns = Vec::new();
+		for part in std::iter::once(head).chain(args) {
+			if let Node::Name(n) = node(part) {
+				if self.local(cx, &n).is_none() && self.pun_entry(&n).is_some() {
+					puns.push(n);
+				}
+			}
+		}
+		if puns.is_empty() {
+			return first;
+		}
+		self.rollback(mark);
+		let kept = self.ctor_pun.len();
+		self.ctor_pun.extend(puns);
+		let second = self.elab_app_once(cx, s, expected);
+		self.ctor_pun.truncate(kept);
+		second
+	}
+
+	fn elab_app_once(&mut self, cx: &Ctx, s: S, expected: Option<&V>) -> ER<(T, V)> {
 		let span = s.span();
 		let (head, args) = self.collect_app(s);
 		// `f [n = 2] x`: the named implicit arguments belong to `f`, wherever they stand

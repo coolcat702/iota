@@ -1,5 +1,7 @@
 module Balls |=
 
+# The two balls, and anything there is exactly one of per ball.
+
 export Ball
 type Ball = First + Second;
 
@@ -11,7 +13,7 @@ instance Eqable Ball |=
     ;
 
     let neq : Ball -> Ball -> Bool
-        = not ~ eq
+        = @a, b -> not < eq a b;
     ;
 ;
 
@@ -25,37 +27,38 @@ let other : Ball -> Ball
         ? Ball:Second -> Ball:First;
 ;
 
+# one value for each ball: its rhythm, the track it stands on
 export Duo
 type Duo a = Duo (a * a);
 
 export duo
 let duo a : a -> a -> Duo a
-    = Duo:Duo ~ pair
+    = @x, y -> Duo (x * y);
 ;
 
 export at
 let at a : Ball -> Duo a -> a
-    = @ ? Ball:First, Duo:Duo (x * _)  -> x
-        ? Ball:Second, Duo:Duo (_ * y) -> y;
+    = @ ? Ball:First, Duo (x * _)  -> x
+        ? Ball:Second, Duo (_ * y) -> y;
 ;
 
 export swapped
 let swapped a : Duo a -> Duo a
-    = @? Duo:Duo (x * y) -> Duo:Duo (y * x);
+    = @? Duo (x * y) -> Duo (y * x);
 ;
 
 instance Functor Duo |=
     let map a b : (a -> b) -> Duo a -> Duo b
-        = @? f, Duo:Duo (x * y) -> Duo:Duo (f x * f y);
+        = @? f, Duo (x * y) -> Duo (f x * f y);
     ;
 ;
 
 instance Foldable Duo |=
     let foldr a b : (a -> b -> b) -> b -> Duo a -> b
-        = @? f, z, Duo:Duo (x * y) -> f x (f y z);
+        = @? f, z, Duo (x * y) -> f x (f y z);
     ;
 
     let foldl a b : (b -> a -> b) -> b -> Duo a -> b
-        = @? f, z, Duo:Duo (x * y) -> f (f z x) y;
+        = @? f, z, Duo (x * y) -> f (f z x) y;
     ;
 ;

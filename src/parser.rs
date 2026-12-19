@@ -2051,6 +2051,28 @@ impl Parser {
 				item: Pattern::Hole,
 				span,
 			}),
+			// `Pair (x * y)`: a capitalised name with an argument is a constructor, by the name
+			// it has on its own (a constructor of the same name as its type, or a bare one)
+			Token::Ident(name)
+				if name.chars().next().is_some_and(char::is_uppercase)
+					&& matches!(
+						self.peek().map(|t| &t.item),
+						Some(Token::LParen | Token::Ident(_) | Token::Underscore)
+					) =>
+			{
+				let arg = self.parse_pattern_atom(registry)?;
+				let end = arg.span.end;
+				Some(Spanned {
+					item: Pattern::Constructor(
+						Spanned {
+							item: Qualified(vec![name]),
+							span,
+						},
+						Box::new(arg),
+					),
+					span: Span::new(self.source_id, span.start, end),
+				})
+			}
 			Token::Ident(name) => Some(Spanned {
 				item: Pattern::Variable(name),
 				span,

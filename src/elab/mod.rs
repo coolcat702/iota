@@ -213,6 +213,9 @@ pub struct Elab {
 	pub solving_final: bool,
 	/// `import Target as local` inside module `M`: `M:local` -> `Target`
 	pub import_aliases: std::collections::HashMap<String, String>,
+	/// names that, for now, mean the constructor of the same name rather than the type: see
+	/// `elab_app`
+	pub ctor_pun: Vec<String>,
 	/// metavariables standing for an implicit type argument: one left unsolved (a type
 	/// that nothing constrains, like the result of a function that never returns) is `Unit`
 	pub type_metas: std::collections::HashSet<usize>,
@@ -277,6 +280,7 @@ impl Elab {
 			meta_decl: Default::default(),
 			solving_final: false,
 			import_aliases: Default::default(),
+			ctor_pun: Vec::new(),
 			clause_families: Default::default(),
 			group_depth: 0,
 			created: Vec::new(),
@@ -371,6 +375,18 @@ impl Elab {
 			("Char:eq", Prim::CharEq),
 		] {
 			g.insert(n.to_string(), GEntry::Prim(p));
+		}
+	}
+
+	/// a type whose constructor has the same name (`type Pair a = Pair (a * a)`) is written
+	/// `Pair` both ways; this is the constructor, when the name is that type
+	pub fn pun_entry(&self, name: &str) -> Option<GEntry> {
+		if !matches!(self.lookup(name), Some(GEntry::Data { .. })) {
+			return None;
+		}
+		match self.lookup(&format!("{name}:{name}")) {
+			e @ Some(GEntry::Ctor { .. }) => e,
+			_ => None,
 		}
 	}
 

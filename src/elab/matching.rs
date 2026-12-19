@@ -547,7 +547,9 @@ impl Elab {
 	}
 
 	fn ctor_entry(&self, name: &str, span: Span) -> ER<(crate::dtt::term::Name, usize, bool)> {
-		match self.lookup(name) {
+		// `Pair (x * y)` for the constructor of a type `Pair`
+		let entry = self.pun_entry(name).or_else(|| self.lookup(name));
+		match entry {
 			Some(GEntry::Ctor { data, idx, binders }) => {
 				Ok((data, idx, binders.last() == Some(&Binder::Explicit)))
 			}

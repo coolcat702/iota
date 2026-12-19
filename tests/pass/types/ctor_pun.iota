@@ -1,0 +1,37 @@
+# out: 7 8 25 12
+# a constructor with the same name as its type can be written without the type: `Twin (2 * 3)`
+module Main |=
+
+type Twin a = Twin (a * a);
+
+type Shape = Circle Int + Square Int;
+
+let Ints : Type = Twin Int;
+
+let swap_twin a : Twin a -> Twin a
+    = @? Twin (x * y) -> Twin (y * x);
+;
+
+instance Functor Twin |=
+    let map a b : (a -> b) -> Twin a -> Twin b
+        = @? f, Twin (x * y) -> Twin (f x * f y);
+    ;
+;
+
+let sum_twin : Twin Int -> Int
+    = @ ? Twin (x * y) -> add x y;
+;
+
+let area : Shape -> Int
+    = @ ? Shape:Circle r -> mul 3 (mul r r)
+        ? Square s -> mul s s;
+;
+
+let both : Ints = Twin (2 * 3);
+
+let wrap : Int -> Twin Int
+    = @x -> Twin (x * x);
+;
+
+let main : IO Unit
+    = println (flatten [show (sum_twin (map (add 1) (swap_twin both))), " ", show (sum_twin (wrap 4)), " ", show (area (Square 5)), " ", show (area (Shape:Circle 2))]);

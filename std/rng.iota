@@ -203,3 +203,45 @@ let take_ints
     : Int -> Int -> Int -> Gen -> List Int
     = @ n, lo, hi, g -> take n (ints lo hi g) ;
 ;
+
+export Rand
+type Rand a = Rand (Gen -> (a * Gen));
+
+export run_rand
+let run_rand a : Rand a -> Gen -> (a * Gen)
+    = @? Rand f, g -> f g;
+;
+
+let map_rand a b : (a -> b) -> (a * Gen) -> (b * Gen)
+    = @? f, (x * g) -> (f x * g);
+;
+
+let apply_rand a b : (Gen -> (a * Gen)) -> ((a -> b) * Gen) -> (b * Gen)
+    = @? mx, (f * g) -> map_rand f (mx g);
+;
+
+let bind_rand a b : (a -> Rand b) -> (a * Gen) -> (b * Gen)
+    = @? k, (x * g) -> run_rand (k x) g;
+;
+
+instance Functor Rand |=
+    let map a b : (a -> b) -> Rand a -> Rand b
+        = @? f, Rand m -> Rand (@g -> map_rand f (m g););
+    ;
+;
+
+instance Applicative Rand |=
+    let pure a : a -> Rand a
+        = @x -> Rand (@g -> (x * g););
+    ;
+
+    let apply a b : Rand (a -> b) -> Rand a -> Rand b
+        = @? Rand mf, Rand mx -> Rand (@g -> apply_rand mx (mf g););
+    ;
+;
+
+instance Monad Rand |=
+    let bind a b : (a -> Rand b) -> Rand a -> Rand b
+        = @? k, Rand m -> Rand (@g -> bind_rand k (m g););
+    ;
+;
