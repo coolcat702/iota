@@ -145,6 +145,8 @@ enum Token {
 
 	#[token("let")]
 	Let,
+	#[token("in")]
+	In,
 	#[token(";")]
 	Semi,
 	#[token("type")]
@@ -236,6 +238,7 @@ impl fmt::Display for Token {
 		match self {
 			Token::Ident(s) => write!(f, "Identifier '{}'", s),
 			Token::Let => write!(f, "Keyword 'let'"),
+			Token::In => write!(f, "Keyword 'in'"),
 			Token::Semi => write!(f, "Symbol ';'"),
 			Token::TypeKw => write!(f, "Keyword 'type'"),
 			Token::Class => write!(f, "Keyword 'class'"),
@@ -384,6 +387,14 @@ pub enum Expr {
 	/// applied to, instead of leaving it to unification. Only the parser makes one, and only in
 	/// an argument position (`B [as = [Int, Int]] id add`).
 	Named(Spanned<String>, Box<Spanned<Expr>>),
+	/// `let x = e in body`, or `let x : T = e in body`: a local definition. The body (and the
+	/// types in it) sees the value, not only its type.
+	Let(
+		Spanned<String>,
+		Option<Box<Spanned<Type>>>,
+		Box<Spanned<Expr>>,
+		Box<Spanned<Expr>>,
+	),
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -1641,7 +1652,59 @@ impl Parser {
 		})
 	}
 
+	// let ::= 'let' name (':' type)? '=' expr 'in' expr
+	//       | 'let' pattern '=' expr 'in' expr
+	// The body goes as far as an expression does, so it ends at the `;` or `)` that closes the
+	// expression around the `let`.
+	fn parse_let_in(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Expr>> {
+		self.debug_print("parse let in");
+		let start = self.eat(registry, &Token::Let)?.start;
+		let simple = matches!(
+			self.peek().map(|t| &t.item),
+			Some(Token::Ident(s)) if s.chars().next().is_some_and(|c| c.is_lowercase())
+		) && matches!(
+			self.peek_at(1).map(|t| &t.item),
+			Some(Token::Eq | Token::Colon)
+		);
+		if !simple {
+			// `let (a * b) = e in body` is `(@? (a * b) -> body ;) e`
+			let pat = self.parse_pattern(registry)?;
+			self.eat(registry, &Token::Eq)?;
+			let value = self.parse_expr(registry)?;
+			self.eat(registry, &Token::In)?;
+			let body = self.parse_expr(registry)?;
+			let span = Span::new(self.source_id, start, body.span.end);
+			let arms = Spanned {
+				item: Expr::Match(vec![(vec![pat], body)]),
+				span,
+			};
+			return Some(Spanned {
+				item: Expr::App(Box::new(arms), Box::new(value)),
+				span,
+			});
+		}
+		let name = self.parse_ident(registry)?;
+		let ann = if self.next_is(&Token::Colon) {
+			self.eat(registry, &Token::Colon)?;
+			Some(Box::new(self.parse_type(registry)?))
+		} else {
+			None
+		};
+		self.eat(registry, &Token::Eq)?;
+		let value = self.parse_expr(registry)?;
+		self.eat(registry, &Token::In)?;
+		let body = self.parse_expr(registry)?;
+		let span = Span::new(self.source_id, start, body.span.end);
+		Some(Spanned {
+			item: Expr::Let(name, ann, Box::new(value), Box::new(body)),
+			span,
+		})
+	}
+
 	fn parse_app_op(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Expr>> {
+		if self.next_is(&Token::Let) {
+			return self.parse_let_in(registry);
+		}
 		let expr = self.parse_infix(registry, InfixOp::Product)?;
 
 		if self.next_is(&Token::LAngle) {

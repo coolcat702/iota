@@ -583,6 +583,15 @@ impl Checker {
 				self.expr(body);
 				self.locals.pop();
 			}
+			Expr::Let(name, ann, value, body) => {
+				if let Some(t) = ann {
+					self.ty(t);
+				}
+				self.expr(value);
+				self.locals.push(name.item.clone());
+				self.expr(body);
+				self.locals.pop();
+			}
 			Expr::App(a, b) | Expr::Product(a, b) => {
 				self.expr(a);
 				self.expr(b);

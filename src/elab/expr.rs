@@ -52,6 +52,8 @@ enum Node<'a> {
 	Match(MatchSrc<'a>),
 	/// `[name = e]`, an argument that names an implicit parameter
 	Named(&'a Spanned<String>, S<'a>),
+	/// `let x [: T] = v in body`
+	Let(&'a Spanned<String>, Option<&'a Spanned<Type>>, S<'a>, S<'a>),
 	Bad(&'static str),
 }
 
@@ -67,6 +69,7 @@ fn node(s: S<'_>) -> Node<'_> {
 			Expr::Hole => Node::Hole,
 			Expr::Type(t) => node(S::T(t)),
 			Expr::Named(n, v) => Node::Named(n, S::E(v)),
+			Expr::Let(x, ann, v, b) => Node::Let(x, ann.as_deref(), S::E(v), S::E(b)),
 		},
 		S::T(t) => match &t.item {
 			Type::Unit => Node::Name("Unit".into()),
@@ -180,6 +183,23 @@ impl Elab {
 				let lam = Rc::new(Term::Lam(Qty::Many, x.item.as_str().into(), bt));
 				let pi_t = self.k.quote(cx.depth(), &pi)?;
 				Ok((annotate(lam, pi_t), pi))
+			}
+			Node::Let(x, ann, val, body) => {
+				let (tt, vt, vty) = self.let_head(cx, ann, val)?;
+				let vv = self.k.eval(&cx.env, &vt)?;
+				// the body is elaborated knowing the value, so a type that depends on it
+				// reduces; its type then already has the value in place of the variable
+				let cx2 = cx.define(&x.item, vty, vv);
+				let (bt, bty) = self.infer(&cx2, body)?;
+				Ok((Rc::new(Term::Let(x.item.as_str().into(), tt, vt, bt)), bty))
+			}
+			Node::App(f, a) if matches!(node(f), Node::Match(_)) => {
+				let Node::Match(src) = node(f) else {
+					unreachable!()
+				};
+				let res = self.fresh_meta_ty(cx);
+				let t = self.elab_match_app(cx, src, a, &res, span)?;
+				Ok((t, res))
 			}
 			Node::App(..) => self.elab_app(cx, s, None),
 			Node::Arrow(a, b) => self.pi_type(cx, "_", Qty::Many, a, b, false),
@@ -817,6 +837,51 @@ impl Elab {
 		self.check_inner(cx, s, &exp, span).map_err(|e| e.at(span))
 	}
 
+	/// `(@? p1 -> e1 ? p2 -> e2 ;) a`: a match applied to its scrutinee. The argument is
+	/// elaborated first, so the patterns and branches are checked knowing its type; a match
+	/// elaborated on its own has to work that type out from the patterns alone.
+	fn elab_match_app(
+		&mut self,
+		cx: &Ctx,
+		src: MatchSrc,
+		arg: S,
+		res: &V,
+		span: Span,
+	) -> ER<T> {
+		let (at, aty) = self.infer(cx, arg)?;
+		let res_t = self.k.quote(cx.depth() + 1, res)?;
+		let pi = Rc::new(Value::Pi(
+			Qty::Many,
+			aty,
+			Closure {
+				env: cx.env.clone(),
+				body: res_t,
+			},
+		));
+		let m = self.elab_match_check(cx, src, &pi, span)?;
+		// the kernel cannot infer a lambda's type, so the match carries it
+		let pi_t = self.k.quote(cx.depth(), &pi)?;
+		Ok(Rc::new(Term::App(annotate(m, pi_t), at)))
+	}
+
+	/// `let x [: T] = v`: the type as a term, the value as a term, and the type. Without an
+	/// annotation the type is whatever the value infers to.
+	fn let_head(&mut self, cx: &Ctx, ann: Option<&Spanned<Type>>, val: S) -> ER<(T, T, V)> {
+		match ann {
+			Some(t) => {
+				let (tt, _) = self.infer_sort(cx, S::T(t))?;
+				let tv = self.k.eval(&cx.env, &tt)?;
+				let vt = self.check(cx, val, &tv)?;
+				Ok((tt, vt, tv))
+			}
+			None => {
+				let (vt, vty) = self.infer(cx, val)?;
+				let tt = self.k.quote(cx.depth(), &vty)?;
+				Ok((tt, vt, vty))
+			}
+		}
+	}
+
 	fn check_inner(&mut self, cx: &Ctx, s: S, exp: &V, span: Span) -> ER<T> {
 		match node(s) {
 			Node::Fn(x, body) => {
@@ -826,6 +891,13 @@ impl Elab {
 					let bt = self.check(&cx2, body, &ret)?;
 					return Ok(Rc::new(Term::Lam(*q, x.item.as_str().into(), bt)));
 				}
+			}
+			Node::Let(x, ann, val, body) => {
+				let (tt, vt, vty) = self.let_head(cx, ann, val)?;
+				let vv = self.k.eval(&cx.env, &vt)?;
+				let cx2 = cx.define(&x.item, vty, vv);
+				let bt = self.check(&cx2, body, exp)?;
+				return Ok(Rc::new(Term::Let(x.item.as_str().into(), tt, vt, bt)));
 			}
 			Node::Prod(a, b, false) => {
 				if let Value::Sigma(_, dom, cl) = &**exp {
@@ -845,6 +917,12 @@ impl Elab {
 					return eerr(span, "a negative number where a `Nat` is expected");
 				}
 				return Ok(lit_nat(*n as u64));
+			}
+			Node::App(f, a) if matches!(node(f), Node::Match(_)) => {
+				let Node::Match(src) = node(f) else {
+					unreachable!()
+				};
+				return self.elab_match_app(cx, src, a, exp, span);
 			}
 			Node::App(..) => {
 				let (t, ty) = self.elab_app(cx, s, Some(exp))?;

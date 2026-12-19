@@ -663,12 +663,12 @@ let FnA n : (Type -> Type) -> Vec n Type -> Type -> Type
     ;
 ;
 
-# `lift g x1 ... xn` applies a pure `n`-argument function to `n` actions, running them in order:
-# `lift2` and `lift3` for any `n`, the way `B` is `.` for any number of arguments.
+# `lift g x1 ... xn` applies a pure `n`-argument function to `n` actions, running them in order.
+# It takes any number of arguments, the way `B` is `.` for any number of arguments.
 #
 #     lift g x1 ... xn = apply (... (apply (map g x1) x2) ...) xn
 #
-# `lift g = pure g`, `lift g x = map g x`, `lift g x y = lift2 g x y`, and so on. As with `B`,
+# `lift g = pure g`, `lift g x = map g x`, `lift g x y` runs both actions, and so on. As with `B`,
 # `as` is the telescope of the argument types of `g`; it is never written but worked out from
 # the type of `g` (a function `a1 -> ... -> an -> b`) or from how many actions follow, and it is
 # unrolled at elaboration time when it is known.

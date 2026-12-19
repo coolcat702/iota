@@ -45,7 +45,7 @@ let main : IO Unit =
     println (apply (map (@ a, b -> add (mul a 10) b ;) [1, 2]) [1, 2])
     > then (println (both_ways (Maybe:Val 3) (Maybe:Val 4)))
     > then (println (both_ways (Maybe:Val 3) Maybe:Nil))
-    > then (println (lift2 add [1, 2] [3, 4]))
+    > then (println (lift add [1, 2] [3, 4]))
     > then (println (sum [1, 2, 3, 4]))
     > then (println (product [1, 2, 3, 4]))
     > then (println (any (eq 3) [1, 2, 3]))
@@ -61,7 +61,7 @@ let main : IO Unit =
     > then (println (fold_map id [[1, 2], [3]]))
     > then (println (fold [Maybe:Val [1], Maybe:Nil, Maybe:Val [2]]))
     > then (println (map (add 1) r4))
-    > then (bind println (lift2 add (pure 20) (pure 22)))
+    > then (bind println (lift add (pure 20) (pure 22)))
     > then (for_each println [1, 2, 3])
     > then (println (sequence [Maybe:Val 1, Maybe:Val 2, Maybe:Val 3] > map last > or_else Maybe:Nil))
 ;

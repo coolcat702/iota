@@ -38,6 +38,6 @@ let unbox a : Box a -> a = @ ? Box:Box x -> x ;;
 let main : IO Unit =
     println (intro 7)
     > then (println (unbox (map (add 1) (Box:Box 1))))
-    > then (println (unbox (lift2 add (pure 3) (Box:Box 4))))
+    > then (println (unbox (lift add (pure 3) (Box:Box 4))))
     > then (println (unbox (bind (@ x -> return (mul x 2) ;) (Box:Box 21))))
 ;

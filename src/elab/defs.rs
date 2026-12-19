@@ -186,6 +186,15 @@ fn free_names_expr(e: &Spanned<Expr>, bound: &mut Vec<String>, out: &mut Vec<Str
 			free_names_expr(b, bound, out);
 			bound.pop();
 		}
+		Expr::Let(x, ann, v, b) => {
+			if let Some(t) = ann {
+				free_names_ty(t, bound, out);
+			}
+			free_names_expr(v, bound, out);
+			bound.push(x.item.clone());
+			free_names_expr(b, bound, out);
+			bound.pop();
+		}
 		Expr::Type(t) => free_names_ty(t, bound, out),
 		Expr::Named(_, v) => free_names_expr(v, bound, out),
 		_ => {}
@@ -252,6 +261,12 @@ fn expr_refs(e: &Spanned<Expr>, bound: &mut Vec<String>, out: &mut Vec<String>) 
 			expr_refs(b, bound, out);
 		}
 		Expr::Fn(x, b) => {
+			bound.push(x.item.clone());
+			expr_refs(b, bound, out);
+			bound.pop();
+		}
+		Expr::Let(x, _, v, b) => {
+			expr_refs(v, bound, out);
 			bound.push(x.item.clone());
 			expr_refs(b, bound, out);
 			bound.pop();
@@ -358,6 +373,90 @@ impl Elab {
 		self.zonk_rec(t, &ar, 0)
 	}
 
+	/// `lift n as f dict b g x1 .. xm` with a known telescope `as = [a1, .., ak]` is
+	/// `\g x1..xk. apply (.. (map g x1) ..) xk`, applied to what follows `b`. The definition
+	/// of `lift` recurses on `as`, which has no run-time form, so a call that leaves `as` open
+	/// cannot be lowered; with `as` written out the recursion is finished here, by evaluating
+	/// `lift` at its first five arguments and quoting what comes out. The result is bound by a
+	/// `let` that states its type, because the kernel checks a lambda against a known type and
+	/// cannot infer one. A `lift` whose telescope is not written out is left alone.
+	fn unroll_lift(&mut self, head: &T, zargs: &[T], fc: Arity) -> ER<Option<T>> {
+		use crate::dtt::nbe::{var, Env, Value};
+		let Some(tys) = telescope_items(&zargs[1]) else {
+			return Ok(None);
+		};
+		if tys.len() > 32 {
+			return Ok(None);
+		}
+		let Term::Global(name, lv) = &**head else {
+			return Ok(None);
+		};
+		let Some(gty) = self.k.globals.get(name).map(|g| g.ty.clone()) else {
+			return Ok(None);
+		};
+		// the variables the arguments mention are held as neutral values, so the result
+		// quotes back to terms over the same binders
+		let mut d = 0;
+		for a in &zargs[..5] {
+			free_depth(a, 0, fc, &mut d);
+		}
+		let mut env = Env::new(vec![]);
+		for i in 0..d {
+			env = env.push(var(i));
+		}
+		// `lift` unfolds once `g` is there too: apply it to a variable standing for `g`
+		let app = Term::app(head.clone(), zargs[..5].iter().cloned());
+		let v = self.k.eval(&env, &app)?;
+		let v = self.k.apply(&v, var(d))?;
+		let inner = self.unroll_nf(d + 1, &v)?;
+		if matches!(&*spine_t(&inner).0, Term::Global(n, _) if &**n == "lift" || n.starts_with("lift&")) {
+			// still a call of the recursion: it did not finish
+			return Ok(None);
+		}
+		let body: T = Rc::new(Term::Lam(Qty::Many, "g".into(), inner));
+		let mut tyv = self.k.eval(&Env::new(lv.clone()), &gty)?;
+		for a in &zargs[..5] {
+			let av = self.k.eval(&env, a)?;
+			tyv = match &*tyv {
+				Value::Pi(_, _, cl) => self.k.inst(cl, av)?,
+				_ => return Ok(None),
+			};
+		}
+		let ty = self.k.quote(d, &tyv)?;
+		let bound: T = Rc::new(Term::Let("lift".into(), ty, body, Term::var(0)));
+		Ok(Some(
+			zargs[5..]
+				.iter()
+				.fold(bound, |f, a| Rc::new(Term::App(f, a.clone()))),
+		))
+	}
+
+	/// `v` as a term, with the definitions of the `lift` group unfolded wherever they are
+	/// saturated, also when the result is a function (a plain quote leaves those folded).
+	fn unroll_nf(&mut self, depth: usize, v: &V) -> ER<T> {
+		use crate::dtt::nbe::{var, Head, Value};
+		let mut v = self.k.force(v)?;
+		for _ in 0..10_000 {
+			let next = match &*v {
+				Value::Neutral(Head::Global(n, lv), sp) if &**n == "lift" || n.starts_with("lift&") => {
+					self.k.unfold_raw(n, lv, sp)?
+				}
+				_ => None,
+			};
+			match next {
+				Some(r) => v = self.k.force(&r)?,
+				None => break,
+			}
+		}
+		match &*v {
+			Value::Lam(q, c) => {
+				let body = self.k.inst(c, var(depth))?;
+				Ok(Rc::new(Term::Lam(*q, "x".into(), self.unroll_nf(depth + 1, &body)?)))
+			}
+			_ => Ok(self.k.quote(depth, &v)?),
+		}
+	}
+
 	fn zonk_rec(&mut self, t: &T, ar: &HashMap<Name, Vec<usize>>, depth: u32) -> ER<T> {
 		let fc = arity_fn(ar);
 		let (head, args) = spine_t(t);
@@ -397,6 +496,19 @@ impl Elab {
 				}
 				// `B n as b c f g`: the arity `n` only exists to be given by name
 				if let Some(r) = unroll_compose(&zargs[1..], &fc) {
+					return Ok(r);
+				}
+				return Ok(zargs
+					.iter()
+					.fold(head.clone(), |f, a| Rc::new(Term::App(f, a.clone()))));
+			}
+			// `lift n as f dict b g x1 .. xm`: the same for the variadic lift
+			if &**name == "lift" && args.len() >= 5 {
+				let mut zargs = Vec::new();
+				for a in &args {
+					zargs.push(self.zonk_rec(a, ar, depth)?);
+				}
+				if let Some(r) = self.unroll_lift(&head, &zargs, &fc)? {
 					return Ok(r);
 				}
 				return Ok(zargs
@@ -2226,6 +2338,24 @@ fn beta(f: &T, args: &[T], fc: &dyn Fn(&Name, usize) -> usize) -> T {
 		f = Rc::new(Term::App(f, a.clone()));
 	}
 	f
+}
+
+/// How many of the innermost enclosing binders `t` refers to: one more than the largest index
+/// of a variable free in `t`, or 0 when it is closed.
+fn free_depth(t: &T, under: usize, fc: Arity, out: &mut usize) {
+	match &**t {
+		Term::Var(i) => {
+			if *i >= under {
+				*out = (*out).max(*i - under + 1);
+			}
+		}
+		_ => {
+			map_children(t, under, fc, &mut |c, d| {
+				free_depth(c, d, fc, out);
+				c.clone()
+			});
+		}
+	}
 }
 
 /// The argument types of a telescope `Cons (a1 * Cons (a2 * .. Nil))`, if it is written out.

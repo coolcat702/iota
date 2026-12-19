@@ -1,0 +1,39 @@
+# `let x = e in body`: local definitions, with an optional type or a pattern
+# out: 9
+# out: 5
+# out: 25
+# out: 7
+# out: [3, 5, 7]
+# out: 15
+# out: 2
+# out: hi there
+module Main |=
+
+let square_sum : Int
+    = let sq : Int -> Int = @y -> mul y y; in add (sq 3) (sq 4);
+
+# a pattern on the left
+let total : Int
+    = let (a * b) = (3 * 4) in add a b;
+
+# the body of a `let` ends at the `;` of the lambda around it
+let doubled_plus_one : List Int -> List Int
+    = map (@n -> let d = mul n 2 in add d 1;);
+
+# the type of `tl` mentions `one`, which only reduces because the body sees its value
+let vec_sum : Int
+    = let one : Nat = 1 in
+      let tl : Vec one Int = Vec:Cons (8 * Vec:Nil) in
+      let both : Vec 2 Int = Vec:Cons (7 * tl) in
+      foldr add 0 both;
+
+let main : IO Unit
+    = println (show (let x = 3 in mul x x))
+    > then (println (show (let x : Int = 4 in add x 1)))
+    > then (println (show square_sum))
+    > then (println (show total))
+    > then (println (show (doubled_plus_one [1, 2, 3])))
+    > then (println (show vec_sum))
+    > then (println (show (let x = 1 in let x = add x 1 in x)))
+    > then (let msg = "hi" in println (append msg " there"))
+;

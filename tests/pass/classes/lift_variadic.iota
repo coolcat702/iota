@@ -1,0 +1,40 @@
+# `lift` for any number of arguments, and `sequence` / `traverse`, which are built on it
+# out: Val 3
+# out: Val 6
+# out: Val 10
+# out: [11, 21, 12, 22]
+# out: Val 7
+# out: Val [2, 3, 4]
+# out: Nil
+# out: Val [1, 2]
+# out: Val 4
+module Main |=
+
+let add3 : Int -> Int -> Int -> Int
+    = @a, b, c -> add a (add b c);
+;
+
+let add4 : Int -> Int -> Int -> Int -> Int
+    = @a, b, c, d -> add a (add b (add c d));
+;
+
+# generic in the applicative, so the telescope's types are local variables
+let pair_up (f : Applicative) a b : f a -> f b -> f (a * b)
+    = @x, y -> lift (@a, b -> (a * b);) x y;
+;
+
+let first_of (f : Applicative) a b : f (a * b) -> f a
+    = map fst
+;
+
+let main : IO Unit
+    = println (show (lift (add 1) (Maybe:Val 2)))
+    > then (println (show (lift add3 (Maybe:Val 1) (Maybe:Val 2) (Maybe:Val 3))))
+    > then (println (show (lift add4 (Maybe:Val 1) (Maybe:Val 2) (Maybe:Val 3) (Maybe:Val 4))))
+    > then (println (show (lift add [1, 2] [10, 20])))
+    > then (println (show (first_of (pair_up (Maybe:Val 7) (Maybe:Val 8)))))
+    > then (println (show (traverse (@x -> Maybe:Val (add x 1);) [1, 2, 3])))
+    > then (println (show (sequence [Maybe:Val 1, Maybe:Nil])))
+    > then (println (show (sequence [Maybe:Val 1, Maybe:Val 2])))
+    > then (println (show (lift add3 (Maybe:Val 1) (Maybe:Val 1) (Maybe:Val 2))))
+;
