@@ -1,0 +1,579 @@
+module Lexer |=
+
+# The Iota lexer
+#
+#     import compiler/lexer.iota
+#
+#     Lexer:lex "let x : Int = 1;"
+#       = Right [(Let * (0 * 3)), (Ident "x" * (4 * 5)), (Colon * (6 * 7)), ...]
+#
+# Offsets and spans count characters (not bytes) from 0. Number literals keep their source text,
+# turning them into values is the parser's job. Lexing stops at the first error.
+
+import std/str.iota
+
+export Token
+type Token
+    = Ident String + Let + In + Semi + TypeKw + Class + Instance + Module + Import + Export
+    + Question + Amp + Dollar + At + Models + Colon + Eq + Arrow + Star + Plus + Tilde + Comma
+    + Underscore + StringLit String + IntLit String + WideLit String + FloatLit String
+    + CharLit Char + Nil + LAngle + RAngle + LBracket + RBracket + LParen + RParen
+;
+
+# [start, end)
+export Span
+type Span = Int * Int;
+
+export Spanned
+type Spanned = Token * Span;
+
+export LexError
+type LexError = String * Int;
+
+export Lexed
+type Lexed = Either LexError (List Spanned);
+
+export lex
+let lex : String -> Lexed
+    = @src -> lex_from 0 src [];
+;
+
+# `pos` is the offset of the first character. `acc` is the tokens so far, last one first
+let lex_from : Int -> String -> List Spanned -> Lexed
+    = @ ? _, [], acc                     -> Either:Right (reverse acc)
+        ? pos, List:Cons (c * rest), acc -> step pos c rest acc
+    ;
+;
+
+let step : Int -> Char -> String -> List Spanned -> Lexed
+    = @pos, c, rest, acc ->
+        cond (is_white c) (lex_from (succ pos) rest acc)
+      < cond (eq c '#') (comment pos rest acc)
+      < cond (eq c '"') (string_lit pos rest acc)
+      < cond (eq c '\'') (char_lit pos rest acc)
+      < cond (Str:is_alpha c) (ident pos c rest acc)
+      < cond (number_ahead c rest) (number pos c rest acc)
+      < symbol pos c rest acc
+    ;
+;
+
+let emit : Token -> Int -> Int -> String -> List Spanned -> Lexed
+    = @tok, width, pos, rest, acc ->
+        lex_from (add pos width) rest (cons (tok * (pos * add pos width)) acc)
+    ;
+;
+
+let fail : String -> Int -> Lexed
+    = Either:Left ~ pair
+;
+
+# ---- characters ----
+
+let is_white : Char -> Bool
+    = fork or (fork or (eq ' ') (eq '\t')) (fork or (fork or (eq '\n') (eq '\r')) (eq '\x0c'))
+;
+
+# the value of a hexadecimal digit, or -1
+let hex_val : Char -> Int
+    = @c -> cond (Str:is_digit c) (sub (ord c) 48)
+      < cond (and (gre c 'a') (lse c 'f')) (add 10 (sub (ord c) 97))
+      < cond (and (gre c 'A') (lse c 'F')) (add 10 (sub (ord c) 65))
+        -1;
+;
+
+let is_hex : Char -> Bool
+    = lse 0 ~ hex_val
+;
+
+let is_ident_char : Char -> Bool
+    = fork or Str:is_alnum
+    < fork or
+        (fork or (eq '_') (eq '-'))
+        (fork or (eq '.') (eq '/'))
+;
+
+let is_sign : Char -> Bool
+    = fork or (eq '+') (eq '-')
+;
+
+let is_not_newline : Char -> Bool
+    = fork and (neq '\n') (neq '\r')
+;
+
+let split_while : (Char -> Bool) -> String -> (String * String)
+    = flip split_loop []
+;
+
+# `done` is the prefix so far, last character first
+let split_loop : (Char -> Bool) -> String -> String -> (String * String)
+    = @ ? _, done, [] -> pair (reverse done) []
+        ? keep, done, s $ List:Cons (c * cs) ->
+            cond (keep c)
+                (split_loop keep (cons c done) cs)
+                (pair (reverse done) s)
+    ;
+;
+
+# ---- comments ----
+
+let comment : Int -> String -> List Spanned -> Lexed
+    = @pos, rest, acc -> after_comment pos (split_while is_not_newline rest) acc;
+;
+
+let after_comment : Int -> (String * String) -> List Spanned -> Lexed
+    = @ ? pos, (body * []), acc                    -> lex_from (add pos (succ (len body))) [] acc
+        ? pos, (body * List:Cons (_ * after)), acc -> lex_from (add pos (add 2 (len body))) after acc
+    ;
+;
+
+# ---- identifiers and keywords ----
+
+let ident : Int -> Char -> String -> List Spanned -> Lexed
+    = @pos, c, rest, acc -> ident_word pos c (split_while is_ident_char rest) acc;
+;
+
+# `c` and `more` make up the word
+let ident_word : Int -> Char -> (String * String) -> List Spanned -> Lexed
+    = @? pos, c, (more * rest), acc -> emit (keyword (cons c more)) (succ (len more)) pos rest acc;
+;
+
+let keyword : String -> Token
+    = keyword_in [
+        ("let" * Token:Let),
+        ("in" * Token:In),
+        ("type" * Token:TypeKw),
+        ("class" * Token:Class),
+        ("instance" * Token:Instance),
+        ("module" * Token:Module),
+        ("import" * Token:Import),
+        ("export" * Token:Export)
+    ]
+;
+
+let keyword_in : List (String * Token) -> String -> Token
+    = @ ? [], word                         -> Token:Ident word
+        ? List:Cons ((k * t) * more), word -> cond (eq k word) t (keyword_in more word)
+    ;
+;
+
+# ---- punctuation ----
+
+let symbol : Int -> Char -> String -> List Spanned -> Lexed
+    = @ pos, c, rest, acc ->
+        cond (eq c '[') (bracket pos rest acc)
+      < cond (eq c '|') (bar pos rest acc)
+      < cond (eq c '-') (dash pos rest acc)
+      < single pos c rest acc
+    ;
+;
+
+# `[]` is one token, a `[` that is not followed by `]` another
+let bracket : Int -> String -> List Spanned -> Lexed
+    = @ ? pos, List:Cons (']' * rest), acc -> emit Token:Nil 2 pos rest acc
+        ? pos, rest, acc                   -> emit Token:LBracket 1 pos rest acc
+    ;
+;
+
+# only `|=` exists
+let bar : Int -> String -> List Spanned -> Lexed
+    = @ ? pos, List:Cons ('=' * rest), acc -> emit Token:Models 2 pos rest acc
+        ? pos, _, _                        -> fail "unexpected character '|'" pos
+    ;
+;
+
+# `->` (a `-` in front of a number is part of the number and never gets here)
+let dash : Int -> String -> List (Token * (Int * Int)) -> Lexed
+    = @ ? pos, List:Cons ('>' * rest), acc -> emit Token:Arrow 2 pos rest acc
+        ? pos, _, _                        -> fail "unexpected character '-'" pos
+    ;
+;
+
+let single : Int -> Char -> String -> List Spanned -> Lexed
+    = @pos, c, rest, acc -> single_with (punct c) c pos rest acc;
+;
+
+let single_with
+    : Maybe Token -> Char -> Int -> String -> List Spanned -> Lexed
+    = @ ? Maybe:Val t, _, pos, rest, acc -> emit t 1 pos rest acc
+        ? Maybe:Nil, c, pos, _, _        -> fail (concat "unexpected character '" (concat [c] "'")) pos
+    ;
+;
+
+let punct : Char -> Maybe Token
+    = punct_in [
+        (';' * Token:Semi),
+        ('?' * Token:Question),
+        ('&' * Token:Amp),
+        ('$' * Token:Dollar),
+        ('@' * Token:At),
+        (':' * Token:Colon),
+        ('=' * Token:Eq),
+        ('*' * Token:Star),
+        ('+' * Token:Plus),
+        ('~' * Token:Tilde),
+        (',' * Token:Comma),
+        ('_' * Token:Underscore),
+        ('<' * Token:LAngle),
+        ('>' * Token:RAngle),
+        (']' * Token:RBracket),
+        ('(' * Token:LParen),
+        (')' * Token:RParen)
+    ]
+;
+
+let punct_in : List (Char * Token) -> Char -> Maybe Token
+    = @ ? [], _                         -> Maybe:Nil
+        ? List:Cons ((k * t) * more), c -> cond (eq k c) (Maybe:Val t) (punct_in more c)
+    ;
+;
+
+# ---- numbers ----
+
+# A number is an optional sign, digits, and optionally a `.` with more digits.
+# The digits before the `.` may be missing (`.5`, `-.5`).
+let number_ahead : Char -> String -> Bool
+    = @ c, rest ->
+        cond (Str:is_digit c) Bool:True
+      < cond (eq c '.') (dot_digit rest)
+      < cond (is_sign c) (or (starts_digit rest) (starts_dot_digit rest))
+        Bool:False
+    ;
+;
+
+let starts_digit : String -> Bool
+    = @ ? []                 -> Bool:False
+        ? List:Cons (c * _)  -> Str:is_digit c
+    ;
+;
+
+let starts_dot_digit : String -> Bool
+    = @ ? List:Cons ('.' * rest) -> dot_digit rest
+        ? _                      -> Bool:False
+    ;
+;
+
+# does the text start with a digit? (what follows a `.`)
+let dot_digit : String -> Bool = starts_digit;
+
+# a number starts with `c` and goes on with `rest` (see `number_ahead`)
+let number : Int -> Char -> String -> List Spanned -> Lexed
+    = @pos, c, rest, acc ->
+        cond (is_sign c)
+            (number_whole pos [c] (split_while Str:is_digit rest) acc)
+            (number_whole pos [] (split_while Str:is_digit (cons c rest)) acc)
+    ;
+;
+
+# `sign` is "", "+" or "-"; `ds` are the digits before a possible `.` and `s` is the text after them
+let number_whole : Int -> String -> (String * String) -> List (Token * (Int * Int)) -> Lexed
+    = @? pos, sign, (ds * s), acc ->
+        cond (starts_dot_digit s)
+            (float_lit pos sign ds (split_while Str:is_digit (drop 1 s)) acc)
+            (int_lit pos sign ds s acc)
+    ;
+;
+
+# `fs` are the digits after the `.`
+let float_lit : Int -> String -> String -> (String * String) -> List Spanned -> Lexed
+    = @? pos, sign, ds, (fs * rest), acc ->
+            emit (Token:FloatLit < concat sign < concat ds < cons '.' fs)
+                (add (over add len sign ds) (succ < len fs)) pos rest acc
+    ;
+;
+
+let int_lit : Int -> String -> String -> String -> List (Token * (Int * Int)) -> Lexed
+    = @pos, sign, ds, rest, acc ->
+        cond (is_empty sign)
+            (emit (unsigned_integer ds) (len ds) pos rest acc)
+      < cond (fits_i32 sign ds)
+            (emit (Token:IntLit (concat sign ds)) (succ < len ds) pos rest acc)
+            (fail "integer literal does not fit in 32 bits" pos)
+    ;
+;
+
+let unsigned_integer : String -> Token
+    = @ds -> cond (gre (len ds) 10)
+        (Token:WideLit ds)
+        (Token:IntLit ds);
+;
+
+# does the signed number fit an `Int`? Compared as text so it can't overflow: -2147483648
+# is the smallest, 2147483647 the largest
+let fits_i32 : String -> String -> Bool
+    = @sign, ds -> fits_digits (cond (eq sign "-") "2147483648" "2147483647") (drop_while (eq '0') ds);
+;
+
+# is the digit string (no leading zeros) at most the limit?
+let fits_digits : String -> String -> Bool
+    = @limit, ds ->
+        cond (ls (len ds) (len limit)) Bool:True
+      < cond (gr (len ds) (len limit)) Bool:False
+      < digits_le ds limit
+    ;
+;
+
+# for strings of the same length: is `a` at most `b`?
+let digits_le : String -> String -> Bool
+    = @ ? [], _                                  -> Bool:True
+        ? _, []                                  -> Bool:True
+        ? List:Cons (a * as), List:Cons (b * bs) ->
+            cond (ls (ord a) (ord b)) Bool:True
+          < cond (gr (ord a) (ord b)) Bool:False (digits_le as bs)
+    ;
+;
+
+# ---- string literals ----
+
+# `rest` is the text after the opening quote
+let string_lit : Int -> String -> List Spanned -> Lexed
+    = @pos, rest, acc -> after_string pos (string_body [] rest) acc;
+;
+
+# Finds the closing quote. A backslash takes the next character (anything but a newline) along
+# with it, so `\"` does not close the string. Gives the text between the quotes as written, and
+# what follows the closing quote.
+let string_body : String -> String -> Maybe (String * String)
+    = @ ? _, []                       -> Maybe:Nil
+        ? raw, List:Cons ('"' * rest) -> Maybe:Val (reverse raw * rest)
+        ? _, List:Cons ('\\' * [])    -> Maybe:Nil
+        ? raw, List:Cons ('\\' * List:Cons ('\r' * List:Cons ('\n' * rest))) ->
+            string_body raw rest
+        ? raw, List:Cons ('\\' * List:Cons ('\n' * rest)) ->
+            string_body raw rest
+        ? raw, List:Cons ('\\' * List:Cons ('\r' * rest)) ->
+            string_body raw rest
+        ? raw, List:Cons ('\\' * List:Cons (c * rest)) ->
+            string_body (cons c (cons '\\' raw)) rest
+        ? raw, List:Cons (c * rest) ->
+            cond (is_line_break c) Maybe:Nil
+          < string_body (cons c raw) rest
+    ;
+;
+
+let is_line_break : Char -> Bool
+    = fork or (eq '\n') (eq '\r')
+;
+
+let after_string : Int -> Maybe (String * String) -> List Spanned -> Lexed
+    = @ ? pos, Maybe:Nil, _                -> fail "unterminated string literal" pos
+        ? pos, Maybe:Val (raw * rest), acc -> emit (Token:StringLit (decode raw)) (add 2 (len raw)) pos rest acc
+    ;
+;
+
+# ---- character literals ----
+
+# `rest` is the text after the opening quote
+let char_lit : Int -> String -> List Spanned -> Lexed
+    = @pos, rest, acc -> after_char pos (char_inner rest) acc;
+;
+
+# `\xHH`, `\u{H...}`, a backslash and one other character, or one other character.
+# Gives the literal as written (without the quotes) and the text after the closing quote.
+let char_inner : String -> Maybe (String * String)
+    = @ ? List:Cons ('\\' * rest)                 -> escaped_char rest
+        ? List:Cons (c * List:Cons ('\'' * rest)) -> cond (eq c '\'') Maybe:Nil (Maybe:Val ([c] * rest))
+        ? _                                       -> Maybe:Nil
+    ;
+;
+
+# the text after the backslash
+let escaped_char : String -> Maybe (String * String)
+    = @rest -> first_of (hex_form rest) (first_of (unicode_form rest) (plain_form rest));
+;
+
+# the first alternative that matched (the second is only worked out if the first failed)
+let first_of : Maybe (String * String) -> Maybe (String * String) -> Maybe (String * String)
+    = @ ? Maybe:Val x, _ -> Maybe:Val x
+        ? Maybe:Nil, y   -> y
+    ;
+;
+
+# `x` and two hex digits
+let hex_form : String -> Maybe (String * String)
+    = @ ? List:Cons ('x' * List:Cons (a * List:Cons (b * List:Cons ('\'' * rest)))) ->
+            cond (and (is_hex a) (is_hex b)) (Maybe:Val (['\\', 'x', a, b] * rest)) Maybe:Nil
+        ? _ -> Maybe:Nil
+    ;
+;
+
+# `u{`, one or more hex digits and `}`
+let unicode_form : String -> Maybe (String * String)
+    = @ ? List:Cons ('u' * List:Cons ('{' * rest)) -> unicode_digits (split_while is_hex rest)
+        ? _                                        -> Maybe:Nil
+    ;
+;
+
+# `hs` are the hex digits, `after` is the text after them
+let unicode_digits : (String * String) -> Maybe (String * String)
+    = @ ? ([] * _)                                         -> Maybe:Nil
+        ? (hs * List:Cons ('}' * List:Cons ('\'' * rest))) -> Maybe:Val (concat ['\\', 'u', '{'] (concat hs ['}']) * rest)
+        ? _                                                -> Maybe:Nil
+    ;
+;
+
+# a backslash and any one character but a newline
+let plain_form : String -> Maybe (String * String)
+    = @ ? List:Cons (e * List:Cons ('\'' * rest)) -> cond (eq e '\n') Maybe:Nil (Maybe:Val (['\\', e] * rest))
+        ? _                                       -> Maybe:Nil
+    ;
+;
+
+let after_char : Int -> Maybe (String * String) -> List Spanned -> Lexed
+    = @ ? pos, Maybe:Nil, _                  -> fail "invalid character literal" pos
+        ? pos, Maybe:Val (inner * rest), acc -> emit (Token:CharLit (first_char (decode inner))) (add 2 (len inner)) pos rest acc
+    ;
+;
+
+let first_char : String -> Char
+    = @ ? []                -> '\x00'
+        ? List:Cons (c * _) -> c
+    ;
+;
+
+# ---- escape sequences ----
+
+# Resolves the escapes of a string or character literal (the text between the quotes):
+# `\n \t \r \0 \e \a`, `\xHH`, `\u{H...}`, and for any other character after a backslash that
+# character itself (so `\\`, `\'` and `\"` are what they look like). A malformed `\x` stays as
+# the letter `x` and the digits that were there. A bad `\u{...}` becomes U+FFFD.
+export decode
+let decode : String -> String
+    = decode_loop []
+;
+
+# `acc` holds the result so far, last character first
+let decode_loop : String -> String -> String
+    = @ ? acc, []                        -> reverse acc
+        ? acc, List:Cons ('\\' * rest)   -> decode_escape acc rest
+        ? acc, List:Cons (c * rest)      -> decode_loop (cons c acc) rest
+    ;
+;
+
+# the text after a backslash
+let decode_escape : String -> String -> String
+    = @ ? acc, []                                       -> decode_loop (cons '\\' acc) []
+        ? acc, List:Cons ('\n' * rest)                  -> decode_loop acc rest
+        ? acc, List:Cons ('n' * rest)                   -> decode_loop (cons '\n' acc) rest
+        ? acc, List:Cons ('t' * rest)                   -> decode_loop (cons '\t' acc) rest
+        ? acc, List:Cons ('r' * rest)                   -> decode_loop (cons '\r' acc) rest
+        ? acc, List:Cons ('0' * rest)                   -> decode_loop (cons (chr 0) acc) rest
+        ? acc, List:Cons ('e' * rest)                   -> decode_loop (cons (chr 27) acc) rest
+        ? acc, List:Cons ('a' * rest)                   -> decode_loop (cons (chr 7) acc) rest
+        ? acc, List:Cons ('x' * rest)                   -> decode_hex acc (take_while is_hex (take 2 rest)) rest
+        ? acc, List:Cons ('u' * List:Cons ('{' * rest)) -> decode_unicode acc (split_while is_hex rest)
+        ? acc, List:Cons (c * rest)                     -> decode_loop (cons c acc) rest
+    ;
+;
+
+# `\x` has been read; `hs` are the (up to two) hex digits that follow it
+let decode_hex : String -> String -> String -> String
+    = @acc, hs, rest ->
+        cond (eq (len hs) 2)
+            (decode_loop (cons (scalar (hex_value hs)) acc) (drop 2 rest))
+            (decode_loop (push_all acc < cons 'x' hs) (drop (len hs) rest))
+    ;
+;
+
+ # puts the characters on the reversed result, one after the other
+let push_all : String -> String -> String
+    = foldl (flip cons)
+;
+
+# `\u{` has been read. `hs` are the hex digits after it and `rest` starts where the closing `}`
+# should be
+let decode_unicode : String -> (String * String) -> String
+    = @ ? acc, (hs * List:Cons ('}' * rest)) ->
+            decode_loop (cons (cond (is_empty hs) (chr 65533) (scalar (hex_value hs))) acc) rest
+        ? acc, (_ * rest) -> decode_loop (cons (chr 65533) acc) rest
+    ;
+;
+
+# the value of hex digits. Anything above the largest code point stays above it, so a number
+# that's way too big can't wrap around
+let hex_value : String -> Int
+    = foldl (@acc, c -> cond (gr acc 1114111) acc (add (mul 16 acc) (hex_val c));) 0
+;
+
+# the character with that code point, or U+FFFD if there is none (too large, or a surrogate)
+let scalar : Int -> Char
+    = @n ->
+        cond (or (gr n 1114111) (and (gre n 55296) (lse n 57343))) (chr 65533) (chr n)
+    ;
+;
+
+# ---- showing tokens ----
+
+# `0..3 Let`, `4..5 Ident x`: the span and the token on one line
+export render_spanned
+let render_spanned : Spanned -> String
+    = @? (tok * start * stop) ->
+        concat (show start) (concat ".." (concat (show stop) (cons ' ' (render tok))))
+    ;
+;
+
+# Text and character literals show their value with the unprintable characters escaped.
+export render
+let render : Token -> String
+    = @ ? Token:Ident s     -> concat "Ident " s
+        ? Token:StringLit s -> concat "StringLit \"" (concat (escape '"' s) "\"")
+        ? Token:IntLit s    -> concat "IntLit " s
+        ? Token:WideLit s   -> concat "WideLit " s
+        ? Token:FloatLit s  -> concat "FloatLit " s
+        ? Token:CharLit c   -> concat "CharLit '" (concat (escape '\'' [c]) "'")
+        ? Token:Let         -> "Let"
+        ? Token:In          -> "In"
+        ? Token:Semi        -> "Semi"
+        ? Token:TypeKw      -> "TypeKw"
+        ? Token:Class       -> "Class"
+        ? Token:Instance    -> "Instance"
+        ? Token:Module      -> "Module"
+        ? Token:Import      -> "Import"
+        ? Token:Export      -> "Export"
+        ? Token:Question    -> "Question"
+        ? Token:Amp         -> "Amp"
+        ? Token:Dollar      -> "Dollar"
+        ? Token:At          -> "At"
+        ? Token:Models      -> "Models"
+        ? Token:Colon       -> "Colon"
+        ? Token:Eq          -> "Eq"
+        ? Token:Arrow       -> "Arrow"
+        ? Token:Star        -> "Star"
+        ? Token:Plus        -> "Plus"
+        ? Token:Tilde       -> "Tilde"
+        ? Token:Comma       -> "Comma"
+        ? Token:Underscore  -> "Underscore"
+        ? Token:Nil         -> "Nil"
+        ? Token:LAngle      -> "LAngle"
+        ? Token:RAngle      -> "RAngle"
+        ? Token:LBracket    -> "LBracket"
+        ? Token:RBracket    -> "RBracket"
+        ? Token:LParen      -> "LParen"
+        ? Token:RParen      -> "RParen"
+    ;
+;
+
+# `quote` is the quotation mark of the literal, which needs a backslash inside it
+let escape : Char -> String -> String
+    = @quote, s -> concat_map (escape_char quote) s;
+;
+
+let escape_char : Char -> Char -> String
+    = @quote, c ->
+        cond (eq c '\n') "\\n"
+      < cond (eq c '\t') "\\t"
+      < cond (eq c '\r') "\\r"
+      < cond (eq c '\\') "\\\\"
+      < cond (eq c quote) ['\\', quote]
+      < cond (or (ls (ord c) 32) (eq (ord c) 127)) (concat "\\u{" (concat (hex_text (ord c)) "}"))
+        [c]
+    ;
+;
+
+# lowercase hex
+let hex_text : Int -> String
+    = @n -> cond (ls n 16) [hex_char n] (concat (hex_text (div n 16)) [hex_char (mod n 16)]);
+;
+
+let hex_char : Int -> Char
+    = @d -> cond (ls d 10) (chr (add 48 d)) (chr (add 87 d));
+;

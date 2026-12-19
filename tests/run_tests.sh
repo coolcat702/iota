@@ -7,6 +7,9 @@
 #                                   Each program is built twice, with the normal optimizer and
 #                                   with `--opt-mode aggressive`, and both must print the same.
 #   tests/pass/<area>/lib/          helper modules imported by the tests; not run themselves
+#   compiler/*_test.iota            tests of the self-hosted compiler, run like tests/pass (an
+#                                   import path cannot start with `..`, so they sit next to
+#                                   the modules they test)
 #   tests/fail/<area>/<name>.iota   must be REJECTED at compile time with an error, and the
 #                                   compiler must not crash. An optional `# error: <text>`
 #                                   header requires <text> to appear in the diagnostics.
@@ -31,7 +34,7 @@ crash_re='internal compiler error|panicked|RUST_BACKTRACE'
 selected() { [ -z "$FILTER" ] || [[ "$1" == *"$FILTER"* ]]; }
 note() { echo "FAIL  $1: $2"; fail=$((fail + 1)); }
 
-for f in tests/pass/*/*.iota; do
+for f in tests/pass/*/*.iota compiler/*_test.iota; do
 	selected "$f" || continue
 	want=$(grep '^# out:' "$f" | sed 's/^# out: \{0,1\}//')
 	has_out=$(grep -c '^# out:' "$f")
