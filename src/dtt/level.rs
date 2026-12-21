@@ -63,14 +63,17 @@ impl Level {
 	}
 
 	pub fn max(&self, o: &Level) -> Level {
-		let mut vars = self.vars.clone();
+		let mut l = self.clone();
+		l.max_assign(o);
+		l
+	}
+
+	/// `self = max(self, o)`, without copying `self`
+	pub fn max_assign(&mut self, o: &Level) {
+		self.c = self.c.max(o.c);
 		for (v, k) in &o.vars {
-			let e = vars.entry(*v).or_insert(*k);
+			let e = self.vars.entry(*v).or_insert(*k);
 			*e = (*e).max(*k);
-		}
-		Level {
-			c: self.c.max(o.c),
-			vars,
 		}
 	}
 
@@ -86,7 +89,7 @@ impl Level {
 				LVar::Param(i) if (*i as usize) < args.len() => args[*i as usize].add(*k),
 				_ => Level::var(*v).add(*k),
 			};
-			out = out.max(&part);
+			out.max_assign(&part);
 		}
 		out
 	}
@@ -99,7 +102,7 @@ impl Level {
 				LVar::Meta(m) => sol.get(m).cloned().unwrap_or_default().add(*k),
 				_ => Level::var(*v).add(*k),
 			};
-			out = out.max(&part);
+			out.max_assign(&part);
 		}
 		out
 	}
@@ -235,7 +238,7 @@ impl Level {
 				LVar::Meta(m) if Some(*m) != skip && sol.contains_key(m) => sol[m].add(*k),
 				_ => Level::var(*v).add(*k),
 			};
-			out = out.max(&part);
+			out.max_assign(&part);
 		}
 		out
 	}
@@ -379,13 +382,34 @@ fn solve_open_merged(
 	cs: &[LevelConstraint],
 	progress: &mut dyn FnMut(usize),
 ) -> Result<HashMap<u32, Level>, String> {
+	let diverges = || {
+		"universe levels do not converge: a level would have to be larger than itself".to_string()
+	};
+	// The solutions are kept substituted into each other (no solution mentions a variable that
+	// has a solution), so reading a level takes one pass, and a new solution is substituted into
+	// the others as it is made. And only a constraint that mentions a variable whose solution
+	// changed can have stopped holding, so those are the only ones looked at again.
 	let mut sol: HashMap<u32, Level> = HashMap::new();
+	// the constraints that mention a variable (on either side)
+	let mut mentions: HashMap<u32, Vec<usize>> = HashMap::new();
+	for (i, c) in cs.iter().enumerate() {
+		for m in c.lhs.metas().into_iter().chain(c.rhs.metas()) {
+			let v = mentions.entry(m).or_default();
+			if v.last() != Some(&i) {
+				v.push(i);
+			}
+		}
+	}
+	let mut dirty = vec![true; cs.len()];
 	for round in 0..10_000 {
 		progress(round);
 		let mut changed = false;
-		for c in cs {
-			let lhs = apply(&c.lhs, &sol);
-			let rhs = apply(&c.rhs, &sol);
+		for (i, c) in cs.iter().enumerate() {
+			if !std::mem::take(&mut dirty[i]) {
+				continue;
+			}
+			let lhs = c.lhs.subst_solved(&sol);
+			let rhs = c.rhs.subst_solved(&sol);
 			if lhs.leq_rigid(&rhs) {
 				continue;
 			}
@@ -394,6 +418,8 @@ fn solve_open_merged(
 				LVar::Meta(m) => Some((*m, *k)),
 				_ => None,
 			});
+			// the variables whose solution changes
+			let mut touched: Vec<u32> = Vec::new();
 			match target {
 				Some((m, k)) => {
 					let mut need = Level::zero();
@@ -412,13 +438,26 @@ fn solve_open_merged(
 						need = need.max(&part);
 					}
 					let old = sol.get(&m).cloned().unwrap_or_default();
-					let new = old.max(&need);
+					let mut new = old.max(&need);
+					// `m >= m + j` has no solution for `j > 0`; `m >= m` says nothing
+					match new.vars.remove(&LVar::Meta(m)) {
+						Some(j) if j > 0 => return Err(diverges()),
+						_ => {}
+					}
 					if new.c > 1_000_000 || new.vars.values().any(|k| *k > 1_000_000) {
-						return Err("universe levels do not converge: a level would have to be larger than itself".to_string());
+						return Err(diverges());
 					}
 					if new != old {
+						// the others read `m` as its new solution
+						let one = HashMap::from([(m, new.clone())]);
+						for (o, l) in sol.iter_mut() {
+							if l.vars.contains_key(&LVar::Meta(m)) {
+								*l = l.subst_solved(&one);
+								touched.push(*o);
+							}
+						}
 						sol.insert(m, new);
-						changed = true;
+						touched.push(m);
 					}
 				}
 				None => {
@@ -430,33 +469,94 @@ fn solve_open_merged(
 							c.lhs, c.rhs, c.why
 						));
 					}
+					let zero = HashMap::from_iter(ms.iter().map(|m| (*m, Level::zero())));
+					for (o, l) in sol.iter_mut() {
+						if l.vars.keys().any(|v| matches!(v, LVar::Meta(m) if zero.contains_key(m))) {
+							*l = l.subst_solved(&zero);
+							touched.push(*o);
+						}
+					}
 					for m in ms {
 						sol.insert(m, Level::zero());
+						touched.push(m);
 					}
-					changed = true;
+				}
+			}
+			if !touched.is_empty() {
+				changed = true;
+				// this one is looked at again too, as in the next round of a full sweep
+				dirty[i] = true;
+				for m in touched {
+					for &j in mentions.get(&m).map_or(&[][..], |v| &v[..]) {
+						dirty[j] = true;
+					}
 				}
 			}
 		}
 		if !changed {
-			// express the solutions in terms of the free variables only
-			for _ in 0..100 {
-				let snapshot = sol.clone();
-				let mut moved = false;
-				for (m, l) in snapshot.iter() {
-					// a solution is not substituted into itself (and the map is not copied
-					// per entry: that made this sweep quadratic in the number of solutions)
-					let n = l.subst_solved_except(&snapshot, Some(*m));
-					if n != *l {
-						sol.insert(*m, n);
-						moved = true;
-					}
-				}
-				if !moved {
-					break;
-				}
-			}
 			return Ok(sol);
 		}
 	}
-	Err("universe levels do not converge: a level would have to be larger than itself".to_string())
+	Err(diverges())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn le(lhs: Level, rhs: Level) -> LevelConstraint {
+		LevelConstraint {
+			lhs,
+			rhs,
+			why: String::new(),
+		}
+	}
+
+	#[test]
+	fn a_chain_of_solutions_reads_as_the_last_one() {
+		// 3 <= ?0, ?0 + 1 <= ?1, ?1 <= ?2
+		let cs = vec![
+			le(Level::konst(3), Level::meta(0)),
+			le(Level::meta(0).add(1), Level::meta(1)),
+			le(Level::meta(1), Level::meta(2)),
+		];
+		let sol = solve_open(&cs).unwrap();
+		assert_eq!(sol[&0], Level::konst(3));
+		assert_eq!(sol[&1], Level::konst(4));
+		assert_eq!(sol[&2], Level::konst(4));
+	}
+
+	#[test]
+	fn a_later_solution_reaches_the_ones_that_mention_it() {
+		// ?0 <= ?1 comes first, then 2 <= ?0 raises ?0 (and so ?1)
+		let cs = vec![
+			le(Level::meta(0), Level::meta(1)),
+			le(Level::konst(2), Level::meta(0)),
+		];
+		let sol = solve_open(&cs).unwrap();
+		assert_eq!(sol[&0], Level::konst(2));
+		assert_eq!(sol[&1], Level::konst(2));
+	}
+
+	#[test]
+	fn a_free_variable_stays_a_variable() {
+		// ?0 <= ?1: ?1 is bounded by ?0, which nothing bounds
+		let sol = solve_open(&[le(Level::meta(0), Level::meta(1))]).unwrap();
+		assert_eq!(sol[&1], Level::meta(0));
+		assert!(!sol.contains_key(&0));
+	}
+
+	#[test]
+	fn a_level_below_itself_has_no_solution() {
+		let cs = vec![le(Level::meta(0).add(1), Level::meta(0))];
+		assert!(solve_open(&cs).is_err());
+	}
+
+	#[test]
+	fn a_fixed_bound_forces_zero() {
+		// ?0 <= 0
+		let sol = solve_open(&[le(Level::meta(0), Level::konst(0))]).unwrap();
+		assert_eq!(sol[&0], Level::zero());
+		assert!(solve_open(&[le(Level::konst(1), Level::konst(0))]).is_err());
+	}
 }
