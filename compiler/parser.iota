@@ -1,0 +1,1803 @@
+module Parser |=
+
+# The Iota parser
+#
+#     import compiler/parser.iota
+#
+#     Parser:parse "module M |= let x : Int = 1; ;"
+#       = Right [(Module ("M" * [...]) * (0 * 29))]
+#
+# `parse` lexes and parses a whole file. It stops at the first error, which is a message and the
+# offset of the character it is about. The tree is `Ast:Program`; `Ast:render_program` prints it
+# in the format of the AST dump of the Rust parser.
+#
+# A parser is a function from the tokens that are left to the result and the tokens that are left
+# after it. They are put together with `bindp` and `thenp`:
+#
+#     eat Token:Let > thenp ident > bindp (@name -> ... ;)
+
+import lexer.iota
+import ast.iota
+import std/str.iota
+
+export ParseError
+let ParseError : Type = String * Int;
+
+# the tokens that are left, the offset of the end of the text, the end of the last token read
+type St = List Spanned * Int * Int;
+
+type P a = St -> Either ParseError (a * St);
+
+# ---- the state ----
+
+let peek : St -> Maybe Token
+    = @ ? (List:Cons ((t * _) * _) * _) -> Maybe:Val t
+        ? _                             -> Maybe:Nil
+    ;
+;
+
+let head_spanned : St -> Maybe Spanned
+    = @ ? (List:Cons (t * _) * _) -> Maybe:Val t
+        ? _                       -> Maybe:Nil
+    ;
+;
+
+# the offset of the next token, or of the end of the text
+let here : St -> Int
+    = @ ? (List:Cons ((_ * (s * _)) * _) * _) -> s
+        ? (_ * eof * _)                       -> eof
+    ;
+;
+
+let prev_end : St -> Int
+    = @? (_ * _ * p) -> p;
+;
+
+let skip_n : Int -> St -> St
+    = @ ? n, st $ (List:Cons ((_ * (_ * e)) * rest) * eof * _) ->
+            cond (gr n 0) (skip_n (sub n 1) (rest * eof * e)) st
+        ? _, st -> st
+    ;
+;
+
+let skip : St -> St
+    = skip_n 1
+;
+
+let peek_at : Int -> St -> Maybe Token
+    = @n, st -> peek (skip_n n st);
+;
+
+let spanned_at : Int -> St -> Maybe Spanned
+    = @n, st -> head_spanned (skip_n n st);
+;
+
+let tok_is : Token -> Maybe Token -> Bool
+    = @ ? _, Maybe:Nil     -> Bool:False
+        ? a, Maybe:Val b   -> eq (Lexer:render a) (Lexer:render b)
+    ;
+;
+
+let is_next : Token -> St -> Bool
+    = @tok, st -> tok_is tok (peek st);
+;
+
+let nth_is : Int -> Token -> St -> Bool
+    = @n, tok, st -> tok_is tok (peek_at n st);
+;
+
+# ---- errors ----
+
+let err a : String -> St -> Either ParseError a
+    = @msg, st -> Either:Left (msg * here st);
+;
+
+let found_tok : Maybe Token -> String
+    = @ ? Maybe:Nil   -> "the end of the file"
+        ? Maybe:Val t -> concat "`" (concat (Lexer:render t) "`")
+    ;
+;
+
+let expected : String -> St -> String
+    = @what, st -> concat "expected " (concat what (concat ", found " (found_tok (peek st))));
+;
+
+# ---- building parsers ----
+
+let pure_p a : a -> P a
+    = @x, st -> Either:Right (x * st);
+;
+
+# the value, and the token after it is read
+let adv a : a -> P a
+    = @x, st -> Either:Right (x * skip st);
+;
+
+let bind_result a b : (a -> P b) -> Either ParseError (a * St) -> Either ParseError (b * St)
+    = @ ? _, Either:Left e          -> Either:Left e
+        ? f, Either:Right (x * st)  -> f x st
+    ;
+;
+
+let bindp a b : (a -> P b) -> P a -> P b
+    = @f, p, st -> bind_result f (p st);
+;
+
+let thenp a b : P b -> P a -> P b
+    = @q, p -> bindp (const q) p;
+;
+
+let mapp a b : (a -> b) -> P a -> P b
+    = @f, p -> bindp (pure_p ~ f) p;
+;
+
+let eat : Token -> P Unit
+    = @tok, st ->
+        cond (is_next tok st)
+            (Either:Right (unit * skip st))
+            (err (expected (concat "`" (concat (Lexer:render tok) "`")) st) st)
+    ;
+;
+
+let ident : P String
+    = @st -> ident_of (peek st) st;
+;
+
+let ident_of : Maybe Token -> P String
+    = @ ? Maybe:Val (Token:Ident s), st -> Either:Right (s * skip st)
+        ? _, st                         -> err (expected "an identifier" st) st
+    ;
+;
+
+# ---- small helpers ----
+
+let is_upper_first : String -> Bool
+    = @ ? []                -> Bool:False
+        ? List:Cons (c * _) -> Str:is_upper c
+    ;
+;
+
+let is_lower_first : String -> Bool
+    = @ ? []                -> Bool:False
+        ? List:Cons (c * _) -> Str:is_lower c
+    ;
+;
+
+let digits_value : String -> Int
+    = foldl (@acc, c -> add (mul 10 acc) (sub (ord c) 48);) 0
+;
+
+# the value of the text of an integer literal (it has been checked to fit)
+let int_value : String -> Int
+    = @ ? List:Cons ('-' * ds) -> sub 0 (digits_value ds)
+        ? List:Cons ('+' * ds) -> digits_value ds
+        ? ds                   -> digits_value ds
+    ;
+;
+
+let strip_zeros : String -> String
+    = drop_while (eq '0')
+;
+
+let dec : Int -> Int
+    = @d -> cond (gr d 0) (pred d) 0;
+;
+
+# `many test p` reads `p` for as long as `test` holds
+let many a : (St -> Bool) -> P a -> P (List a)
+    = @test, p, st ->
+        cond (test st)
+            (bind_result (@x -> mapp (cons x) (many test p);) (p st))
+            (Either:Right ([] * st))
+    ;
+;
+
+# ---- names ----
+
+# a colon with no space on either side of it, and no `[` after it (`Vec : [n : Nat] -> ...`)
+let colon_glued : St -> Bool
+    = @ ? (List:Cons ((Token:Colon * (cs * ce)) * List:Cons ((nt * (ns * _)) * _)) * _ * prev) ->
+            and (eq cs prev) (and (eq ns ce) (not (tok_is Token:LBracket (Maybe:Val nt))))
+        ? _ -> Bool:False
+    ;
+;
+
+# the same, for a type, where an identifier has to follow
+let type_colon_glued : St -> Bool
+    = @ ? (List:Cons ((Token:Colon * (cs * ce)) * List:Cons ((Token:Ident _ * (ns * _)) * _)) * _ * prev) ->
+            and (eq cs prev) (eq ns ce)
+        ? _ -> Bool:False
+    ;
+;
+
+let qualified : P Qualified
+    = bind_result (qual_more ~ pure) ~ ident
+;
+
+let qual_more : List String -> P Qualified
+    = @segs, st ->
+        cond (colon_glued st)
+            (bind_result (@seg -> qual_more (cons seg segs);) (ident (skip st)))
+            (Either:Right (reverse segs * st))
+    ;
+;
+
+# ---- literals ----
+
+let fits_i32_text : String -> Bool
+    = Lexer:fits_i32 []
+;
+
+let too_big : String -> St -> Either ParseError Unit
+    = @text -> err (concat "integer literal " (concat text " does not fit in 32 bits"));
+;
+
+let list_expr : List Expr -> Expr
+    = @ ? []                 -> Expr:Qual ["List", "Nil"]
+        ? List:Cons (x * xs) -> Expr:App (Expr:Qual ["List", "Cons"] * Expr:Prod (x * list_expr xs))
+    ;
+;
+
+let list_pat : List Pattern -> Pattern
+    = @ ? []                 -> Pattern:Lit (Literal:LCtor ["List", "Nil"])
+        ? List:Cons (x * xs) -> Pattern:Ctor (["List", "Cons"] * Pattern:Prod (x * list_pat xs))
+    ;
+;
+
+let char_exprs : String -> List Expr
+    = map (Expr:Lit ~ Literal:LChar)
+;
+
+let char_pats : String -> List Pattern
+    = map (Pattern:Lit ~ Literal:LChar)
+;
+
+# ---- quantities and kinds ----
+
+# `0` or `1`, written exactly like that
+let is_quantity_literal : Int -> St -> Bool
+    = quantity_tok ~ peek_at
+;
+
+let quantity_tok : Maybe Token -> Bool
+    = @ ? Maybe:Val (Token:IntLit "0") -> Bool:True
+        ? Maybe:Val (Token:IntLit "1") -> Bool:True
+        ? _                            -> Bool:False
+    ;
+;
+
+# reads a `0` or `1` if there is one; `Omega` when there is none
+let quantity_prefix : P Quantity
+    = @st -> quantity_of (peek st) st;
+;
+
+let quantity_of : Maybe Token -> P Quantity
+    = @ ? Maybe:Val (Token:IntLit "0"), st -> adv Quantity:Zero st
+        ? Maybe:Val (Token:IntLit "1"), st -> adv Quantity:One st
+        ? _, st                            -> Either:Right (Quantity:Omega * st)
+    ;
+;
+
+let is_one : Quantity -> Bool
+    = @ ? Quantity:One -> Bool:True
+        ? _            -> Bool:False
+    ;
+;
+
+# does the kind (up to the `)` `]` `=` `;` that ends it) hold only `Type`, names and `->`?
+let plain_kind_ahead : St -> Bool
+    = @? (ts * _ * _) -> scan_plain 0 Bool:False ts;
+;
+
+let scan_plain : Int -> Bool -> List Spanned -> Bool
+    = @ ? d, a, List:Cons ((Token:Ident _ * _) * rest)  -> cond a Bool:False (scan_plain d Bool:True rest)
+        ? d, _, List:Cons ((Token:Arrow * _) * rest)    -> scan_plain d Bool:False rest
+        ? d, a, List:Cons ((Token:LParen * _) * rest)   -> cond a Bool:False (scan_plain (succ d) a rest)
+        ? d, _, List:Cons ((Token:RParen * _) * rest)   ->
+            cond (eq d 0) Bool:True (scan_plain (sub d 1) Bool:True rest)
+        ? d, _, List:Cons ((Token:RBracket * _) * _)    -> eq d 0
+        ? d, _, List:Cons ((Token:Comma * _) * _)       -> eq d 0
+        ? d, _, List:Cons ((Token:Eq * _) * _)          -> eq d 0
+        ? d, _, List:Cons ((Token:Semi * _) * _)        -> eq d 0
+        ? d, _, []                                      -> eq d 0
+        ? _, _, _                                       -> Bool:False
+    ;
+;
+
+# is it `C` or `C, D, ...` and then the `)`? (classes, or a promoted data type)
+let class_list_ahead : St -> Bool
+    = @? (ts * _ * _) -> class_scan ts;
+;
+
+let class_scan : List Spanned -> Bool
+    = @ ? List:Cons ((Token:Ident n * _) * List:Cons ((Token:RParen * _) * _)) -> neq n "Type"
+        ? List:Cons ((Token:Ident n * _) * List:Cons ((Token:Comma * _) * rest)) ->
+            and (neq n "Type") (class_scan rest)
+        ? _ -> Bool:False
+    ;
+;
+
+let p_kind : P Kind
+    = @st -> cond (plain_kind_ahead st) (plain_kind st) (mapp Kind:Term p_type st);
+;
+
+let plain_kind : P Kind
+    = kind_atom > bindp kind_arrow
+;
+
+let kind_atom : P Kind
+    = @st -> kind_atom_of (peek st) st;
+;
+
+let kind_atom_of : Maybe Token -> P Kind
+    = @ ? Maybe:Val (Token:Ident n), st ->
+            adv (cond (eq n "Type") Kind:Univ (Kind:Data n)) st
+        ? Maybe:Val Token:LParen, st ->
+            (p_kind > bindp (@k -> eat Token:RParen > thenp (pure_p k);)) (skip st)
+        ? _, st -> err "expected a kind" st
+    ;
+;
+
+let kind_arrow : Kind -> P Kind
+    = @left, st ->
+        cond (is_next Token:Arrow st)
+            (mapp (Kind:Arrow ~ (left *)) p_kind (skip st))
+            (Either:Right (left * st))
+    ;
+;
+
+# ---- binders ----
+
+# a class (or kind) of a binder, as `(0 n : Nat)`: the variable, its classes, quantity and kind
+let p_type_param : P Constraint
+    = @st -> cond (is_next Token:LParen st) (binder st) (bare_param st);
+;
+
+let bare_param : P Constraint
+    = mapp (@v -> Constraint (v * [] * Quantity:Omega * Maybe:Nil);) ident
+;
+
+let binder : P Constraint
+    = eat Token:LParen > thenp quantity_prefix > bindp binder_named
+;
+
+let binder_named : Quantity -> P Constraint
+    = @q, st ->
+        cond (is_one q)
+            (err "linear binders are not supported yet" st)
+            ((ident > bindp (flip binder_rest q)) st)
+    ;
+;
+
+let binder_rest : String -> Quantity -> P Constraint
+    = @v, q, st ->
+        cond (is_next Token:Colon st)
+            (binder_annotation v q (skip st))
+            ((eat Token:RParen > thenp (pure_p (Constraint (v * [] * q * Maybe:Nil)))) st)
+    ;
+;
+
+let binder_annotation : String -> Quantity -> P Constraint
+    = @v, q, st ->
+        cond (class_list_ahead st)
+            ((class_names > bindp (@names -> eat Token:RParen
+                  > thenp (pure_p (Constraint (v * names * q * Maybe:Nil)));)) st)
+            ((p_kind > bindp (@k -> eat Token:RParen
+                  > thenp (pure_p (Constraint (v * [] * q * Maybe:Val k)));)) st)
+    ;
+;
+
+let class_names : P (List String)
+    = bind_result class_names_tail ~ ident
+;
+
+let class_names_tail : String -> P (List String)
+    = @c, st ->
+        cond (is_next Token:Comma st)
+            (mapp (cons c) class_names (skip st))
+            (Either:Right ([c] * st))
+    ;
+;
+
+# `[0 x : K] ->`
+let at_implicit_binder : St -> Bool
+    = @st -> and (is_next Token:LBracket st) (implicit_at (cond (is_quantity_literal 1 st) 2 1) st);
+;
+
+let implicit_at : Int -> St -> Bool
+    = @o, st -> and (tok_is_ident (peek_at o st)) (nth_is (succ o) Token:Colon st);
+;
+
+let tok_is_ident : Maybe Token -> Bool
+    = @ ? Maybe:Val (Token:Ident _) -> Bool:True
+        ? _                         -> Bool:False
+    ;
+;
+
+let implicit_binder : P Constraint
+    = eat Token:LBracket > thenp quantity_prefix > bindp implicit_named
+;
+
+let implicit_named : Quantity -> P Constraint
+    = @q -> ident
+        > bindp (@x -> eat Token:Colon > thenp p_kind
+        > bindp (@k -> eat Token:RBracket > thenp (eat Token:Arrow)
+        > thenp (pure_p (Constraint (x * [] * q * Maybe:Val k))) ;) ;)
+    ;
+;
+
+# ---- patterns ----
+
+let p_pattern : P Pattern
+    = bind_result (and_rest ~ pure) ~ pattern_atom
+;
+
+let and_rest : List Pattern -> P Pattern
+    = @rev, st ->
+        cond (is_next Token:Dollar st)
+            (bind_result (@p -> and_rest (cons p rev);) (pattern_atom (skip st)))
+            (Either:Right (finish_and (reverse rev) * st))
+    ;
+;
+
+let finish_and : List Pattern -> Pattern
+    = @ ? List:Cons (p * []) -> p
+        ? ps                 -> Pattern:And ps
+    ;
+;
+
+# tokens that end a pattern: a constructor before them has no argument
+let ends_pattern : Maybe Token -> Bool
+    = @ ? Maybe:Val Token:Arrow  -> Bool:True
+        ? Maybe:Val Token:Comma  -> Bool:True
+        ? Maybe:Val Token:Semi   -> Bool:True
+        ? Maybe:Val Token:RParen -> Bool:True
+        ? Maybe:Val Token:Star   -> Bool:True
+        ? Maybe:Val Token:Plus   -> Bool:True
+        ? Maybe:Val Token:Dollar -> Bool:True
+        ? _                      -> Bool:False
+    ;
+;
+
+let pattern_atom : P Pattern
+    = @st -> cond (nth_is 1 Token:Colon st) (ctor_pattern st) (plain_pattern (peek st) st);
+;
+
+# `Maybe:Val x`, `Nil:Nil`
+let ctor_pattern : P Pattern
+    = bind_result ctor_arg ~ qualified
+;
+
+let ctor_arg : Qualified -> P Pattern
+    = @name, st ->
+        cond (ends_pattern (peek st))
+            (Either:Right (Pattern:Lit (Literal:LCtor name) * st))
+            (mapp (Pattern:Ctor ~ (name *)) pattern_atom st)
+    ;
+;
+
+let plain_pattern : Maybe Token -> P Pattern
+    = @ ? Maybe:Val Token:Underscore, st    -> adv Pattern:Hole st
+        ? Maybe:Val (Token:Ident name), st  ->
+            cond (and (is_upper_first name) (starts_ctor_arg (peek_at 1 st)))
+                (mapp (Pattern:Ctor ~ ([name] *)) pattern_atom (skip st))
+                (adv (Pattern:Var name) st)
+        ? Maybe:Val (Token:IntLit s), st    -> adv (Pattern:Lit (Literal:LInt (int_value s))) st
+        ? Maybe:Val (Token:WideLit s), st   ->
+            cond (fits_i32_text s)
+                (adv (Pattern:Lit (Literal:LInt (int_value s))) st)
+                (err (concat "integer literal " (concat s " does not fit in 32 bits")) st)
+        ? Maybe:Val (Token:FloatLit s), st  -> adv (Pattern:Lit (Literal:LFloat s)) st
+        ? Maybe:Val (Token:CharLit c), st   -> adv (Pattern:Lit (Literal:LChar c)) st
+        ? Maybe:Val Token:Nil, st           -> adv (list_pat []) st
+        ? Maybe:Val (Token:StringLit s), st -> adv (list_pat (char_pats s)) st
+        ? Maybe:Val Token:LParen, st        -> paren_pattern (skip st)
+        ? _, st                             -> err "expected a pattern" st
+    ;
+;
+
+let starts_ctor_arg : Maybe Token -> Bool
+    = @ ? Maybe:Val Token:LParen     -> Bool:True
+        ? Maybe:Val (Token:Ident _)  -> Bool:True
+        ? Maybe:Val Token:Underscore -> Bool:True
+        ? _                          -> Bool:False
+    ;
+;
+
+# after the `(`: `(+ p)`, `(p +)`, `(p * q * r)` or `(p)`
+let paren_pattern : P Pattern
+    = @st ->
+        cond (is_next Token:Plus st)
+            ((eat Token:Plus > thenp p_pattern
+                  > bindp (@inner -> eat Token:RParen > thenp (pure_p (Pattern:InR inner));)) st)
+            (bind_result after_left (p_pattern st))
+    ;
+;
+
+let after_left : Pattern -> P Pattern
+    = @left, st ->
+        cond (is_next Token:Plus st)
+            ((eat Token:Plus > thenp (eat Token:RParen) > thenp (pure_p (Pattern:InL left))) st)
+      < cond (is_next Token:Star st)
+            (star_rest [left] st)
+            ((eat Token:RParen > thenp (pure_p left)) st)
+    ;
+;
+
+# `rev` are the factors so far, last one first
+let star_rest : List Pattern -> P Pattern
+    = @rev, st ->
+        cond (is_next Token:Star st)
+            (bind_result (@p -> star_rest (cons p rev);) (p_pattern (skip st)))
+            ((eat Token:RParen > thenp (pure_p (prod_fold (reverse rev)))) st)
+    ;
+;
+
+let prod_fold : List Pattern -> Pattern
+    = @ ? []                 -> Pattern:Hole
+        ? List:Cons (p * []) -> p
+        ? List:Cons (p * ps) -> Pattern:Prod (p * prod_fold ps)
+    ;
+;
+
+# ---- types ----
+
+let p_type : P Typ
+    = type_sum > bindp type_arrow_rest
+;
+
+let type_arrow_rest : Typ -> P Typ
+    = @left, st ->
+        cond (is_next Token:Arrow st)
+            (mapp (Expr:Func ~ (left *)) p_type (skip st))
+            (Either:Right (left * st))
+    ;
+;
+
+# `product (':' result)? ('+' sum)*`
+let type_sum : P Typ
+    = type_prod > bindp type_annot > bindp type_sum_rest
+;
+
+# a constructor with its result type: `IntLit Int : Expr Int`
+let type_annot : Typ -> P Typ
+    = @t, st ->
+        cond (is_next Token:Colon st)
+            (mapp (Expr:Annot ~ (t *)) type_prod_item (skip st))
+            (Either:Right (t * st))
+    ;
+;
+
+let type_sum_rest : Typ -> P Typ
+    = @t, st ->
+        cond (is_next Token:Plus st)
+            (bind_result (type_sum_rest ~ Expr:Plus ~ (t *)) (type_sum (skip st)))
+            (Either:Right (t * st))
+    ;
+;
+
+let type_prod : P Typ
+    = bind_result (prod_rest ~ pure) ~ type_prod_item
+;
+
+let prod_rest : List Typ -> P Typ
+    = @rev, st ->
+        cond (is_next Token:Star st)
+            (bind_result (@t -> prod_rest (cons t rev);) (type_prod_item (skip st)))
+            (Either:Right (prod_types (reverse rev) * st))
+    ;
+;
+
+let prod_types : List Typ -> Typ
+    = @ ? []                 -> Expr:THole
+        ? List:Cons (t * []) -> t
+        ? List:Cons (t * ts) -> Expr:TProd (t * prod_types ts)
+    ;
+;
+
+let type_prod_item : P Typ
+    = @st -> cond (dep_binder_ahead st) (dep_type st) (type_app st);
+;
+
+# `(x : A)` or `(0 x : A)`: a dependent binder, not a parenthesised type. (`(Nat:Succ n)` is a
+# qualified name, written without spaces around the colon.)
+let dep_binder_ahead : St -> Bool
+    = @st -> and (is_next Token:LParen st) (dep_at (cond (is_quantity_literal 1 st) 2 1) st);
+;
+
+let dep_at : Int -> St -> Bool
+    = @o, st ->
+        and (tok_is_ident (peek_at o st))
+            (and (nth_is (succ o) Token:Colon st)
+                 (not (glued_name (spanned_at o st) (spanned_at (succ o) st) (spanned_at (add o 2) st))))
+    ;
+;
+
+let glued_name : Maybe Spanned -> Maybe Spanned -> Maybe Spanned -> Bool
+    = @ ? Maybe:Val (_ * (_ * ie)), Maybe:Val (_ * (cs * ce)), Maybe:Val (Token:Ident _ * (ns * _)) ->
+            and (eq cs ie) (eq ns ce)
+        ? _, _, _ -> Bool:False
+    ;
+;
+
+# `(q x : A) -> B` or `(q x : A) * B`
+let dep_type : P Typ
+    = eat Token:LParen
+        > thenp quantity_prefix
+        > bindp (@q -> ident
+        > bindp (@x -> eat Token:Colon > thenp p_type
+        > bindp (@dom -> eat Token:RParen > thenp (dep_tail q x dom) ;) ;) ;)
+;
+
+let dep_tail : Quantity -> String -> Typ -> P Typ
+    = @q, x, dom, st ->
+        cond (is_next Token:Arrow st)
+            (mapp (@cod -> Expr:Pi (q * x * dom * cod);) p_type (skip st))
+      < cond (is_next Token:Star st)
+            (cond (is_one q)
+                (err "a linear dependent pair is not supported yet" st)
+                (mapp (@cod -> Expr:Sigma (q * x * dom * cod);) p_type (skip st)))
+            (err "expected `->` or `*` after a dependent binder `(x : A)`" st)
+    ;
+;
+
+let type_app : P Typ
+    = bind_result type_app_rest ~ type_atom
+;
+
+let type_app_rest : Typ -> P Typ
+    = @t, st ->
+        cond (and (starts_type_atom st) (not (dep_binder_ahead st)))
+            (bind_result (type_app_rest ~ Expr:TApp ~ (t *)) (type_arg st))
+            (Either:Right (t * st))
+    ;
+;
+
+# `f [n = 2]` in a type: a named implicit argument
+let type_arg : P Typ
+    = @st -> cond (named_arg_ahead st) (named_arg st) (type_atom st);
+;
+
+let starts_type_atom : St -> Bool
+    = type_atom_start ~ peek
+;
+
+let type_atom_start : Maybe Token -> Bool
+    = @ ? Maybe:Val (Token:Ident _)     -> Bool:True
+        ? Maybe:Val Token:LParen        -> Bool:True
+        ? Maybe:Val Token:Underscore    -> Bool:True
+        ? Maybe:Val Token:At            -> Bool:True
+        ? Maybe:Val (Token:StringLit _) -> Bool:True
+        ? Maybe:Val (Token:CharLit _)   -> Bool:True
+        ? Maybe:Val (Token:FloatLit _)  -> Bool:True
+        ? Maybe:Val Token:LBracket      -> Bool:True
+        ? Maybe:Val Token:Nil           -> Bool:True
+        ? Maybe:Val (Token:IntLit s)    -> all Str:is_digit s
+        ? Maybe:Val (Token:WideLit _)   -> Bool:True
+        ? _                             -> Bool:False
+    ;
+;
+
+let type_atom : P Typ
+    = @st -> type_atom_of (peek st) st;
+;
+
+let type_atom_of : Maybe Token -> P Typ
+    = @ ? Maybe:Val (Token:Ident name), st -> mapp type_named (type_name_rest name) (skip st)
+        ? Maybe:Val Token:Underscore, st   -> adv Expr:THole st
+        ? Maybe:Val Token:At, st           -> atom st
+        ? Maybe:Val (Token:StringLit _), st -> atom st
+        ? Maybe:Val (Token:CharLit _), st  -> atom st
+        ? Maybe:Val (Token:FloatLit _), st -> atom st
+        ? Maybe:Val Token:LBracket, st     -> atom st
+        ? Maybe:Val Token:Nil, st          -> atom st
+        ? Maybe:Val (Token:IntLit s), st   -> type_number s st
+        ? Maybe:Val (Token:WideLit s), st  -> type_number s st
+        ? Maybe:Val Token:LParen, st       ->
+            (p_type > bindp (@t -> eat Token:RParen > thenp (pure_p t);)) (skip st)
+        ? _, st                            -> err "expected a type" st
+    ;
+;
+
+# `Nat:Succ`: a qualified name, written without spaces around the colon
+let type_name_rest : String -> P String
+    = @name, st ->
+        cond (type_colon_glued st)
+            (bind_result (@seg -> type_name_rest (concat name (cons ':' seg));) (ident (skip st)))
+            (Either:Right (name * st))
+    ;
+;
+
+let type_named : String -> Typ
+    = @name ->
+        cond (eq name "Int") Expr:IntT
+      < cond (eq name "Float") Expr:FloatT
+      < cond (eq name "Char") Expr:CharT
+      < cond (eq name "Unit") Expr:UnitT
+        (Expr:TVar name)
+    ;
+;
+
+# type-level numbers are unsigned
+let type_number : String -> P Typ
+    = @s, st ->
+        cond (not (all Str:is_digit s))
+            (err "type-level numbers are unsigned: remove the sign" st)
+      < cond (Lexer:fits_digits "18446744073709551615" (strip_zeros s))
+            (adv (Expr:Num (cond (is_empty (strip_zeros s)) "0" (strip_zeros s))) st)
+            (err "type-level number is too large" st)
+    ;
+;
+
+# `@ ? p1, p2 -> rhs ? ... ;` after the `=` of a type function
+let type_match : P Typ
+    = @st ->
+        cond (nth_is 1 Token:Question st)
+            ((eat Token:At > thenp (type_clauses [])
+                  > bindp (@cs -> eat Token:Semi > thenp (pure_p (Expr:Clauses cs));)) st)
+            (err "expected `?` after `@`" st)
+    ;
+;
+
+let type_clauses : List (List Typ * Typ) -> P (List (List Typ * Typ))
+    = @rev, st ->
+        cond (is_next Token:Question st)
+            ((eat Token:Question > thenp type_patterns
+                  > bindp (@ps -> eat Token:Arrow > thenp p_type
+                  > bindp (@rhs -> type_clauses (cons (ps * rhs) rev););) ) st)
+            (Either:Right (reverse rev * st))
+    ;
+;
+
+let type_patterns : P (List Typ)
+    = bind_result type_patterns_tail ~ type_app
+;
+
+let type_patterns_tail : Typ -> P (List Typ)
+    = @t, st ->
+        cond (is_next Token:Comma st)
+            (mapp (cons t) type_patterns (skip st))
+            (Either:Right ([t] * st))
+    ;
+;
+
+# ---- signatures ----
+
+# The type of a binding. `[x : K] ->` may come anywhere along its arrows; each is added to the
+# constraints (`cs`, which are the ones read so far).
+let signature : List Constraint -> P (Typ * List Constraint)
+    = @cs -> sig_loop (reverse cs) [];
+;
+
+# `rev` are the constraints so far and `parts` the types between arrows, both last first
+let sig_loop : List Constraint -> List Typ -> P (Typ * List Constraint)
+    = @rev, parts, st ->
+        cond (at_implicit_binder st)
+            (bind_result (@c -> sig_loop (cons c rev) parts;) (implicit_binder st))
+            (bind_result (@t -> sig_after rev (cons t parts);) (type_sum st))
+    ;
+;
+
+let sig_after : List Constraint -> List Typ -> P (Typ * List Constraint)
+    = @rev, parts, st ->
+        cond (is_next Token:Arrow st)
+            (sig_loop rev parts (skip st))
+            (Either:Right ((fn_fold (reverse parts) * reverse rev) * st))
+    ;
+;
+
+let fn_fold : List Typ -> Typ
+    = @ ? []                 -> Expr:THole
+        ? List:Cons (t * []) -> t
+        ? List:Cons (t * ts) -> Expr:Func (t * fn_fold ts)
+    ;
+;
+
+# ---- expressions ----
+
+type Op = Compose + Pairing;
+
+let op_token : Op -> Token
+    = @ ? Op:Compose -> Token:Tilde
+        ? Op:Pairing -> Token:Star
+    ;
+;
+
+let op_symbol : Op -> String
+    = @ ? Op:Compose -> "~"
+        ? Op:Pairing -> "*"
+    ;
+;
+
+let is_pairing : Op -> Bool
+    = @ ? Op:Compose -> Bool:False
+        ? Op:Pairing -> Bool:True
+    ;
+;
+
+# a Prelude function by its full name, which a local name can't shadow
+let prelude : String -> Expr
+    = @n -> Expr:Qual ["Prelude", n];
+;
+
+let op_function : Op -> Expr
+    = @ ? Op:Compose -> prelude "B"
+        ? Op:Pairing -> prelude "pair"
+    ;
+;
+
+# can an atom begin here?
+let atom_start : Maybe Token -> Bool
+    = @ ? Maybe:Val (Token:Ident _)     -> Bool:True
+        ? Maybe:Val (Token:IntLit _)    -> Bool:True
+        ? Maybe:Val (Token:WideLit _)   -> Bool:True
+        ? Maybe:Val (Token:FloatLit _)  -> Bool:True
+        ? Maybe:Val (Token:StringLit _) -> Bool:True
+        ? Maybe:Val (Token:CharLit _)   -> Bool:True
+        ? Maybe:Val Token:Nil           -> Bool:True
+        ? Maybe:Val Token:LBracket      -> Bool:True
+        ? Maybe:Val Token:LParen        -> Bool:True
+        ? Maybe:Val Token:At            -> Bool:True
+        ? Maybe:Val Token:Underscore    -> Bool:True
+        ? _                             -> Bool:False
+    ;
+;
+
+# `*` also takes a `~` expression as an operand, so `a * ~ b` is `a * (~ b)`
+let starts_operand : Op -> St -> Bool
+    = @op, st -> or (atom_start (peek st)) (and (is_pairing op) (is_next Token:Tilde st));
+;
+
+let operand : Op -> P Expr
+    = @ ? Op:Compose -> app
+        ? Op:Pairing -> infix Op:Compose
+    ;
+;
+
+# A chain of `~` (composition, tighter) or `*` (pairing), right-associative. The operator may
+# lack its first or last operand (a section) or both (the function itself); it is written out
+# with `Prelude:B`, `Prelude:C` and `Prelude:pair`:
+#
+#   f ~ g   B f g         f ~   B f         ~ g   C B g         ~   B
+#   a * b   (a * b)       a *   pair a      * b   C pair b      *   pair
+let infix : Op -> P Expr
+    = @op, st ->
+        cond (starts_operand op st)
+            (bind_result (@e -> infix_items op [Maybe:Val e];) (operand op st))
+            (cond (is_next (op_token op) st)
+                (infix_items op [Maybe:Nil] st)
+                (operand op st))
+    ;
+;
+
+# `rev` are the operands so far, last one first; a missing operand is `Nil`
+let infix_items : Op -> List (Maybe Expr) -> P Expr
+    = @op, rev, st ->
+        cond (is_next (op_token op) st)
+            (cond (starts_operand op (skip st))
+                (bind_result (@e -> infix_items op (cons (Maybe:Val e) rev);) (operand op (skip st)))
+                (infix_items op (cons Maybe:Nil rev) (skip st)))
+            (finish_infix op (reverse rev) st)
+    ;
+;
+
+let finish_infix : Op -> List (Maybe Expr) -> P Expr
+    = @op, items, st ->
+        cond (eq (len items) 1)
+            (single_item items st)
+            (finish_ops op items st)
+    ;
+;
+
+let single_item : List (Maybe Expr) -> P Expr
+    = @ ? List:Cons (Maybe:Val e * _), st -> Either:Right (e * st)
+        ? _, st                           -> err "missing operand" st
+    ;
+;
+
+let first_missing : List (Maybe Expr) -> Bool
+    = @ ? List:Cons (Maybe:Nil * _) -> Bool:True
+        ? _                         -> Bool:False
+    ;
+;
+
+let last_missing : List (Maybe Expr) -> Bool
+    = @items -> missing_last (last items);
+;
+
+let missing_last : Maybe (Maybe Expr) -> Bool
+    = @ ? Maybe:Val Maybe:Nil -> Bool:True
+        ? _                   -> Bool:False
+    ;
+;
+
+let drop_last a : List a -> List a
+    = @xs -> take (pred (len xs)) xs;
+;
+
+# the operands between the (possibly missing) first and last
+let strip_ends a : Bool -> Bool -> List a -> List a
+    = @ol, orr, xs ->
+        cond orr (drop_last (cond ol (drop 1 xs) xs)) (cond ol (drop 1 xs) xs);
+;
+
+let present : List (Maybe Expr) -> Maybe (List Expr)
+    = @ ? []                         -> Maybe:Val []
+        ? List:Cons (Maybe:Nil * _)  -> Maybe:Nil
+        ? List:Cons (Maybe:Val x * rest) -> map (cons x) (present rest)
+    ;
+;
+
+let finish_ops : Op -> List (Maybe Expr) -> P Expr
+    = @op, items -> finish_with op (first_missing items) (last_missing items)
+        (present (strip_ends (first_missing items) (last_missing items) items))
+    ;
+;
+
+let finish_with : Op -> Bool -> Bool -> Maybe (List Expr) -> P Expr
+    = @ ? op, _, _, Maybe:Nil, st ->
+            err (concat "missing operand of `" (concat (op_symbol op) "`")) st
+        ? op, ol, orr, Maybe:Val operands, st ->
+            cond (and (and ol orr) (not (is_empty operands)))
+                (err (concat "`" (concat (op_symbol op) "` can be missing its first or its last operand, but not both")) st)
+                (Either:Right (assemble op (join_right op operands) ol orr * st))
+    ;
+;
+
+let combine : Op -> Expr -> Expr -> Expr
+    = @ ? Op:Compose, l, r -> Expr:App (Expr:App (prelude "B" * l) * r)
+        ? Op:Pairing, l, r -> Expr:Prod (l * r)
+    ;
+;
+
+# the operands joined right-associatively
+let join_right : Op -> List Expr -> Maybe Expr
+    = @ ? _, []                  -> Maybe:Nil
+        ? _, List:Cons (e * [])  -> Maybe:Val e
+        ? op, List:Cons (e * rest) -> map (combine op e) (join_right op rest)
+    ;
+;
+
+let assemble : Op -> Maybe Expr -> Bool -> Bool -> Expr
+    = @ ? op, Maybe:Nil, _, _                  -> op_function op
+        ? _, Maybe:Val e, Bool:False, Bool:False -> e
+        ? op, Maybe:Val e, Bool:False, Bool:True -> Expr:App (op_function op * e)
+        ? op, Maybe:Val e, Bool:True, Bool:False ->
+            Expr:App (Expr:App (prelude "C" * op_function op) * e)
+        ? _, Maybe:Val e, Bool:True, Bool:True   -> e
+    ;
+;
+
+# an atom and the arguments after it
+let app : P Expr
+    = bind_result app_rest ~ atom
+;
+
+let app_rest : Expr -> P Expr
+    = @f, st ->
+        cond (atom_start (peek st))
+            (bind_result (app_rest ~ Expr:App ~ (f *)) (arg st))
+            (Either:Right (f * st))
+    ;
+;
+
+let arg : P Expr
+    = @st -> cond (named_arg_ahead st) (named_arg st) (atom st);
+;
+
+# `[name = ...`: a named argument, not a list (a list never has a `=` at its top)
+let named_arg_ahead : St -> Bool
+    = @st -> and (is_next Token:LBracket st) (and (tok_is_ident (peek_at 1 st)) (nth_is 2 Token:Eq st));
+;
+
+let named_arg : P Expr
+    = eat Token:LBracket > thenp ident
+        > bindp (@n -> eat Token:Eq > thenp p_expr
+        > bindp (@e -> eat Token:RBracket > thenp (pure_p (Expr:Named (n * e)))
+        ;) ;)
+;
+
+let atom : P Expr
+    = @st -> atom_of (peek st) st;
+;
+
+let atom_of : Maybe Token -> P Expr
+    = @ ? Maybe:Val (Token:Ident _), st     -> mapp Expr:Qual qualified st
+        ? Maybe:Val (Token:IntLit s), st    -> adv (Expr:Lit (Literal:LInt (int_value s))) st
+        ? Maybe:Val (Token:WideLit s), st   ->
+            cond (fits_i32_text s)
+                (adv (Expr:Lit (Literal:LInt (int_value s))) st)
+                (err (concat "integer literal " (concat s " does not fit in 32 bits")) st)
+        ? Maybe:Val (Token:FloatLit s), st  -> adv (Expr:Lit (Literal:LFloat s)) st
+        ? Maybe:Val (Token:CharLit c), st   -> adv (Expr:Lit (Literal:LChar c)) st
+        ? Maybe:Val Token:Nil, st           -> adv (list_expr []) st
+        ? Maybe:Val (Token:StringLit s), st -> adv (list_expr (char_exprs s)) st
+        ? Maybe:Val Token:LParen, st        ->
+            cond (dep_binder_ahead st) (dep_type st) (expr_with_parens st)
+        ? Maybe:Val Token:LBracket, st      -> list_literal st
+        ? Maybe:Val Token:At, st            ->
+            cond (nth_is 1 Token:Question st) (match_expr st) (lambda st)
+        ? Maybe:Val Token:Underscore, st    -> adv Expr:Hole st
+        ? _, st                             -> err "unexpected token in an expression" st
+    ;
+;
+
+# `(e)` or `e`. (A lambda or a list item that starts with a parenthesis ends with it.)
+let expr_with_parens : P Expr
+    = @st ->
+        cond (is_next Token:LParen st)
+            ((eat Token:LParen > thenp p_expr
+                  > bindp (@e -> eat Token:RParen > thenp (pure_p e);)) st)
+            (p_expr st)
+    ;
+;
+
+let list_literal : P Expr
+    = eat Token:LBracket > thenp list_items
+        > bindp (@items -> eat Token:RBracket > thenp (pure_p (list_expr items));)
+;
+
+let list_items : P (List Expr)
+    = @st ->
+        cond (is_next Token:RBracket st)
+            (Either:Right ([] * st))
+            (bind_result list_tail (expr_with_parens st))
+    ;
+;
+
+let list_tail : Expr -> P (List Expr)
+    = @e, st ->
+        cond (is_next Token:Comma st)
+            (mapp (cons e) list_items (skip st))
+            (Either:Right ([e] * st))
+    ;
+;
+
+# `@ x, y -> body ;` is `x -> y -> body`
+let lambda : P Expr
+    = eat Token:At > thenp ident_list
+        > bindp (@ps -> eat Token:Arrow > thenp expr_with_parens
+        > bindp (@body -> eat Token:Semi > thenp (pure_p (lam_nest ps body)) ;) ;)
+;
+
+let ident_list : P (List String)
+    = bind_result ident_tail ~ ident
+;
+
+let ident_tail : String -> P (List String)
+    = @x, st ->
+        cond (is_next Token:Comma st)
+            (mapp (cons x) ident_list (skip st))
+            (Either:Right ([x] * st))
+    ;
+;
+
+let lam_nest : List String -> Expr -> Expr
+    = @ ? [], body                 -> body
+        ? List:Cons (x * xs), body -> Expr:Lam (x * lam_nest xs body)
+    ;
+;
+
+# `@ ? p1, p2 -> e ? p3, p4 -> e ;`
+let match_expr : P Expr
+    = eat Token:At > thenp (match_clauses 0 [])
+        > bindp (@cs -> eat Token:Semi > thenp (pure_p (Expr:Case cs));)
+;
+
+# `fresh` numbers the variables that stand for the `_` of a `(_ +)` pattern
+let match_clauses : Int -> List (List Pattern * Expr) -> P (List (List Pattern * Expr))
+    = @fresh, rev, st ->
+        cond (is_next Token:Question st)
+            (bind_result (match_after rev) (one_clause fresh st))
+            (Either:Right (reverse rev * st))
+    ;
+;
+
+let match_after : List (List Pattern * Expr) -> ((List Pattern * Expr) * Int) -> P (List (List Pattern * Expr))
+    = @? rev, (c * n) -> match_clauses n (cons c rev);
+;
+
+let one_clause : Int -> P ((List Pattern * Expr) * Int)
+    = @fresh -> eat Token:Question > thenp pattern_list
+        > bindp (@pats -> eat Token:Arrow > thenp p_expr
+        > mapp (@body -> clause_of (rw fresh pats) body ;) ;)
+    ;
+;
+
+let clause_of : (List Pattern * List String * Int) -> Expr -> ((List Pattern * Expr) * Int)
+    = @? (pats * names * n), body -> ((pats * apply_names body names) * n);
+;
+
+let apply_names : Expr -> List String -> Expr
+    = @ ? e, []                 -> e
+        ? e, List:Cons (n * ns) -> apply_names (Expr:App (e * Expr:Qual [n])) ns
+    ;
+;
+
+# A pattern `(_ +)` or `(+ _)` is a variable that the clause's body is then applied to.
+# Gives the patterns, the names of the new variables, and the next number.
+let rw : Int -> List Pattern -> (List Pattern * List String * Int)
+    = @ ? n, []                 -> ([] * [] * n)
+        ? n, List:Cons (p * ps) -> rw_one n p ps
+    ;
+;
+
+let rw_one : Int -> Pattern -> List Pattern -> (List Pattern * List String * Int)
+    = @ ? n, Pattern:InL Pattern:Hole, ps -> rw_named n Pattern:InL ps
+        ? n, Pattern:InR Pattern:Hole, ps -> rw_named n Pattern:InR ps
+        ? n, p, ps                        -> rw_keep p (rw n ps)
+    ;
+;
+
+let rw_keep : Pattern -> (List Pattern * List String * Int) -> (List Pattern * List String * Int)
+    = @? p, (ps * names * n) -> (cons p ps * names * n);
+;
+
+let rw_named : Int -> (Pattern -> Pattern) -> List Pattern -> (List Pattern * List String * Int)
+    = @n, mk, ps -> rw_add (concat "sum$" (show n)) mk (rw (succ n) ps);
+;
+
+let rw_add : String -> (Pattern -> Pattern) -> (List Pattern * List String * Int) -> (List Pattern * List String * Int)
+    = @? name, mk, (ps * names * n) -> (cons (mk (Pattern:Var name)) ps * cons name names * n);
+;
+
+let pattern_list : P (List Pattern)
+    = @st ->
+        cond (is_next Token:Arrow st)
+            (Either:Right ([] * st))
+            (bind_result pattern_tail (p_pattern st))
+    ;
+;
+
+let pattern_tail : Pattern -> P (List Pattern)
+    = @p, st ->
+        cond (is_next Token:Arrow st)
+            (Either:Right ([p] * st))
+            ((eat Token:Comma > thenp pattern_list > mapp (cons p)) st)
+    ;
+;
+
+# `let x = e in body`, `let x : T = e in body` and `let (a * b) = e in body`
+let let_in : P Expr
+    = @st -> cond (let_simple st) (simple_let st) (pattern_let st);
+;
+
+let let_simple : St -> Bool
+    = @st ->
+        and (let_name (peek_at 1 st))
+            (or (nth_is 2 Token:Eq st) (nth_is 2 Token:Colon st))
+    ;
+;
+
+let let_name : Maybe Token -> Bool
+    = @ ? Maybe:Val (Token:Ident s) -> is_lower_first s
+        ? _                         -> Bool:False
+    ;
+;
+
+let simple_let : P Expr
+    = eat Token:Let > thenp ident
+        > bindp (@x -> opt_annotation
+        > bindp (@ann -> eat Token:Eq > thenp p_expr
+        > bindp (@v -> eat Token:In > thenp p_expr
+        > mapp (@body -> Expr:Let (x * ann * v * body) ;) ;) ;) ;)
+;
+
+let opt_annotation : P (Maybe Typ)
+    = @st ->
+        cond (is_next Token:Colon st)
+            (mapp Maybe:Val p_type (skip st))
+            (Either:Right (Maybe:Nil * st))
+    ;
+;
+
+# `let (a * b) = e in body` is `(@ ? (a * b) -> body ;) e`
+let pattern_let : P Expr
+    = eat Token:Let > thenp p_pattern
+        > bindp (@pat -> eat Token:Eq > thenp p_expr
+        > bindp (@v -> eat Token:In > thenp p_expr
+        > mapp (@body -> Expr:App (Expr:Case [([pat] * body)] * v) ;) ;) ;)
+;
+
+# `a < b` applies a to b (right-associative); a `let` goes as far as it can
+let app_op : P Expr
+    = @st ->
+        cond (is_next Token:Let st)
+            (let_in st)
+            (bind_result (@e -> app_op_rest e;) (infix Op:Pairing st))
+    ;
+;
+
+let app_op_rest : Expr -> P Expr
+    = @e, st ->
+        cond (is_next Token:LAngle st)
+            (mapp (Expr:App ~ (e *)) app_op (skip st))
+            (Either:Right (e * st))
+    ;
+;
+
+# `a > f` applies f to a (left-associative); `A + B` and `A -> B` after an expression make a type
+let p_expr : P Expr
+    = bind_result expr_gt ~ app_op
+;
+
+let expr_gt : Expr -> P Expr
+    = @e, st ->
+        cond (is_next Token:RAngle st)
+            (bind_result (expr_gt ~ Expr:App ~ (* e)) (app_op (skip st)))
+            (type_in_term e st)
+    ;
+;
+
+let type_in_term : Expr -> P Expr
+    = @e, st ->
+        cond (or (is_next Token:Plus st) (is_next Token:Arrow st))
+            ((type_sum_rest (expr_to_type e) > bindp type_arrow_rest) st)
+            (Either:Right (e * st))
+    ;
+;
+
+# an expression read as a type
+let expr_to_type : Expr -> Typ
+    = @ ? Expr:Qual q               -> type_named (Str:join ":" q)
+        ? Expr:App (f * a)          -> Expr:TApp (expr_to_type f * expr_to_type a)
+        ? Expr:Prod (a * b)         -> Expr:TProd (expr_to_type a * expr_to_type b)
+        ? Expr:Lit (Literal:LInt n) -> cond (gre n 0) (Expr:Num (show n)) (Expr:Lit (Literal:LInt n))
+        ? Expr:Hole                 -> Expr:THole
+        ? e                         -> e
+    ;
+;
+
+# ---- definitions ----
+
+let binding : Bool -> Bool -> P Binding
+    = @in_class, is_with ->
+        eat (cond is_with Token:Amp Token:Let)
+          > thenp name_span
+          > bindp (@ns -> many starts_param p_type_param
+          > bindp (@cs -> binding_type in_class ns cs
+          > bindp (@tc -> binding_value in_class
+          > bindp (@v -> binding_tail in_class is_with ns tc v ;) ;) ;) ;)
+    ;
+;
+
+let name_span : P (String * Span)
+    = @st -> bind_result (@n, st2 -> Either:Right ((n * (here st * prev_end st2)) * st2);) (ident st);
+;
+
+let starts_param : St -> Bool
+    = @st -> or (tok_is_ident (peek st)) (is_next Token:LParen st);
+;
+
+# the type, and the constraints with those of its `[x : K] ->` binders
+let binding_type : Bool -> (String * Span) -> List Constraint -> P (Typ * List Constraint)
+    = @? in_class, (name * _), cs, st ->
+        cond (is_next Token:Colon st)
+            (signature cs (skip st))
+      < cond (and (not in_class) (is_next Token:Eq st))
+            (Either:Right ((Expr:THole * cs) * st))
+            (Either:Right ((Expr:TVar name * cs) * st))
+    ;
+;
+
+let binding_value : Bool -> P (Maybe Expr)
+    = @in_class, st ->
+        cond in_class
+            (Either:Right (Maybe:Nil * st))
+            ((eat Token:Eq > thenp value_expr) st)
+    ;
+;
+
+let value_expr : P (Maybe Expr)
+    = @st ->
+        cond (and (is_next Token:At st) (not (nth_is 1 Token:Question st)))
+            (mapp Maybe:Val lambda st)
+      < cond (and (is_next Token:Underscore st) (semi_or_amp (peek_at 1 st)))
+            (adv Maybe:Nil st)
+            (mapp Maybe:Val p_expr st)
+    ;
+;
+
+let semi_or_amp : Maybe Token -> Bool
+    = @ ? Maybe:Val Token:Semi -> Bool:True
+        ? Maybe:Val Token:Amp  -> Bool:True
+        ? _                    -> Bool:False
+    ;
+;
+
+# the `&` clauses and the closing `;` (a clause has neither)
+let binding_tail : Bool -> Bool -> (String * Span) -> (Typ * List Constraint) -> Maybe Expr -> P Binding
+    = @in_class, is_with, ns, tc, value, st ->
+        cond is_with
+            (Either:Right (mk_binding ns tc value [] * st))
+            ((many (is_next Token:Amp) (binding in_class Bool:True)
+                  > bindp (@ws -> eat Token:Semi > thenp (pure_p (mk_binding ns tc value ws));)) st)
+    ;
+;
+
+let mk_binding : (String * Span) -> (Typ * List Constraint) -> Maybe Expr -> List Binding -> Binding
+    = @? (n * ns), (t * tcs), value, ws ->
+        Binding (n * ns * tcs * t * value * ws * Maybe:Nil);
+;
+
+# At `let`: is this the definition of a type, `let Name params : Type = ...`? A capital is not
+# enough (the Prelude has `let I a : a -> a`): the signature must end in `Type`.
+let defines_type : St -> Bool
+    = @ ? (List:Cons ((Token:Let * _) * List:Cons ((Token:Ident n * _) * rest)) * _ * _) ->
+            and (is_upper_first n) (type_kind_after (after_colon 0 rest))
+        ? _ -> Bool:False
+    ;
+;
+
+# the tokens after the first colon that is not inside brackets
+let after_colon : Int -> List Spanned -> Maybe (List Spanned)
+    = @ ? d, List:Cons ((Token:LParen * _) * r)   -> after_colon (succ d) r
+        ? d, List:Cons ((Token:LBracket * _) * r) -> after_colon (succ d) r
+        ? d, List:Cons ((Token:RParen * _) * r)   -> after_colon (dec d) r
+        ? d, List:Cons ((Token:RBracket * _) * r) -> after_colon (dec d) r
+        ? d, List:Cons ((Token:Colon * _) * r)    -> cond (eq d 0) (Maybe:Val r) (after_colon d r)
+        ? _, List:Cons ((Token:Eq * _) * _)       -> Maybe:Nil
+        ? _, List:Cons ((Token:Semi * _) * _)     -> Maybe:Nil
+        ? _, []                                   -> Maybe:Nil
+        ? d, List:Cons (_ * r)                    -> after_colon d r
+    ;
+;
+
+let type_kind_after : Maybe (List Spanned) -> Bool
+    = @ ? Maybe:Nil   -> Bool:False
+        ? Maybe:Val r -> ends_in_type (skip_binders r)
+    ;
+;
+
+# `[n : Nat] ->` binders
+let skip_binders : List Spanned -> List Spanned
+    = @ ? List:Cons ((Token:LBracket * _) * r) -> skip_binders (drop_arrow (past_rbracket r))
+        ? r                                    -> r
+    ;
+;
+
+let past_rbracket : List Spanned -> List Spanned
+    = @ ? List:Cons ((Token:RBracket * _) * r) -> r
+        ? List:Cons (_ * r)                    -> past_rbracket r
+        ? []                                   -> []
+    ;
+;
+
+let drop_arrow : List Spanned -> List Spanned
+    = @ ? List:Cons ((Token:Arrow * _) * r) -> r
+        ? r                                 -> r
+    ;
+;
+
+let ends_in_type : List Spanned -> Bool
+    = @ ? List:Cons ((Token:Ident "Type" * _) * _) -> Bool:True
+        ? _                                        -> Bool:False
+    ;
+;
+
+let kind_of_binder : Constraint -> Maybe Kind
+    = @ ? Constraint (_ * _ * _ * Maybe:Val k)                  -> Maybe:Val k
+        ? Constraint (_ * List:Cons (one * []) * _ * Maybe:Nil) -> Maybe:Val (Kind:Data one)
+        ? _                                                                -> Maybe:Nil
+    ;
+;
+
+let binder_var : Constraint -> String
+    = @? Constraint (v * _ * _ * _) -> v;
+;
+
+let binder_quantity : Constraint -> Quantity
+    = @? Constraint (_ * _ * q * _) -> q;
+;
+
+# parameters, their kinds and quantities, all last first
+type TdAcc = List String * List (Maybe Kind) * List Quantity;
+
+let push_binder : TdAcc -> Quantity -> Constraint -> TdAcc
+    = @? (ps * ks * qs), q, c -> (cons (binder_var c) ps * cons (kind_of_binder c) ks * cons q qs);
+;
+
+let td_params : TdAcc -> P TdAcc
+    = @acc, st ->
+        cond (or (is_next Token:Eq st) (is_next Token:Colon st))
+            (Either:Right (acc * st))
+            (bind_result td_params (td_param acc st))
+    ;
+;
+
+let td_param : TdAcc -> P TdAcc
+    = @? acc $ (ps * ks * qs), st ->
+        cond (is_next Token:LParen st)
+            (mapp (@c -> push_binder acc (binder_quantity c) c;) p_type_param st)
+            (mapp (@v -> (cons v ps * cons Maybe:Nil ks * cons Quantity:Omega qs);) ident st)
+    ;
+;
+
+# `: [n : Nat] -> [a : Type] -> Type`: the parameters again, and then the kind of the result
+let td_signature : TdAcc -> P (TdAcc * Maybe Kind)
+    = @acc, st ->
+        cond (is_next Token:Colon st)
+            ((td_binders acc > bindp (@a -> mapp ((a *) ~ Maybe:Val) p_kind;)) (skip st))
+            (Either:Right ((acc * Maybe:Nil) * st))
+    ;
+;
+
+let td_binders : TdAcc -> P TdAcc
+    = @acc, st ->
+        cond (is_next Token:LBracket st)
+            (bind_result (td_binders ~ push_binder acc Quantity:Omega) (implicit_binder st))
+            (Either:Right (acc * st))
+    ;
+;
+
+let type_body : P Typ
+    = @st ->
+        cond (and (is_next Token:At st) (nth_is 1 Token:Question st))
+            (type_match st)
+            (p_type st)
+    ;
+;
+
+# `let Vec (n : Nat) a : Type = ...;` or `type T a = ...;`
+let type_def : P TopLevel
+    = @st -> ((eat (cond (is_next Token:Let st) Token:Let Token:TypeKw)
+        > thenp qualified
+       > bindp (@name -> td_params ([] * [] * [])
+        > bindp (@acc -> td_signature acc
+        > bindp (@r -> eat Token:Eq
+        > thenp type_body
+        > bindp (@body -> eat Token:Semi > thenp (pure_p (type_def_of name r body)) ;) ;) ;) ;)) st);
+;
+
+let type_def_of : Qualified -> (TdAcc * Maybe Kind) -> Typ -> TopLevel
+    = @name, r, body ->
+        TopLevel:TypeDef (name * reverse (acc_params (fst r)) * body
+            * TypeHeader (reverse (acc_kinds (fst r)) * reverse (acc_quants (fst r)) * rst r * Bool:False));
+;
+
+let acc_params : TdAcc -> List String
+    = @? (ps * _ * _) -> ps;
+;
+
+let acc_kinds : TdAcc -> List (Maybe Kind)
+    = @? (_ * ks * _) -> ks;
+;
+
+let acc_quants : TdAcc -> List Quantity
+    = @? (_ * _ * qs) -> qs;
+;
+
+# `class Name p |= ... ;`, or with superclasses `class Name (p : Super, Other) |= ... ;`
+let class_def : P TopLevel
+    = eat Token:Class > thenp ident
+        > bindp (@name -> class_params [] []
+        > bindp (@ps -> eat Token:Models > thenp (methods Bool:True)
+        > bindp (@bs -> pure_p (TopLevel:ClassDef (name * class_names_of ps * class_supers ps * bs)) ;) ;) ;)
+;
+
+# the parameters and the superclasses so far, last first, as `(name * supers)`
+let class_params : List String -> List String -> P (List String * List String)
+    = @ps, ss, st ->
+        cond (tok_is_ident (peek st))
+            (bind_result (@v -> class_params (cons v ps) ss;) (ident st))
+      < cond (is_next Token:LParen st)
+            (bind_result (class_param ps ss) (p_type_param st))
+            (Either:Right ((reverse ps * ss) * st))
+    ;
+;
+
+let class_param : List String -> List String -> Constraint -> P (List String * List String)
+    = @? ps, ss, (Constraint (v * names * q * k)), st ->
+        cond (or (is_some k) (not (is_omega q)))
+            (err "a class parameter is written `p` or `(p : Superclass, ...)`; kinds and quantities are inferred" st)
+            (class_params (cons v ps) (append ss names) st)
+    ;
+;
+
+let is_some a : Maybe a -> Bool
+    = @ ? Maybe:Val _ -> Bool:True
+        ? Maybe:Nil -> Bool:False;
+;
+
+let is_omega : Quantity -> Bool
+    = @ ? Quantity:Omega -> Bool:True
+        ? _              -> Bool:False
+    ;
+;
+
+let class_names_of : (List String * List String) -> List String
+    = @? (ps * _) -> ps;
+;
+
+let class_supers : (List String * List String) -> List String
+    = @? (_ * ss) -> ss;
+;
+
+# the bindings up to the closing `;` of a class or an instance
+let methods : Bool -> P (List Binding)
+    = @in_class ->
+        many (not ~ is_next Token:Semi) (binding in_class Bool:False)
+              > bindp (@bs -> eat Token:Semi > thenp (pure_p bs);)
+    ;
+;
+
+let instance_def : P TopLevel
+    = eat Token:Instance > thenp ident
+        > bindp (@name -> many starts_param p_type
+        > bindp (@ts -> eat Token:Models > thenp (methods Bool:False)
+        > bindp (@bs -> pure_p (TopLevel:Instance (name * ts * bs)) ;) ;) ;)
+;
+
+# `import x.iota`, `import * M`, `import A:b as c`, `import M`
+let import_decl : P TopLevel
+    = eat Token:Import > thenp import_target
+;
+
+let import_target : P TopLevel
+    = @st -> import_of (peek st) st;
+;
+
+let import_of : Maybe Token -> P TopLevel
+    = @m, st ->
+        cond (and (tok_is_ident m) (Str:ends_with ".iota" (ident_text m)))
+            (Either:Right (TopLevel:ImportFile (ident_text m) * skip st))
+      < cond (tok_is Token:Star m)
+            (mapp (TopLevel:ImportUnqualified ~ pure) ident (skip st))
+            (import_path st)
+    ;
+;
+
+let ident_text : Maybe Token -> String
+    = @ ? Maybe:Val (Token:Ident s) -> s
+        ? _                         -> ""
+    ;
+;
+
+let import_path : P TopLevel
+    = bind_result import_alias ~ qualified
+;
+
+let import_alias : Qualified -> P TopLevel
+    = @path, st ->
+        cond (is_next (Token:Ident "as") st)
+            (mapp (TopLevel:ImportAlias ~ (path *) ~ pure) ident (skip st))
+            (Either:Right (TopLevel:Import path * st))
+    ;
+;
+
+let export_decl : P TopLevel
+    = eat Token:Export > thenp (mapp TopLevel:Export qualified)
+;
+
+# `extern "library" "symbol" let name : Type = _;` or `extern type Name;`
+let extern_decl : P TopLevel
+    = @st ->
+        cond (nth_is 1 Token:TypeKw st)
+            (opaque_type (skip st))
+            (foreign_decl (skip st))
+    ;
+;
+
+let opaque_type : P TopLevel
+    = eat Token:TypeKw > thenp qualified
+        > bindp (@name -> eat Token:Semi
+        > thenp (pure_p (TopLevel:TypeDef
+            (name * [] * Expr:UnitT * TypeHeader ([] * [] * Maybe:Nil * Bool:True)))) ;)
+;
+
+let string_lit : P String
+    = @st -> string_of (peek st) st;
+;
+
+let string_of : Maybe Token -> P String
+    = @ ? Maybe:Val (Token:StringLit s) -> adv s
+        ? _ -> err "expected a string: extern \"library\" \"symbol\""
+    ;
+;
+
+let foreign_decl : P TopLevel
+    = string_lit
+        > bindp (@lib -> string_lit
+        > bindp (@sym -> binding Bool:False Bool:False
+        > bindp (@b -> foreign_of lib sym b ;) ;) ;)
+;
+
+let foreign_of : String -> String -> Binding -> P TopLevel
+    = @lib, sym, b, st ->
+        cond (or (is_some (b_value b)) (not (is_empty (b_clauses b))))
+            (err "a foreign declaration has no body: write `= _;`" st)
+            (Either:Right (TopLevel:Bind (with_foreign lib sym b) * st))
+    ;
+;
+
+let b_value : Binding -> Maybe Expr
+    = @? Binding (_ * _ * _ * _ * v * _ * _) -> v;
+;
+
+let b_clauses : Binding -> List Binding
+    = @? Binding (_ * _ * _ * _ * _ * ws * _) -> ws;
+;
+
+let with_foreign : String -> String -> Binding -> Binding
+    = @? lib, sym, Binding (name * span * cs * t * v * ws * _) ->
+        Binding (name * span * cs * t * v * ws * Maybe:Val (lib * sym));
+;
+
+let module_decl : P TopLevel
+    = eat Token:Module > thenp ident
+        > bindp (@name -> eat Token:Models > thenp (many has_item item_top)
+        > bindp (@body -> module_end > thenp (pure_p (TopLevel:Module (name * body))) ;) ;)
+;
+
+# a module ends at its `;`, or at the end of the file
+let module_end : P Unit
+    = @st -> cond (is_next Token:Semi st) (eat Token:Semi st) (Either:Right (unit * st));
+;
+
+let has_item : St -> Bool
+    = @st -> and (is_some (peek st)) (not (is_next Token:Semi st));
+;
+
+let top_level : P TopLevel
+    = @st -> top_of (peek st) st;
+;
+
+# which parser is for the item that starts here: a position in `top_parsers`
+let top_tag : Maybe Token -> Int
+    = @ ? Maybe:Val Token:Import        -> 1
+        ? Maybe:Val Token:Export        -> 2
+        ? Maybe:Val Token:Let           -> 3
+        ? Maybe:Val (Token:Ident "extern") -> 4
+        ? Maybe:Val Token:TypeKw        -> 5
+        ? Maybe:Val Token:Class         -> 6
+        ? Maybe:Val Token:Instance      -> 7
+        ? Maybe:Val Token:Module        -> 8
+        ? _                             -> 0
+    ;
+;
+
+let top_error : P TopLevel
+    = @st -> err (expected "a top-level item" st) st;
+;
+
+let nested_module : P TopLevel
+    = err "nested modules are not supported yet"
+;
+
+let let_decl : P TopLevel
+    = @st ->
+        cond (defines_type st)
+            (type_def st)
+            (mapp TopLevel:Bind (binding Bool:False Bool:False) st)
+    ;
+;
+
+
+
+# a few `cond`s at a time: checking a long chain of them is very slow
+let top_of : Maybe Token -> P TopLevel
+    = @m -> top_dispatch (top_tag m);
+;
+
+let top_dispatch : Int -> P TopLevel
+    = @n, st -> cond (ls n 4) (top_low n st) (top_high n st);
+;
+
+let top_low : Int -> P TopLevel
+    = @n, st ->
+        cond (eq n 1) (import_decl st)
+      < cond (eq n 2) (export_decl st)
+      < cond (eq n 3) (let_decl st)
+        (top_error st)
+    ;
+;
+
+let top_high : Int -> P TopLevel
+    = @n, st -> cond (ls n 6) (top_mid n st) (top_end n st);
+;
+
+let top_mid : Int -> P TopLevel
+    = @n, st ->
+        cond (eq n 4) (extern_decl st)
+      < cond (eq n 5) (type_def st)
+        (top_error st)
+    ;
+;
+
+let top_end : Int -> P TopLevel
+    = @n, st ->
+        cond (eq n 6) (class_def st)
+      < cond (eq n 7) (instance_def st)
+      < cond (eq n 8) (nested_module st)
+        (top_error st)
+    ;
+;
+
+# an item and where it is
+let item_top : P Item
+    = item_of top_level
+;
+
+let item_of : P TopLevel -> P Item
+    = @p, st -> bind_result (@t, st2 -> Either:Right ((t * (here st * prev_end st2)) * st2);) (p st);
+;
+
+
+
+# The file is one module. (A module inside a module is not supported yet: it would make the
+# grammar functions all refer to each other, which the compiler is very slow to check.)
+let program : P Program
+    = @st ->
+        cond (is_next Token:Module st)
+            (bind_result program_rest (item_of module_decl st))
+            (err "File must start with a module declaration" st)
+    ;
+;
+
+let program_rest : Item -> P Program
+    = @first -> mapp (cons first) (many has_token item_top);
+;
+
+
+
+let has_token : St -> Bool
+    = is_some ~ peek
+;
+
+# An exported binding is part of the interface of its module, so its type is written out.
+let check_exports : List Item -> Maybe ParseError
+    = @items -> first_error (map (check_item (concat_map export_name items)) items);
+;
+
+let export_name : Item -> List String
+    = @ ? (TopLevel:Export q * _) -> last_as_list (last q)
+        ? _                       -> []
+    ;
+;
+
+let last_as_list : Maybe String -> List String
+    = @ ? Maybe:Val x -> [x]
+        ? Maybe:Nil   -> []
+    ;
+;
+
+let check_item : List String -> Item -> Maybe ParseError
+    = @ ? exported, (TopLevel:Module (_ * body) * _) -> check_exports body
+        ? exported, (TopLevel:Bind (Binding (name * (s * _) * _ * Expr:THole * _)) * _) ->
+            cond (elem name exported)
+                (Maybe:Val (concat "`" (concat name "` is exported, so its type must be written out") * s))
+                Maybe:Nil
+        ? _, _ -> Maybe:Nil
+    ;
+;
+
+let first_error : List (Maybe ParseError) -> Maybe ParseError
+    = @ ? []                         -> Maybe:Nil
+        ? List:Cons (Maybe:Nil * rest) -> first_error rest
+        ? List:Cons (e * _)          -> e
+    ;
+;
+
+# Parses a whole file.
+export parse
+let parse : String -> Either ParseError Program
+    = @src -> parse_lexed (len src) (Lexer:lex src);
+;
+
+let parse_lexed : Int -> Lexed -> Either ParseError Program
+    = @eof, lexed -> bind (@toks -> finished (program (toks * eof * 0));) lexed;
+;
+
+let finished : Either ParseError (Program * St) -> Either ParseError Program
+    = @r -> bind (@? (p * _) -> checked p (check_exports p);) r;
+;
+
+let checked : Program -> Maybe ParseError -> Either ParseError Program
+    = @items, e -> cond (is_some e) (Either:Left (error_of e)) (Either:Right items);
+;
+
+let error_of : Maybe ParseError -> ParseError
+    = @ ? Maybe:Val e -> e
+        ? Maybe:Nil   -> ("" * 0)
+    ;
+;

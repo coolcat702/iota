@@ -1,0 +1,274 @@
+module Ast |=
+
+# The Iota AST
+#
+# Differences from the Rust AST:
+#
+#   - Only the items of a module (and the names of bindings) carry spans; expressions, types and
+#     patterns do not.
+#   - Constructors are not curried: `Lam (name * body)`, as in `List:Cons (x * xs)`.
+#   - Expressions and types are one type (`Expr`), see below.
+#   - A float literal keeps its source text, and a type-level number is its digits.
+
+import lexer.iota
+import std/str.iota
+
+# `Nat:Succ` is `["Nat", "Succ"]`
+export Qualified
+type Qualified = List String;
+
+# How many times a binder may be used at run time. `One` is reserved.
+export Quantity
+type Quantity = Zero + One + Omega;
+
+export Literal
+type Literal = LInt Int + LFloat String + LChar Char + LCtor Qualified;
+
+export Pattern
+type Pattern
+    = Hole + Var String + Lit Literal + Ctor (Qualified * Pattern) + Prod (Pattern * Pattern)
+    + InL Pattern + InR Pattern + And (List Pattern)
+;
+
+# Expressions and types are one type, since a type is a term. (Two types that mention each other
+# are not possible yet, and a type language that takes the term type as a parameter makes the
+# compiler very slow.) The cases from `UnitT` on are the ones that make a type; `Typ` is an
+# `Expr` that is read as a type. The Rust AST has a `Type` and a `Term` case to go from one to the
+# other; here they are the constructors themselves.
+export Expr
+type Expr
+    = Qual Qualified + Lit Literal + Lam (String * Expr) + App (Expr * Expr)
+    + Case (List (List Pattern * Expr)) + Prod (Expr * Expr) + Hole
+    # `[name = e]`, an argument that names the implicit parameter it is for
+    + Named (String * Expr)
+    # `let x : T = e in body`
+    + Let (String * Maybe Expr * Expr * Expr)
+    # ---- types ----
+    + UnitT + IntT + FloatT + CharT + TVar String
+    + Func (Expr * Expr) + Plus (Expr * Expr) + TProd (Expr * Expr) + TApp (Expr * Expr)
+    # an unsigned type-level number, as its digits
+    + Num String
+    + THole
+    # `(q x : A) -> B` and `(q x : A) * B`
+    + Pi (Quantity * String * Expr * Expr) + Sigma (Quantity * String * Expr * Expr)
+    # `IntLit Int : Expr Int`
+    + Annot (Expr * Expr)
+    # `@ ? p1, p2 -> rhs ? ... ;`
+    + Clauses (List (List Expr * Expr))
+;
+
+export Typ
+type Typ = Expr;
+
+# A kind as written: `Type`, a promoted data type, `K1 -> K2`, or any other type
+export Kind
+type Kind = Univ + Data String + Arrow (Kind * Kind) + Term Typ;
+
+# `(0 n : Nat)`, `(f : Type -> Type)`, `(m : Monad, Show)`: the variable, its classes, its
+# quantity and its kind. A bare `(n : Nat)` is a class name, not a kind.
+export Constraint
+type Constraint = Constraint (String * List String * Quantity * Maybe Kind);
+
+# The name, where it is, the type parameters and constraints, the type, the value, the `&`
+# clauses, and for `extern "lib" "symbol"` the library and the symbol
+export Binding
+type Binding = Binding (String * Span * List Constraint * Typ * Maybe Expr * List Binding * Maybe (String * String))
+;
+
+# parameter kinds, parameter quantities, result kind, `extern type`
+export TypeHeader
+type TypeHeader = TypeHeader (List (Maybe Kind) * List Quantity * Maybe Kind * Bool);
+
+export TopLevel
+type TopLevel
+    = Module (String * List (TopLevel * Span))
+    + ImportFile String + ImportUnqualified Qualified + ImportAlias (Qualified * Qualified)
+    + Import Qualified + Export Qualified + Bind Binding
+    + TypeDef (Qualified * List String * Typ * TypeHeader)
+    # name, parameters, superclasses, methods
+    + ClassDef (String * List String * List String * List Binding)
+    + Instance (String * List Typ * List Binding)
+;
+
+export Item
+type Item = TopLevel * Span;
+
+export Program
+type Program = List Item;
+
+# ---- printing ----
+#
+# `(Tag field ...)`, lists as `[a b]`, `none` / `(some x)`, tuples as `(tuple a b)`, strings and
+# characters quoted, a float as `f:` and its text. A constructor without fields is just its
+# name. The names are those of the Rust AST.
+
+let node : String -> List String -> String
+    = @tag, fields -> concat "(" (concat tag (concat (concat_map (cons ' ') fields) ")"));
+;
+
+let seq : List String -> String
+    = @items -> concat "[" (concat (Str:join " " items) "]");
+;
+
+let opt a  : (a -> String) -> Maybe a -> String
+    = @ ? _, Maybe:Nil    -> "none"
+        ? f, Maybe:Val x  -> node "some" [f x]
+    ;
+;
+
+let tuple : List String -> String
+    = node "tuple"
+;
+
+let quote : String -> String
+    = @s -> concat "\"" (concat (concat_map quote_char s) "\"");
+;
+
+let quote_char : Char -> String
+    = @c ->
+        cond (eq c '"') "\\\""
+      < cond (eq c '\\') "\\\\"
+      < cond (eq c '\n') "\\n"
+      < cond (eq c '\t') "\\t"
+      < cond (eq c '\r') "\\r"
+      < cond (or (ls (ord c) 32) (eq (ord c) 127)) (concat "\\u{" (concat (Lexer:hex_text (ord c)) "}"))
+        [c]
+    ;
+;
+
+let r_qualified : Qualified -> String
+    = @q -> seq (map quote q);
+;
+
+let r_quantity : Quantity -> String
+    = @ ? Quantity:Zero  -> "Zero"
+        ? Quantity:One   -> "One"
+        ? Quantity:Omega -> "Omega"
+    ;
+;
+
+let r_literal : Literal -> String
+    = @ ? Literal:LInt n   -> node "Int" [show n]
+        ? Literal:LFloat s -> node "Float" [concat "f:" s]
+        ? Literal:LChar c  -> node "Char" [quote [c]]
+        ? Literal:LCtor q  -> node "Constructor" [r_qualified q]
+    ;
+;
+
+let r_pattern : Pattern -> String
+    = @ ? Pattern:Hole             -> "Hole"
+        ? Pattern:Var s            -> node "Variable" [quote s]
+        ? Pattern:Lit l            -> node "Literal" [r_literal l]
+        ? Pattern:Ctor (q * p)     -> node "Constructor" [r_qualified q, r_pattern p]
+        ? Pattern:Prod (a * b)     -> node "Product" [r_pattern a, r_pattern b]
+        ? Pattern:InL p            -> node "Left" [r_pattern p]
+        ? Pattern:InR p            -> node "Right" [r_pattern p]
+        ? Pattern:And ps           -> node "And" [seq (map r_pattern ps)]
+    ;
+;
+
+# a type; an expression in it is a `Term`
+let r_typ : Typ -> String
+    = @ ? Expr:UnitT           -> "Unit"
+        ? Expr:IntT            -> "Int"
+        ? Expr:FloatT          -> "Float"
+        ? Expr:CharT           -> "Char"
+        ? Expr:TVar s          -> node "Var" [quote s]
+        ? Expr:Func (a * b)    -> node "Fn" [r_typ a, r_typ b]
+        ? Expr:Plus (a * b)    -> node "Sum" [r_typ a, r_typ b]
+        ? Expr:TProd (a * b)   -> node "Product" [r_typ a, r_typ b]
+        ? Expr:TApp (a * b)    -> node "App" [r_typ a, r_typ b]
+        ? Expr:Num s           -> node "Lit" [s]
+        ? Expr:THole           -> "Hole"
+        ? Expr:Pi (q * x * a * b)    -> node "Pi" [r_quantity q, quote x, r_typ a, r_typ b]
+        ? Expr:Sigma (q * x * a * b) -> node "Sigma" [r_quantity q, quote x, r_typ a, r_typ b]
+        ? Expr:Annot (a * b)   -> node "Annot" [r_typ a, r_typ b]
+        ? Expr:Clauses cs      -> node "Match" [seq (map r_type_clause cs)]
+        ? e                    -> node "Term" [r_expr e]
+    ;
+;
+
+let r_type_clause : (List Typ * Typ) -> String
+    = @? (ps * rhs) -> tuple [seq (map r_typ ps), r_typ rhs];
+;
+
+# an expression; a type in it is a `Type`
+let r_expr : Expr -> String
+    = @ ? Expr:Qual q          -> node "Qualified" [r_qualified q]
+        ? Expr:Lit l           -> node "Literal" [r_literal l]
+        ? Expr:Lam (x * body)  -> node "Fn" [quote x, r_expr body]
+        ? Expr:App (f * a)     -> node "App" [r_expr f, r_expr a]
+        ? Expr:Case cs         -> node "Match" [seq (map r_clause cs)]
+        ? Expr:Prod (a * b)    -> node "Product" [r_expr a, r_expr b]
+        ? Expr:Hole            -> "Hole"
+        ? Expr:Named (x * e)   -> node "Named" [quote x, r_expr e]
+        ? Expr:Let (x * t * v * body) -> node "Let" [quote x, opt r_typ t, r_expr v, r_expr body]
+        ? t                    -> node "Type" [r_typ t]
+    ;
+;
+
+let r_clause : (List Pattern * Expr) -> String
+    = @? (ps * body) -> tuple [seq (map r_pattern ps), r_expr body];
+;
+
+let r_kind : Kind -> String
+    = @ ? Kind:Univ        -> "Type"
+        ? Kind:Data s      -> node "Data" [quote s]
+        ? Kind:Arrow (a * b) -> node "Arrow" [r_kind a, r_kind b]
+        ? Kind:Term t      -> node "Term" [r_typ t]
+    ;
+;
+
+let r_constraint : Constraint -> String
+    = @? Constraint (v * cs * q * k) ->
+        node "Constraint" [quote v, seq (map quote cs), r_quantity q, opt r_kind k];
+;
+
+let r_bool : Bool -> String
+    = @ ? Bool:True  -> "true"
+        ? Bool:False -> "false"
+    ;
+;
+
+let r_binding : Binding -> String
+    = @? Binding (name * _ * cs * t * v * ws * f) ->
+        node "Binding"
+            [ quote name, seq (map r_constraint cs), r_typ t, opt r_expr v, seq (map r_binding ws)
+            , opt r_foreign f ];
+;
+
+let r_foreign : (String * String) -> String
+    = @? (lib * sym) -> node "ForeignLink" [quote lib, quote sym];
+;
+
+let r_header : TypeHeader -> String
+    = @? TypeHeader (ks * qs * k * opaque) ->
+        node "TypeHeader" [seq (map (opt r_kind) ks), seq (map r_quantity qs), opt r_kind k, r_bool opaque];
+;
+
+let r_top : TopLevel -> String
+    = @ ? TopLevel:Module (name * items)  -> node "Module" [quote name, seq (map r_item items)]
+        ? TopLevel:ImportFile s           -> node "ImportFile" [quote s]
+        ? TopLevel:ImportUnqualified q    -> node "ImportUnqualified" [r_qualified q]
+        ? TopLevel:ImportAlias (a * b)    -> node "ImportAlias" [r_qualified a, r_qualified b]
+        ? TopLevel:Import q               -> node "Import" [r_qualified q]
+        ? TopLevel:Export q               -> node "Export" [r_qualified q]
+        ? TopLevel:Bind b                 -> r_binding b
+        ? TopLevel:TypeDef (q * ps * t * h) ->
+            node "TypeDef" [r_qualified q, seq (map quote ps), r_typ t, r_header h]
+        ? TopLevel:ClassDef (n * ps * ss * bs) ->
+            node "ClassDef" [quote n, seq (map quote ps), seq (map quote ss), seq (map r_binding bs)]
+        ? TopLevel:Instance (n * ts * bs) ->
+            node "Instance" [quote n, seq (map r_typ ts), seq (map r_binding bs)]
+    ;
+;
+
+let r_item : Item -> String
+    = @? (t * _) -> r_top t;
+;
+
+# the whole program, one top-level item per line
+export render_program
+let render_program : Program -> String
+    = @items -> Str:join "\n" (map (r_top ~ fst) items);
+;

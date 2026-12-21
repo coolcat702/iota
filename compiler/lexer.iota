@@ -13,7 +13,7 @@ module Lexer |=
 import std/str.iota
 
 export Token
-type Token
+let Token : Type
     = Ident String + Let + In + Semi + TypeKw + Class + Instance + Module + Import + Export
     + Question + Amp + Dollar + At + Models + Colon + Eq + Arrow + Star + Plus + Tilde + Comma
     + Underscore + StringLit String + IntLit String + WideLit String + FloatLit String
@@ -74,6 +74,7 @@ let is_white : Char -> Bool
 ;
 
 # the value of a hexadecimal digit, or -1
+export hex_val
 let hex_val : Char -> Int
     = @c -> cond (Str:is_digit c) (sub (ord c) 48)
       < cond (and (gre c 'a') (lse c 'f')) (add 10 (sub (ord c) 97))
@@ -299,11 +300,13 @@ let unsigned_integer : String -> Token
 
 # does the signed number fit an `Int`? Compared as text so it can't overflow: -2147483648
 # is the smallest, 2147483647 the largest
+export fits_i32
 let fits_i32 : String -> String -> Bool
     = @sign, ds -> fits_digits (cond (eq sign "-") "2147483648" "2147483647") (drop_while (eq '0') ds);
 ;
 
 # is the digit string (no leading zeros) at most the limit?
+export fits_digits
 let fits_digits : String -> String -> Bool
     = @limit, ds ->
         cond (ls (len ds) (len limit)) Bool:True
@@ -570,6 +573,7 @@ let escape_char : Char -> Char -> String
 ;
 
 # lowercase hex
+export hex_text
 let hex_text : Int -> String
     = @n -> cond (ls n 16) [hex_char n] (concat (hex_text (div n 16)) [hex_char (mod n 16)]);
 ;

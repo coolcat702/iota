@@ -2,18 +2,25 @@
 
 This directory is the Iota compiler written in Iota.
 
-| File              | What it is                                       |
-| ----------------- | ------------------------------------------------ |
-| `lexer.iota`      | module `Lexer`: source text to spanned tokens    |
-| `lexer_test.iota` | its tests (run by `tests/run_tests.sh compiler`) |
+| File               | What it is                                       |
+| ------------------ | ------------------------------------------------ |
+| `lexer.iota`       | module `Lexer`: source text to spanned tokens    |
+| `lexer_test.iota`  | its tests (run by `tests/run_tests.sh compiler`) |
+| `ast.iota`         | module `Ast`: the syntax tree and its printer    |
+| `parser.iota`      | module `Parser`: tokens to `Ast:Program`         |
+| `parser_test.iota` | its tests                                        |
+| `parse_dump.iota`  | prints a file's AST, for `tests/ast_compare.py`  |
 
 ## Roadmap
 
 Roughly in dependency order.
 
 1. **Lexer** (done).
-2. **AST and parser**: the types of `src/parser.rs` (3.2k lines) as Iota data types, then a
-   recursive-descent parser over `List Spanned`. Compare with an AST dump.
+2. **AST and parser** (done). `tests/ast_compare.py` compares the parser with the Rust one on every
+   `.iota` file of the repo (the AST dumps of `AST_DUMP_DIR=out cargo test ast_dump_repo`); all
+   agree. Differences from `src/parser.rs`: expressions carry no spans (items and bindings do),
+   constructors take one argument (a product), expressions and types are one type: `Expr`, a
+   float keeps its source text, nested modules are not supported, only the first error is reported.
 3. **Modules and visibility**: `main.rs` import loading, `visibility.rs`, `lang.rs`, `prelude/lang.def`.
 4. **Core type theory**: `dtt/` (terms, normalisation by evaluation, conversion, checking,
    universe levels, totality, quantities; about 5k lines). The largest single piece of design: it

@@ -1,0 +1,25 @@
+module Main |=
+
+# Parses the file named on the command line and prints the AST in S-expression form
+#
+#     iota compiler/parse_dump.iota --run -- some_file.iota
+He:He
+import parser.iota
+import std/str.iota
+
+let show_result : Either ParseError Program -> String
+    = @ ? Either:Left (m * p) -> concat "error: " (concat m (concat " @ " (show p)))
+        ? Either:Right items  -> Ast:render_program items
+    ;
+;
+
+let dump : String -> IO Int
+    = @path -> bind (@ ? Either:Right text -> println (show_result (Parser:parse text)) > then (return 0)
+                       ? Either:Left e     -> eprintln "cannot read file" > then (return 1) ;) (read_file path);
+;
+
+let main : List String -> IO Int
+    = @ ? List:Cons (f * _) -> dump f
+        ? []                -> return 2
+    ;
+;
