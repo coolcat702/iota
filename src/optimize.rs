@@ -409,6 +409,22 @@ pub fn referenced_globals(e: &Expr) -> HashSet<String> {
 	out
 }
 
+/// Does `e` take the payload (`unwrap`) of the variable `x`?
+fn unwraps_var(e: &Expr, x: &str) -> bool {
+	match e {
+		Expr::Halt(_) => false,
+		Expr::Case(_, arms) => arms.iter().any(|a| unwraps_var(&a.body, x)),
+		Expr::Let(_, _, v, rest) => {
+			let here = match v {
+				Value::Unwrap(Atom::Var(n)) => n == x,
+				Value::Lambda(_, _, body) => unwraps_var(body, x),
+				_ => false,
+			};
+			here || unwraps_var(rest, x)
+		}
+	}
+}
+
 fn ends_in_case(e: &Expr) -> bool {
 	match e {
 		Expr::Let(_, _, _, rest) => ends_in_case(rest),
@@ -1479,7 +1495,18 @@ impl<'a> Cx<'a> {
 			let param = self.fresh(&x);
 			let mut pm = SubstMap::new();
 			pm.insert(x.clone(), Atom::Var(param.clone()));
-			let body = self.rename_expr(&arm.body, &mut pm);
+			let mut body = self.rename_expr(&arm.body, &mut pm);
+			// the join point is called without the `case` that tag-checked `x`, so an `unwrap` in
+			// the arm needs its own check
+			if matches!(arm.pat, CasePat::Ctor(_)) && unwraps_var(&arm.body, &x) {
+				body = Expr::Case(
+					Atom::Var(param.clone()),
+					vec![Arm {
+						pat: arm.pat.clone(),
+						body,
+					}],
+				);
+			}
 			let jty = Ty::Fn(
 				Box::new(ty_x.clone()),
 				Box::new(k_ty.clone().expect("join point result type")),
