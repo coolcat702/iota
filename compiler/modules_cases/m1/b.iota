@@ -1,0 +1,4 @@
+module B |=
+import a.iota
+import std/str.iota
+;

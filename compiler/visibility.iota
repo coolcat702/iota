@@ -1,0 +1,766 @@
+module Visibility |=
+
+# Explicit exports (`src/visibility.rs`): a pass over the parsed program, after parsing and
+# before type checking.
+#
+# Everything a module defines is private unless the module says `export name`. Values, types and
+# classes each need their own export; constructors are exported together with their type and
+# class methods together with their class. Instances are global.
+#
+# The pass collects, per module, the values, types, constructors, classes and methods it defines
+# and the names it exports, then checks every reference in the program against the defining
+# module's exports. A module and its instance bodies always see their own private names (an
+# instance body refers to a helper of its module as `Module:name`). It reports privacy errors and
+# bad `export` statements only: a name that resolves to nothing is left to the type checker.
+#
+# Types, classes and constructors live in one global namespace, so a bare `Foo` is accepted when
+# some module exports it. Values are module-scoped: a bare value name is the module's own, an
+# alias, a local variable or a Prelude export.
+#
+# Differences from the Rust pass:
+#
+#   - The tree has no spans below the items, so an error is placed at the binding (or the item)
+#     that holds the reference, not at the reference.
+#   - The `IOTA_VIS_REPORT` and `IOTA_VIS_BOOTSTRAP` hooks of `tools/add_exports.py` are not
+#     ported.
+
+import ast.iota
+import lexer.iota
+import std/str.iota
+import std/hashmap.iota
+import std/hashset.iota
+import std/sort.iota
+
+# An error: the message, the help text and the place
+export Diagnostic
+type Diagnostic = Diagnostic (String * String * Span);
+
+export message
+let message : Diagnostic -> String
+    = @ ? Diagnostic:Diagnostic (m * _ * _) -> m;
+;
+
+export help
+let help : Diagnostic -> String
+    = @ ? Diagnostic:Diagnostic (_ * h * _) -> h;
+;
+
+export place
+let place : Diagnostic -> Span
+    = @ ? Diagnostic:Diagnostic (_ * _ * s) -> s;
+;
+
+type RefKind = KValue + KCtor + KMethod + KType + KClass;
+
+let expr_kinds : List RefKind = [RefKind:KValue, RefKind:KCtor, RefKind:KMethod];
+let type_kinds : List RefKind = [RefKind:KType, RefKind:KCtor, RefKind:KClass];
+let class_kinds : List RefKind = [RefKind:KClass, RefKind:KType];
+let any_kinds : List RefKind = [RefKind:KValue, RefKind:KCtor, RefKind:KMethod, RefKind:KType, RefKind:KClass];
+let ctor_kinds : List RefKind = [RefKind:KCtor];
+let pattern_kinds : List RefKind = [RefKind:KCtor, RefKind:KValue];
+
+let is_value_kind : RefKind -> Bool
+    = @ ? RefKind:KValue -> Bool:True
+        ? _ -> Bool:False
+    ;
+;
+
+# What a module defines: its values, types, constructors (the types that have one of that
+# name), classes, methods (their class), exports and import aliases
+type Mod
+    = Mod (HashSet String * HashSet String * HashMap String (List String) * HashSet String
+           * HashMap String String * HashSet String * HashSet String)
+;
+
+let no_mod : Mod
+    = Mod (HashSet:empty * HashSet:empty * HashMap:empty * HashSet:empty * HashMap:empty
+           * HashSet:empty * HashSet:empty)
+;
+
+let m_values : Mod -> HashSet String = @ ? Mod:Mod (v * _ * _ * _ * _ * _ * _) -> v;;
+let m_types : Mod -> HashSet String = @ ? Mod:Mod (_ * t * _ * _ * _ * _ * _) -> t;;
+let m_ctors : Mod -> HashMap String (List String) = @ ? Mod:Mod (_ * _ * c * _ * _ * _ * _) -> c;;
+let m_classes : Mod -> HashSet String = @ ? Mod:Mod (_ * _ * _ * c * _ * _ * _) -> c;;
+let m_methods : Mod -> HashMap String String = @ ? Mod:Mod (_ * _ * _ * _ * m * _ * _) -> m;;
+let m_exports : Mod -> HashSet String = @ ? Mod:Mod (_ * _ * _ * _ * _ * e * _) -> e;;
+let m_aliases : Mod -> HashSet String = @ ? Mod:Mod (_ * _ * _ * _ * _ * _ * a) -> a;;
+
+let add_value : String -> Mod -> Mod
+    = @ ? n, Mod:Mod (v * t * c * k * m * e * a) -> Mod (HashSet:insert n v * t * c * k * m * e * a)
+    ;
+;
+
+let add_type : String -> Mod -> Mod
+    = @ ? n, Mod:Mod (v * t * c * k * m * e * a) -> Mod (v * HashSet:insert n t * c * k * m * e * a)
+    ;
+;
+
+# `c` is a constructor of type `t`
+let add_ctor : String -> String -> Mod -> Mod
+    = @ ? c, t, Mod:Mod (v * ts * cs * k * m * e * a) ->
+        Mod (v * ts * HashMap:insert c (append (HashMap:get_or [] c cs) [t]) cs * k * m * e * a)
+    ;
+;
+
+let add_class : String -> Mod -> Mod
+    = @ ? n, Mod:Mod (v * t * c * k * m * e * a) -> Mod (v * t * c * HashSet:insert n k * m * e * a)
+    ;
+;
+
+let add_method : String -> String -> Mod -> Mod
+    = @ ? n, cls, Mod:Mod (v * t * c * k * m * e * a) -> Mod (v * t * c * k * HashMap:insert n cls m * e * a)
+    ;
+;
+
+let add_export : String -> Mod -> Mod
+    = @ ? n, Mod:Mod (v * t * c * k * m * e * a) -> Mod (v * t * c * k * m * HashSet:insert n e * a)
+    ;
+;
+
+let add_alias : String -> Mod -> Mod
+    = @ ? n, Mod:Mod (v * t * c * k * m * e * a) -> Mod (v * t * c * k * m * e * HashSet:insert n a)
+    ;
+;
+
+let exported : String -> Mod -> Bool
+    = @n, m -> HashSet:member n (m_exports m);
+;
+
+# `Just exported` if the module defines `name` as a `kind`
+let hit : String -> Mod -> RefKind -> Maybe Bool
+    = @ ? n, m, RefKind:KValue -> cond (HashSet:member n (m_values m)) (Maybe:Val (exported n m)) Maybe:Nil
+        ? n, m, RefKind:KType -> cond (HashSet:member n (m_types m)) (Maybe:Val (exported n m)) Maybe:Nil
+        ? n, m, RefKind:KClass -> cond (HashSet:member n (m_classes m)) (Maybe:Val (exported n m)) Maybe:Nil
+        ? n, m, RefKind:KCtor -> ctor_hit (HashMap:get n (m_ctors m)) m
+        ? n, m, RefKind:KMethod -> method_hit (HashMap:get n (m_methods m)) m
+    ;
+;
+
+let ctor_hit : Maybe (List String) -> Mod -> Maybe Bool
+    = @ ? Maybe:Nil, _ -> Maybe:Nil
+        ? Maybe:Val ts, m -> Maybe:Val (any (@t -> exported t m;) ts)
+    ;
+;
+
+let method_hit : Maybe String -> Mod -> Maybe Bool
+    = @ ? Maybe:Nil, _ -> Maybe:Nil
+        ? Maybe:Val c, m -> Maybe:Val (exported c m)
+    ;
+;
+
+let note : Maybe Bool -> Maybe Bool -> Maybe Bool
+    = @ ? found, Maybe:Nil -> found
+        ? found, Maybe:Val exp -> Maybe:Val (or (or_else Bool:False found) exp)
+    ;
+;
+
+let lookup : Mod -> String -> List RefKind -> Maybe Bool
+    = @m, n, kinds -> foldl (@acc, k -> note acc (hit n m k);) Maybe:Nil kinds;
+;
+
+let is_some_b : Maybe Bool -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val _ -> Bool:True
+    ;
+;
+
+# The names that `export` must list to make `name` (as one of `kinds`) visible
+let export_names : Mod -> String -> List RefKind -> List String
+    = @m, n, kinds -> dedup_sorted (Sort:sort (names_or n (foldl (@acc, k -> append acc (names_of m n k);) [] kinds)));
+;
+
+let names_or : String -> List String -> List String
+    = @n, xs -> cond (is_empty xs) [n] xs;
+;
+
+let names_of : Mod -> String -> RefKind -> List String
+    = @ ? m, n, RefKind:KValue -> cond (HashSet:member n (m_values m)) [n] []
+        ? m, n, RefKind:KType -> cond (HashSet:member n (m_types m)) [n] []
+        ? m, n, RefKind:KClass -> cond (HashSet:member n (m_classes m)) [n] []
+        ? m, n, RefKind:KCtor -> HashMap:get_or [] n (m_ctors m)
+        ? m, n, RefKind:KMethod -> maybe_list (HashMap:get n (m_methods m))
+    ;
+;
+
+let maybe_list : Maybe String -> List String
+    = @ ? Maybe:Nil -> []
+        ? Maybe:Val x -> [x]
+    ;
+;
+
+let dedup_sorted : List String -> List String
+    = @ ? [] -> []
+        ? List:Cons (x * rest) -> cons x (dedup_sorted (drop_while (eq x) rest))
+    ;
+;
+
+let drop_while : (String -> Bool) -> List String -> List String
+    = @ ? _, [] -> []
+        ? p, xs $ List:Cons (x * rest) -> cond (p x) (drop_while p rest) xs
+    ;
+;
+
+let defines_anything : Mod -> String -> Bool
+    = @m, n -> or (is_some_b (lookup m n any_kinds)) (HashSet:member n (m_aliases m));
+;
+
+# ---------------------------------------------------------------- the program
+
+type Tbl = HashMap String Mod;
+
+# the names of the modules (sorted), and the type names of the program; the module we are in and
+# the ones around it
+type Env = Env (HashMap String Mod * List String * HashSet String * String * List String);
+
+let e_tbl : Env -> HashMap String Mod = @ ? Env:Env (t * _ * _ * _ * _) -> t;;
+let e_names : Env -> List String = @ ? Env:Env (_ * n * _ * _ * _) -> n;;
+let e_known : Env -> HashSet String = @ ? Env:Env (_ * _ * k * _ * _) -> k;;
+let e_cur : Env -> String = @ ? Env:Env (_ * _ * _ * c * _) -> c;;
+let e_encl : Env -> List String = @ ? Env:Env (_ * _ * _ * _ * e) -> e;;
+
+let enter : String -> Env -> Env
+    = @ ? n, Env:Env (t * ns * k * c * e) -> Env (t * ns * k * n * cons c e)
+    ;
+;
+
+let builtin_types : List String
+    = ["IO", "Add", "Mul", "Sub", "Ls", "Lse", "Unit", "Int", "Float", "Char"]
+;
+
+let join_q : Qualified -> String = @q -> Str:join ":" q;;
+
+# every `type` name of the program
+let collect_types : HashSet String -> List Item -> HashSet String
+    = @ ? known, [] -> known
+        ? known, List:Cons (it * rest) -> collect_types (collect_type known (fst it)) rest
+    ;
+;
+
+let collect_type : HashSet String -> TopLevel -> HashSet String
+    = @ ? known, TopLevel:Module (_ * body) -> collect_types known body
+        ? known, TopLevel:TypeDef (name * _ * _ * _) -> HashSet:insert (join_q name) known
+        ? known, _ -> known
+    ;
+;
+
+# the arms of a sum
+let sum_arms : Typ -> List Typ
+    = @ ? Expr:Plus (a * b) -> append (sum_arms a) (sum_arms b)
+        ? t -> [t]
+    ;
+;
+
+let strip_annot : Typ -> Typ
+    = @ ? Expr:Annot (inner * _) -> inner
+        ? t -> t
+    ;
+;
+
+let head_of : Typ -> Typ
+    = @ ? Expr:TApp (f * _) -> head_of f
+        ? t -> t
+    ;
+;
+
+# the head of a constructor declaration `Name field`, or nothing if the arm is not one (a type
+# alias: its head is an existing type)
+let ctor_arm_name : Typ -> HashSet String -> String -> Maybe String
+    = @arm, known, own -> ctor_name_of (head_of (strip_annot arm)) known own;
+;
+
+let ctor_name_of : Typ -> HashSet String -> String -> Maybe String
+    = @ ? Expr:TVar n, known, own -> cond (or (eq n own) (not (HashSet:member n known))) (Maybe:Val n) Maybe:Nil
+        ? _, _, _ -> Maybe:Nil
+    ;
+;
+
+let is_clauses : Typ -> Bool
+    = @ ? Expr:Clauses _ -> Bool:True
+        ? _ -> Bool:False
+    ;
+;
+
+let ctors_of : Typ -> HashSet String -> String -> List String
+    = @body, known, own -> cond (is_clauses body) []
+        (cat_maybes (map (@a -> ctor_arm_name a known own;) (sum_arms body)));
+;
+
+let cat_maybes : List (Maybe String) -> List String
+    = @ ? [] -> []
+        ? List:Cons (Maybe:Nil * rest) -> cat_maybes rest
+        ? List:Cons (Maybe:Val x * rest) -> cons x (cat_maybes rest)
+    ;
+;
+
+let modify : String -> (Mod -> Mod) -> HashMap String Mod -> HashMap String Mod
+    = @m, f, tbl -> HashMap:insert m (f (HashMap:get_or no_mod m tbl)) tbl;
+;
+
+let collect : HashSet String -> String -> HashMap String Mod -> List Item -> HashMap String Mod
+    = @ ? _, _, tbl, [] -> tbl
+        ? known, mname, tbl, List:Cons (it * rest) ->
+            collect known mname (collect_item known mname tbl (fst it)) rest
+    ;
+;
+
+let collect_item : HashSet String -> String -> HashMap String Mod -> TopLevel -> HashMap String Mod
+    = @ ? known, _, tbl, TopLevel:Module (name * body) ->
+            collect known name (cond (HashMap:member name tbl) tbl (HashMap:insert name no_mod tbl)) body
+        ? known, mname, tbl, top -> cond (is_empty mname) tbl (collect_in known mname tbl top)
+    ;
+;
+
+let collect_in : HashSet String -> String -> HashMap String Mod -> TopLevel -> HashMap String Mod
+    = @ ? _, m, tbl, TopLevel:Bind (Binding:Binding (name * _)) -> modify m (add_value name) tbl
+        ? known, m, tbl, TopLevel:TypeDef (name * _ * body * _) ->
+            modify m (add_type_def (join_q name) (ctors_of body known (join_q name))) tbl
+        ? _, m, tbl, TopLevel:ClassDef (name * _ * _ * bindings) ->
+            modify m (add_methods name (map binding_name bindings) ~ add_class name) tbl
+        ? _, m, tbl, TopLevel:Export q -> modify m (add_export (join_q q)) tbl
+        ? _, m, tbl, TopLevel:ImportAlias (_ * alias) -> modify m (add_alias (join_q alias)) tbl
+        ? _, _, tbl, _ -> tbl
+    ;
+;
+
+let binding_name : Binding -> String
+    = @ ? Binding:Binding (n * _) -> n;
+;
+
+let add_type_def : String -> List String -> Mod -> Mod
+    = @t, cs, m -> foldl (@acc, c -> add_ctor c t acc;) (add_type t m) cs;
+;
+
+let add_methods : String -> List String -> Mod -> Mod
+    = @cls, ns, m -> foldl (@acc, n -> add_method n cls acc;) m ns;
+;
+
+# ---------------------------------------------------------------- resolution
+
+# A candidate for a qualified name: the module, the names `export` must list to expose it, and
+# whether it is visible from here
+type Cand = Cand (String * List String * Bool);
+
+let c_module : Cand -> String = @ ? Cand:Cand (m * _ * _) -> m;;
+let c_names : Cand -> List String = @ ? Cand:Cand (_ * n * _) -> n;;
+let c_ok : Cand -> Bool = @ ? Cand:Cand (_ * _ * a) -> a;;
+
+type Res = ROk (Maybe (String * List String)) + RPrivate (String * List String) + RUnknown;
+
+let is_own : Env -> String -> Bool
+    = @env, m -> or (eq m (e_cur env)) (elem m (e_encl env));
+;
+
+let module_of : Env -> String -> Maybe Mod
+    = @env, d -> HashMap:get d (e_tbl env);
+;
+
+let has_module : Env -> String -> Bool
+    = @env, d -> HashMap:member d (e_tbl env);
+;
+
+let in_module : Env -> String -> List String -> List RefKind -> List Cand
+    = @env, d, rest, kinds -> in_module_of env d (module_of env d) rest kinds;
+;
+
+let in_module_of : Env -> String -> Maybe Mod -> List String -> List RefKind -> List Cand
+    = @ ? _, _, Maybe:Nil, _, _ -> []
+        ? env, d, Maybe:Val dm, rest, kinds -> in_rest env d dm (is_own env d) rest kinds
+    ;
+;
+
+let in_rest : Env -> String -> Mod -> Bool -> List String -> List RefKind -> List Cand
+    = @ ? env, d, dm, own, List:Cons (x * []), kinds -> in_name d dm own x kinds (lookup dm x kinds)
+        ? env, d, dm, own, List:Cons (t * List:Cons (c * [])), kinds -> cond (ctor_of dm t c) [Cand (d * [t] * or own (exported t dm))]
+                                                 (in_next env d dm own [t, c] kinds)
+        ? env, d, dm, own, rest, kinds -> in_next env d dm own rest kinds
+    ;
+;
+
+let ctor_of : Mod -> String -> String -> Bool
+    = @dm, t, c -> elem t (HashMap:get_or [] c (m_ctors dm));
+;
+
+let in_name : String -> Mod -> Bool -> String -> List RefKind -> Maybe Bool -> List Cand
+    = @ ? d, dm, own, x, kinds, Maybe:Val exp -> [Cand (d * export_names dm x kinds * or own exp)]
+        ? d, dm, own, x, _, Maybe:Nil ->
+            cond (or (HashSet:member x (m_aliases dm)) (exported x dm))
+                 [Cand (d * [x] * or own (exported x dm))]
+                 []
+    ;
+;
+
+let in_next : Env -> String -> Mod -> Bool -> List String -> List RefKind -> List Cand
+    = @ ? env, _, dm, own, List:Cons (next * tail), kinds ->
+            cond (and (has_module env next) (or own (exported next dm))) (in_module env next tail kinds) []
+        ? _, _, _, _, [], _ -> []
+    ;
+;
+
+let resolve : Env -> List String -> List String -> List RefKind -> Res
+    = @env, ls, q, kinds -> resolve_by env ls q kinds (single q);
+;
+
+# the name, if the reference has no qualifier
+let single : List String -> Maybe String
+    = @ ? List:Cons (n * []) -> Maybe:Val n
+        ? _ -> Maybe:Nil
+    ;
+;
+
+let resolve_by : Env -> List String -> List String -> List RefKind -> Maybe String -> Res
+    = @ ? env, ls, _, kinds, Maybe:Val name -> resolve_name env ls name kinds
+        ? env, _, q, kinds, Maybe:Nil -> resolve_qualified env q kinds
+    ;
+;
+
+let resolve_name : Env -> List String -> String -> List RefKind -> Res
+    = @env, ls, name, kinds ->
+        cond (elem name ls) (Res:ROk Maybe:Nil)
+        (cond (own_name env name kinds) (Res:ROk Maybe:Nil)
+              (prelude_step env name kinds));
+;
+
+let own_name : Env -> String -> List RefKind -> Bool
+    = @env, name, kinds -> own_name_in (module_of env (e_cur env)) name kinds;
+;
+
+let own_name_in : Maybe Mod -> String -> List RefKind -> Bool
+    = @ ? Maybe:Nil, _, _ -> Bool:False
+        ? Maybe:Val m, name, kinds -> or (is_some_b (lookup m name kinds)) (HashSet:member name (m_aliases m))
+    ;
+;
+
+let prelude_step : Env -> String -> List RefKind -> Res
+    = @env, name, kinds -> cond (eq (e_cur env) "Prelude") (globals env name kinds Maybe:Nil)
+        (prelude_hit env name kinds (module_of env "Prelude"));
+;
+
+let prelude_hit : Env -> String -> List RefKind -> Maybe Mod -> Res
+    = @ ? env, name, kinds, Maybe:Nil -> globals env name kinds Maybe:Nil
+        ? env, name, kinds, Maybe:Val p -> prelude_found env name kinds p (lookup p name kinds)
+    ;
+;
+
+let prelude_found : Env -> String -> List RefKind -> Mod -> Maybe Bool -> Res
+    = @ ? env, name, kinds, _, Maybe:Nil -> globals env name kinds Maybe:Nil
+        ? env, name, kinds, p, Maybe:Val exp ->
+            cond exp (Res:ROk (Maybe:Val ("Prelude" * export_names p name kinds)))
+                 (globals env name kinds (Maybe:Val ("Prelude" * export_names p name kinds)))
+    ;
+;
+
+# types, classes, constructors and methods are global names
+let globals : Env -> String -> List RefKind -> Maybe (String * List String) -> Res
+    = @env, name, kinds, private ->
+        scan env name (filter (@k -> not (is_value_kind k);) kinds) private (e_names env);
+;
+
+let scan : Env -> String -> List RefKind -> Maybe (String * List String) -> List String -> Res
+    = @ ? _, _, _, Maybe:Nil, [] -> Res:RUnknown
+        ? _, _, _, Maybe:Val (d * names), [] -> Res:RPrivate (d * names)
+        ? env, name, kinds, private, List:Cons (d * rest) ->
+            cond (or (eq d (e_cur env)) (eq d "Prelude")) (scan env name kinds private rest)
+                 (scan_hit env name kinds private d rest (lookup (HashMap:get_or no_mod d (e_tbl env)) name kinds))
+    ;
+;
+
+let scan_hit : Env -> String -> List RefKind -> Maybe (String * List String) -> String -> List String -> Maybe Bool -> Res
+    = @ ? env, name, kinds, private, _, rest, Maybe:Nil -> scan env name kinds private rest
+        ? env, name, kinds, private, d, rest, Maybe:Val exp ->
+            cond exp (Res:ROk (Maybe:Val (d * export_names (HashMap:get_or no_mod d (e_tbl env)) name kinds)))
+                 (scan env name kinds (keep_first private (d * export_names (HashMap:get_or no_mod d (e_tbl env)) name kinds)) rest)
+    ;
+;
+
+let keep_first : Maybe (String * List String) -> String * List String -> Maybe (String * List String)
+    = @ ? Maybe:Nil, x -> Maybe:Val x
+        ? p, _ -> p
+    ;
+;
+
+let resolve_qualified : Env -> List String -> List RefKind -> Res
+    = @ ? env, List:Cons (m * rest), kinds ->
+            pick (append (in_module env m rest kinds) (ctor_cands env (List:Cons (m * rest))))
+        ? _, [], _ -> Res:RUnknown
+    ;
+;
+
+# `Type:Ctor`: any module with that constructor
+let ctor_cands : Env -> List String -> List Cand
+    = @ ? env, List:Cons (t * List:Cons (c * [])) -> cat_cands (map (@d -> ctor_cand env d t c;) (e_names env))
+        ? _, _ -> []
+    ;
+;
+
+let ctor_cand : Env -> String -> String -> String -> List Cand
+    = @env, d, t, c -> cond (ctor_of (HashMap:get_or no_mod d (e_tbl env)) t c)
+        [Cand (d * [t] * or (is_own env d) (exported t (HashMap:get_or no_mod d (e_tbl env))))] [];
+;
+
+let cat_cands : List (List Cand) -> List Cand
+    = @ ? [] -> []
+        ? List:Cons (xs * rest) -> append xs (cat_cands rest)
+    ;
+;
+
+let pick : List Cand -> Res
+    = @cs -> pick_with cs (find_ok cs);
+;
+
+let find_ok : List Cand -> Maybe Cand
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (c * rest) -> cond (c_ok c) (Maybe:Val c) (find_ok rest)
+    ;
+;
+
+let pick_with : List Cand -> Maybe Cand -> Res
+    = @ ? _, Maybe:Val c -> Res:ROk (Maybe:Val (c_module c * c_names c))
+        ? [], Maybe:Nil -> Res:RUnknown
+        ? List:Cons (c * _), Maybe:Nil -> Res:RPrivate (c_module c * c_names c)
+    ;
+;
+
+# ---------------------------------------------------------------- the walk
+
+let private_error : List String -> String -> List String -> Span -> Diagnostic
+    = @q, m, names, sp -> Diagnostic (
+        concat "`" (concat (Str:join ":" q) (concat "` is private to module `" (concat m "`")))
+        * concat "add `export " (concat (first_or_last names q) (concat "` to module `" (concat m "` (a type's constructors and a class's methods are exported with it)")))
+        * sp);
+;
+
+let first_or_last : List String -> List String -> String
+    = @ ? List:Cons (n * _), _ -> n
+        ? [], q -> or_else "" (last q)
+    ;
+;
+
+let check_ref : Env -> List String -> List String -> List RefKind -> Span -> List Diagnostic
+    = @env, ls, q, kinds, sp -> ref_result q sp (resolve env ls q kinds);
+;
+
+let ref_result : List String -> Span -> Res -> List Diagnostic
+    = @ ? q, sp, Res:RPrivate (m * names) -> [private_error q m names sp]
+        ? _, _, Res:ROk _ -> []
+        ? _, _, Res:RUnknown -> []
+    ;
+;
+
+let check_name : Env -> String -> List RefKind -> Span -> List Diagnostic
+    = @env, name, kinds, sp -> check_ref env [] (Str:split ':' name) kinds sp;
+;
+
+let concat_all : List (List Diagnostic) -> List Diagnostic
+    = @ ? [] -> []
+        ? List:Cons (xs * rest) -> append xs (concat_all rest)
+    ;
+;
+
+let walk_all : Env -> Span -> List String -> List Expr -> List Diagnostic
+    = @env, sp, ls, es -> concat_all (map (walk env sp ls) es);
+;
+
+let walk_opt : Env -> Span -> List String -> Maybe Expr -> List Diagnostic
+    = @ ? _, _, _, Maybe:Nil -> []
+        ? env, sp, ls, Maybe:Val e -> walk env sp ls e
+    ;
+;
+
+let walk2 : Env -> Span -> List String -> Expr -> Expr -> List Diagnostic
+    = @env, sp, ls, a, b -> append (walk env sp ls a) (walk env sp ls b);
+;
+
+# a name in an expression or in a type; the `Expr` cases from `UnitT` on make a type
+let walk : Env -> Span -> List String -> Expr -> List Diagnostic
+    = @ ? env, sp, ls, Expr:Qual q -> check_ref env ls q expr_kinds sp
+        ? env, sp, ls, Expr:Lit (Literal:LCtor q) -> check_ref env ls q expr_kinds sp
+        ? _, _, _, Expr:Lit _ -> []
+        ? _, _, _, Expr:Hole -> []
+        ? env, sp, ls, Expr:Named (_ * v) -> walk env sp ls v
+        ? env, sp, ls, Expr:Lam (p * body) -> walk env sp (cons p ls) body
+        ? env, sp, ls, Expr:Let (n * ann * v * body) ->
+            append (walk_opt env sp ls ann) (append (walk env sp ls v) (walk env sp (cons n ls) body))
+        ? env, sp, ls, Expr:App (a * b) -> walk2 env sp ls a b
+        ? env, sp, ls, Expr:Prod (a * b) -> walk2 env sp ls a b
+        ? env, sp, ls, Expr:Case clauses -> concat_all (map (walk_clause env sp ls) clauses)
+        ? env, sp, ls, Expr:TVar name -> check_name env name type_kinds sp
+        ? env, sp, ls, Expr:Func (a * b) -> walk2 env sp ls a b
+        ? env, sp, ls, Expr:Plus (a * b) -> walk2 env sp ls a b
+        ? env, sp, ls, Expr:TProd (a * b) -> walk2 env sp ls a b
+        ? env, sp, ls, Expr:TApp (a * b) -> walk2 env sp ls a b
+        ? env, sp, ls, Expr:Annot (a * b) -> walk2 env sp ls a b
+        ? env, sp, ls, Expr:Pi (_ * x * a * b) -> append (walk env sp ls a) (walk env sp (cons x ls) b)
+        ? env, sp, ls, Expr:Sigma (_ * x * a * b) -> append (walk env sp ls a) (walk env sp (cons x ls) b)
+        ? env, sp, ls, Expr:Clauses clauses ->
+            concat_all (map (@c -> append (walk_all env sp ls (fst c)) (walk env sp ls (rst c));) clauses)
+        ? _, _, _, _ -> []
+    ;
+;
+
+let walk_clause : Env -> Span -> List String -> (List Pattern * Expr) -> List Diagnostic
+    = @env, sp, ls, clause -> walk_clause_in env sp (patterns env sp ls (fst clause)) (rst clause);
+;
+
+let walk_clause_in : Env -> Span -> (List String * List Diagnostic) -> Expr -> List Diagnostic
+    = @env, sp, bound, rhs -> append (rst bound) (walk env sp (fst bound) rhs);
+;
+
+# the variables the patterns bind, and what is wrong in them
+let patterns : Env -> Span -> List String -> List Pattern -> (List String * List Diagnostic)
+    = @ ? _, _, ls, [] -> (ls * [])
+        ? env, sp, ls, List:Cons (p * rest) -> patterns_step env sp rest (pattern env sp ls p)
+    ;
+;
+
+let patterns_step : Env -> Span -> List Pattern -> (List String * List Diagnostic) -> (List String * List Diagnostic)
+    = @env, sp, rest, first -> then_patterns (rst first) (patterns env sp (fst first) rest);
+;
+
+let then_patterns : List Diagnostic -> (List String * List Diagnostic) -> (List String * List Diagnostic)
+    = @d1, later -> (fst later * append d1 (rst later));
+;
+
+let pattern : Env -> Span -> List String -> Pattern -> (List String * List Diagnostic)
+    = @ ? _, _, ls, Pattern:Hole -> (ls * [])
+        ? _, _, ls, Pattern:Var v -> (cons v ls * [])
+        ? env, sp, ls, Pattern:Lit (Literal:LCtor q) -> (ls * check_ref env ls q pattern_kinds sp)
+        ? _, _, ls, Pattern:Lit _ -> (ls * [])
+        ? env, sp, ls, Pattern:Ctor (q * inner) ->
+            then_patterns (check_ref env ls q ctor_kinds sp) (pattern env sp ls inner)
+        ? env, sp, ls, Pattern:Prod (a * b) -> patterns env sp ls [a, b]
+        ? env, sp, ls, Pattern:InL a -> pattern env sp ls a
+        ? env, sp, ls, Pattern:InR a -> pattern env sp ls a
+        ? env, sp, ls, Pattern:And ps -> patterns env sp ls ps
+    ;
+;
+
+let constraint_errors : Env -> Span -> Constraint -> List Diagnostic
+    = @ ? env, sp, Constraint:Constraint (_ * classes * _ * kind) ->
+            append (concat_all (map (@c -> check_name env c class_kinds sp;) classes)) (kind_errors env sp kind)
+    ;
+;
+
+# `(l : List Int)`: the names in a type written as the binder's annotation
+let kind_errors : Env -> Span -> Maybe Kind -> List Diagnostic
+    = @ ? env, sp, Maybe:Val (Kind:Term ann) -> walk env sp [] ann
+        ? _, _, _ -> []
+    ;
+;
+
+let constraints : Env -> Span -> List Constraint -> List Diagnostic
+    = @env, sp, cs -> concat_all (map (constraint_errors env sp) cs);
+;
+
+let binding : Env -> List String -> Binding -> List Diagnostic
+    = @ ? env, ls, Binding:Binding (name * sp * cs * typ * value * withs * _) ->
+            binding_in env sp (append (map binding_name withs) ls) ls cs typ value withs
+    ;
+;
+
+let binding_in : Env -> Span -> List String -> List String -> List Constraint -> Typ -> Maybe Expr -> List Binding -> List Diagnostic
+    = @env, sp, inner, ls, cs, typ, value, withs ->
+        append (constraints env sp cs)
+        (append (walk env sp ls typ)
+        (append (walk_opt env sp inner value)
+                (concat_all (map (binding env inner) withs))));
+;
+
+# a `type` declaration: the arms that declare a constructor are checked by their fields
+let type_def : Env -> Span -> String -> Typ -> List Diagnostic
+    = @env, sp, own, body -> cond (is_clauses body) (walk env sp [] body)
+        (concat_all (map (ctor_arm env sp own) (sum_arms body)));
+;
+
+let ctor_arm : Env -> Span -> String -> Typ -> List Diagnostic
+    = @env, sp, own, arm -> cond (is_none_s (ctor_arm_name arm (e_known env) own))
+        (walk env sp [] arm) (ctor_fields env sp (strip_annot arm) (annot_result arm));
+;
+
+let is_none_s : Maybe String -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? Maybe:Val _ -> Bool:False
+    ;
+;
+
+let annot_result : Typ -> Maybe Typ
+    = @ ? Expr:Annot (_ * res) -> Maybe:Val res
+        ? _ -> Maybe:Nil
+    ;
+;
+
+let ctor_fields : Env -> Span -> Typ -> Maybe Typ -> List Diagnostic
+    = @env, sp, inner, result -> append (field_args env sp inner) (walk_opt env sp [] result);
+;
+
+let field_args : Env -> Span -> Typ -> List Diagnostic
+    = @ ? env, sp, Expr:TApp (f * a) -> append (walk env sp [] a) (field_args env sp f)
+        ? _, _, _ -> []
+    ;
+;
+
+let export_errors : Env -> Span -> Qualified -> List Diagnostic
+    = @ ? env, sp, List:Cons (x * []) -> cond (export_defined env x) []
+            [Diagnostic (concat "cannot export `" (concat x (concat "`: module `" (concat (e_cur env) "` defines no such name")))
+                         * "only a name defined in this module, an alias made by `import .. as ..`, or an imported module can be exported"
+                         * sp)]
+        ? env, sp, q -> check_ref env [] q any_kinds sp
+    ;
+;
+
+let export_defined : Env -> String -> Bool
+    = @env, x -> or (has_module env x) (defined_here (module_of env (e_cur env)) x);
+;
+
+let defined_here : Maybe Mod -> String -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val m, x -> defines_anything m x
+    ;
+;
+
+let check_item : Env -> Item -> List Diagnostic
+    = @env, it -> check_top env (rst it) (fst it);
+;
+
+let check_top : Env -> Span -> TopLevel -> List Diagnostic
+    = @ ? env, _, TopLevel:Module (name * body) -> concat_all (map (check_item (enter name env)) body)
+        ? env, _, TopLevel:Bind b -> binding env [] b
+        ? env, sp, TopLevel:TypeDef (name * _ * body * _) -> type_def env sp (join_q name) body
+        ? env, sp, TopLevel:ClassDef (_ * _ * supers * bindings) ->
+            append (concat_all (map (@s -> check_name env s class_kinds sp;) supers))
+                   (concat_all (map (class_method env) bindings))
+        ? env, sp, TopLevel:Instance (cls * args * bindings) ->
+            append (check_name env cls class_kinds sp)
+            (append (walk_all env sp [] args) (concat_all (map (binding env []) bindings)))
+        ? env, sp, TopLevel:Import q -> check_ref env [] q any_kinds sp
+        ? env, sp, TopLevel:ImportAlias (path * _) -> check_ref env [] path any_kinds sp
+        ? env, sp, TopLevel:Export q -> export_errors env sp q
+        ? _, _, _ -> []
+    ;
+;
+
+let class_method : Env -> Binding -> List Diagnostic
+    = @ ? env, Binding:Binding (_ * sp * cs * typ * _) -> append (constraints env sp cs) (walk env sp [] typ)
+    ;
+;
+
+# Checks a whole program (every module of every file) and returns the privacy errors
+export check
+let check : Program -> List Diagnostic
+    = @items -> check_all (build_env items) items;
+;
+
+let build_env : Program -> Env
+    = @items -> build_env_of (collect_types (HashSet:from_list builtin_types) items) items;
+;
+
+let build_env_of : HashSet String -> Program -> Env
+    = @known, items -> env_of known (collect known "" HashMap:empty items);
+;
+
+let env_of : HashSet String -> HashMap String Mod -> Env
+    = @known, tbl -> Env (tbl * Sort:sort (map fst (HashMap:to_list tbl)) * known * "" * []);
+;
+
+let check_all : Env -> Program -> List Diagnostic
+    = @env, items -> concat_all (map (check_item env) items);
+;

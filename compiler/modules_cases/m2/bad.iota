@@ -1,0 +1,3 @@
+module Bad |=
+let x : Int = ;
+;

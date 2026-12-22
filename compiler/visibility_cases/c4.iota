@@ -1,0 +1,14 @@
+module A |=
+export Show2
+class Show2 a |= let show2 : a -> String; ;
+class Priv a |= let pm : a -> String; ;
+;
+
+module Main |=
+instance Show2 Int |= let show2 : Int -> String = show;;
+instance Priv Int |= let pm : Int -> String = show;;
+class Sub (a : Show2) |= let sub : a -> Int; ;
+class Sub2 (a : Priv) |= let sub2 : a -> Int; ;
+let k : Int -> Int = @x -> x;;
+let main : Int = 0;
+;

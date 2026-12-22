@@ -1,0 +1,33 @@
+# out: files: std/str.iota compiler/modules_cases/m1/b.iota compiler/modules_cases/m1/a.iota compiler/modules_cases/m1/sub/mod.iota std/path.iota compiler/modules_cases/m1/main.iota
+# out: errors: import 'nothing.iota' not found (searched in 'compiler/modules_cases/m2') | compiler/modules_cases/m2/bad.iota: unexpected token in an expression @ 28
+# out: files: std/str.iota compiler/modules_cases/m1/b.iota compiler/modules_cases/m1/a.iota
+# out: errors: cannot read 'compiler/modules_cases/none.iota': not found: No such file or directory
+module Main |=
+
+# compiler/modules_cases: m1 is a program of five files with an import cycle, a directory module
+# and standard library files; m2 has a missing import and a syntax error.
+
+import modules.iota
+import std/str.iota
+
+let names : List (String * Program) -> String
+    = @files -> Str:join " " (map fst files);
+;
+
+let show_result : Either (List String) (List (String * Program)) -> String
+    = @ ? Either:Right files -> concat "files: " (names files)
+        ? Either:Left errs -> concat "errors: " (Str:join " | " errs)
+    ;
+;
+
+let t : String -> IO Unit
+    = @path -> bind (@r -> println (show_result r);) (Modules:load "." path);
+;
+
+let main : IO Unit
+    = t "compiler/modules_cases/m1/main.iota"
+    > then (t "compiler/modules_cases/m2/main.iota")
+    > then (t "compiler/modules_cases/m1/../m1/a.iota")
+    > then (t "compiler/modules_cases/none.iota")
+    ;
+;

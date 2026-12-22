@@ -1,6 +1,8 @@
 module Ast |=
 
-# The Iota AST
+# The syntax tree of Iota: the types of `src/parser.rs` as Iota data types, and a printer for
+# them (`Ast:render_program`) whose output is the format of the AST dump of the Rust parser, so the
+# two parsers can be compared on any file.
 #
 # Differences from the Rust AST:
 #
@@ -72,7 +74,8 @@ type Constraint = Constraint (String * List String * Quantity * Maybe Kind);
 # The name, where it is, the type parameters and constraints, the type, the value, the `&`
 # clauses, and for `extern "lib" "symbol"` the library and the symbol
 export Binding
-type Binding = Binding (String * Span * List Constraint * Typ * Maybe Expr * List Binding * Maybe (String * String))
+type Binding
+    = Binding (String * Span * List Constraint * Typ * Maybe Expr * List Binding * Maybe (String * String))
 ;
 
 # parameter kinds, parameter quantities, result kind, `extern type`
@@ -110,7 +113,7 @@ let seq : List String -> String
     = @items -> concat "[" (concat (Str:join " " items) "]");
 ;
 
-let opt a  : (a -> String) -> Maybe a -> String
+let opt a : (a -> String) -> Maybe a -> String
     = @ ? _, Maybe:Nil    -> "none"
         ? f, Maybe:Val x  -> node "some" [f x]
     ;
@@ -220,7 +223,7 @@ let r_kind : Kind -> String
 ;
 
 let r_constraint : Constraint -> String
-    = @? Constraint (v * cs * q * k) ->
+    = @? Constraint:Constraint (v * cs * q * k) ->
         node "Constraint" [quote v, seq (map quote cs), r_quantity q, opt r_kind k];
 ;
 
@@ -231,7 +234,7 @@ let r_bool : Bool -> String
 ;
 
 let r_binding : Binding -> String
-    = @? Binding (name * _ * cs * t * v * ws * f) ->
+    = @? Binding:Binding (name * _ * cs * t * v * ws * f) ->
         node "Binding"
             [ quote name, seq (map r_constraint cs), r_typ t, opt r_expr v, seq (map r_binding ws)
             , opt r_foreign f ];
@@ -242,7 +245,7 @@ let r_foreign : (String * String) -> String
 ;
 
 let r_header : TypeHeader -> String
-    = @? TypeHeader (ks * qs * k * opaque) ->
+    = @? TypeHeader:TypeHeader (ks * qs * k * opaque) ->
         node "TypeHeader" [seq (map (opt r_kind) ks), seq (map r_quantity qs), opt r_kind k, r_bool opaque];
 ;
 

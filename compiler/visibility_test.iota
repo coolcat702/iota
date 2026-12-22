@@ -1,0 +1,34 @@
+# out: c1: `A:hid` is private to module `A` => add `export hid` to module `A` (a type's constructors and a class's methods are exported with it) ; `U` is private to module `A` => add `export U` to module `A` (a type's constructors and a class's methods are exported with it) ; `P` is private to module `A` => add `export U` to module `A` (a type's constructors and a class's methods are exported with it)
+# out: c2: `hm` is private to module `A` => add `export Hidden` to module `A` (a type's constructors and a class's methods are exported with it) ; `A:helper` is private to module `A` => add `export helper` to module `A` (a type's constructors and a class's methods are exported with it) ; cannot export `nothing`: module `Main` defines no such name => only a name defined in this module, an alias made by `import .. as ..`, or an imported module can be exported
+# out: c3: `V:P` is private to module `A` => add `export V` to module `A` (a type's constructors and a class's methods are exported with it) ; `V` is private to module `A` => add `export V` to module `A` (a type's constructors and a class's methods are exported with it) ; `V:Q` is private to module `A` => add `export V` to module `A` (a type's constructors and a class's methods are exported with it)
+# out: c4: `Priv` is private to module `A` => add `export Priv` to module `A` (a type's constructors and a class's methods are exported with it) ; `Priv` is private to module `A` => add `export Priv` to module `A` (a type's constructors and a class's methods are exported with it)
+module Main |=
+
+# Each file of compiler/visibility_cases is a program of several modules; the errors are the ones
+# the Rust pass reports (messages and help; the places differ, see visibility.iota).
+
+import parser.iota
+import visibility.iota
+import std/str.iota
+
+let show_diag : Diagnostic -> String
+    = @d -> concat (Visibility:message d) (concat " => " (Visibility:help d));
+;
+
+let report : String -> Either ParseError Program -> IO Unit
+    = @ ? name, Either:Left (msg * pos) -> println (concat name (concat ": parse error " msg))
+        ? name, Either:Right items ->
+            println (concat name (concat ": " (Str:join " ; " (map show_diag (Visibility:check items)))))
+    ;
+;
+
+let run : String -> IO Unit
+    = @name -> bind (@ ? Either:Right text -> report name (Parser:parse text)
+                       ? Either:Left _ -> println (concat name ": cannot read") ;)
+                    (read_file (concat "compiler/visibility_cases/" (concat name ".iota")));
+;
+
+let main : IO Unit
+    = run "c1" > then (run "c2") > then (run "c3") > then (run "c4")
+    ;
+;

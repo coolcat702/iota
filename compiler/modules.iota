@@ -1,0 +1,208 @@
+module Modules |=
+
+# Loading a program (`Loader` in `src/main.rs`): the file named on the command line, and every file
+# it imports, depth first, each file after the files it imports (type names are global, so the
+# imports of a file must come before it).
+#
+# `import file utils.iota` and `import unqualified utils.iota` mean `utils.iota` next to the
+# importing file, or else `utils/mod.iota`. A file named `std/...` that the standard library has is
+# always taken from the standard library (a directory `std_root` that has a `std/` in it): a
+# program that sits next to a `std/` of its own would otherwise load `Str` twice.
+#
+# Differences from the Rust loader:
+#
+#   - The standard library is read from `std_root` instead of being part of the compiler.
+#   - A file is known by its path with `.` and `..` resolved textually (`Path:normalize`), not by
+#     its real path: two spellings of one file through a symbolic link are loaded twice.
+#   - A message does not say where in the importing file the import is, and file errors are the
+#     `IOError` of the prelude, not the text of the operating system.
+#   - A syntax error is `path: message @ offset`, one per file.
+
+import ast.iota
+import parser.iota
+import std/str.iota
+import std/path.iota
+import std/hashset.iota
+
+# the files of the standard library, which a program imports as `std/name.iota`
+export std_names
+let std_names : List String
+    = ["std/ffi.iota", "std/str.iota", "std/path.iota", "std/fs.iota", "std/sort.iota",
+       "std/search.iota", "std/hashmap.iota", "std/hashset.iota", "std/json.iota",
+       "std/time.iota", "std/rng.iota", "std/math.iota", "std/process.iota", "std/ansi.iota",
+       "std/term.iota"]
+;
+
+# What has been loaded: the files seen (so a cycle stops), the programs (last first, each with the
+# name of its file) and the errors (last first)
+type LState = LState (HashSet String * List (String * Program) * List String);
+
+let seen : LState -> HashSet String = @ ? LState:LState (s * _ * _) -> s;;
+let programs : LState -> List (String * Program) = @ ? LState:LState (_ * p * _) -> p;;
+let errors : LState -> List String = @ ? LState:LState (_ * _ * e) -> e;;
+
+let mark : String -> LState -> LState
+    = @ ? key, LState:LState (s * p * e) -> LState (HashSet:insert key s * p * e)
+    ;
+;
+
+let push_program : String -> Program -> LState -> LState
+    = @ ? name, prog, LState:LState (s * p * e) -> LState (s * cons (name * prog) p * e)
+    ;
+;
+
+let fail : String -> LState -> LState
+    = @ ? msg, LState:LState (s * p * e) -> LState (s * p * cons msg e)
+    ;
+;
+
+# the files an item list imports, in order
+let file_imports : Program -> List String
+    = @items -> concat_map (@it -> imports_of (fst it);) items;
+;
+
+let imports_of : TopLevel -> List String
+    = @ ? TopLevel:Module (_ * body) -> concat_map (@it -> imports_of (fst it);) body
+        ? TopLevel:ImportFile name -> [name]
+        ? TopLevel:ImportUnqualified q -> [Str:join ":" q]
+        ? _ -> []
+    ;
+;
+
+let in_std : String -> Bool
+    = @name -> elem name std_names;
+;
+
+# `import file utils.iota` means utils.iota or utils/mod.iota
+let resolve_import : String -> String -> IO (Maybe String)
+    = @dir, name -> bind (@ ? Bool:True -> return (Maybe:Val (Path:join dir name))
+                            ? Bool:False -> as_directory dir name ;) (is_file (Path:join dir name));
+;
+
+let as_directory : String -> String -> IO (Maybe String)
+    = @dir, name ->
+        bind (@found -> return (cond found (Maybe:Val (mod_path dir name)) Maybe:Nil);) (is_file (mod_path dir name));
+;
+
+let mod_path : String -> String -> String
+    = @dir, name -> Path:join (Path:join dir (or_else name (Str:strip_suffix ".iota" name))) "mod.iota";
+;
+
+let describe_error : IOError -> String
+    = show
+;
+
+# Parses a file: the program, or the message of the first error
+let parse_text : String -> String -> Either String Program
+    = @path, text -> parse_result path (Parser:parse text);
+;
+
+let parse_result : String -> Either ParseError Program -> Either String Program
+    = @ ? path, Either:Left (msg * pos) ->
+            Either:Left (concat path (concat ": " (concat msg (concat " @ " (show pos)))))
+        ? _, Either:Right items -> Either:Right items
+    ;
+;
+
+# a file of the standard library, and the files it imports
+let load_std : String -> String -> LState -> IO LState
+    = @root, name, st ->
+        cond (HashSet:member (concat "<std>/" name) (seen st)) (return st)
+             (bind (std_text root name st) (read_file (Path:join root name)));
+;
+
+let std_text : String -> String -> LState -> (Either IOError String) -> IO LState
+    = @ ? _, name, st, Either:Left e ->
+            return (fail (concat "cannot read '" (concat name (concat "': " (describe_error e)))) st)
+        ? root, name, st, Either:Right text -> std_parsed root name st (parse_text name text)
+    ;
+;
+
+let std_parsed : String -> String -> LState -> Either String Program -> IO LState
+    = @ ? _, _, st, Either:Left msg -> return (fail msg st)
+        ? root, name, st, Either:Right prog ->
+            bind (@st2 -> return (push_program name prog st2);)
+                 (load_std_all root (file_imports prog) (mark (concat "<std>/" name) st))
+    ;
+;
+
+let load_std_all : String -> List String -> LState -> IO LState
+    = @ ? _, [], st -> return st
+        ? root, List:Cons (n * rest), st ->
+            bind (@st2 -> load_std_all root rest st2;) (load_std_import root n st)
+    ;
+;
+
+let load_std_import : String -> String -> LState -> IO LState
+    = @root, n, st -> cond (in_std n) (load_std root n st)
+        (return (fail (concat "no standard library file '" (concat n "'")) st));
+;
+
+# ---------------------------------------------------------------- user files
+
+# A file of the program: `path` is looked at as given, then taken once by its real path
+export load_file
+let load_file : String -> String -> LState -> IO LState
+    = @root, path, st -> canonical root (Path:normalize path) st;
+;
+
+let canonical : String -> String -> LState -> IO LState
+    = @root, real, st -> cond (HashSet:member real (seen st)) (return st)
+        (bind (user_text root real st) (read_file real));
+;
+
+let user_text : String -> String -> LState -> Either IOError String -> IO LState
+    = @ ? _, real, st, Either:Left e ->
+            return (fail (concat "cannot read '" (concat real (concat "': " (describe_error e)))) st)
+        ? root, real, st, Either:Right text -> user_parsed root real st (parse_text real text)
+    ;
+;
+
+let user_parsed : String -> String -> LState -> Either String Program -> IO LState
+    = @ ? _, _, st, Either:Left msg -> return (fail msg st)
+        ? root, real, st, Either:Right prog ->
+            bind (@st2 -> return (push_program real prog st2);)
+                 (load_imports root (Path:dirname real) (file_imports prog) (mark real st))
+    ;
+;
+
+let load_imports : String -> String -> List String -> LState -> IO LState
+    = @ ? _, _, [], st -> return st
+        ? root, dir, List:Cons (n * rest), st ->
+            bind (@st2 -> load_imports root dir rest st2;) (load_one root dir n st)
+    ;
+;
+
+let load_one : String -> String -> String -> LState -> IO LState
+    = @root, dir, n, st -> cond (in_std n) (load_std root n st)
+        (bind (found root dir n st) (resolve_import dir n));
+;
+
+let found : String -> String -> String -> LState -> Maybe String -> IO LState
+    = @ ? _, dir, n, st, Maybe:Nil ->
+            return (fail (concat "import '" (concat n (concat "' not found (searched in '" (concat dir "')")))) st)
+        ? root, _, _, st, Maybe:Val path -> load_file root path st
+    ;
+;
+
+# Loads the file and everything it imports. `std_root` is the directory that has `std/` in it.
+# The result is every program, each after the ones it imports (with its file name), or the errors.
+export load
+let load : String -> String -> IO (Either (List String) (List (String * Program)))
+    = @root, path -> bind (@st -> return (finish st);)
+        (load_file root path (LState (HashSet:empty * [] * [])));
+;
+
+let finish : LState -> Either (List String) (List (String * Program))
+    = @st -> cond (is_empty (errors st)) (Either:Right (reverse (programs st))) (Either:Left (reverse (errors st)));
+;
+
+# The items of the prelude followed by the items of the files, as one program
+export combine
+let combine : Program -> List (String * Program) -> Program
+    = @prelude, files -> append prelude (concat_map snd_prog files);
+;
+
+let snd_prog : String * Program -> Program
+    = @p -> rst p;
+;

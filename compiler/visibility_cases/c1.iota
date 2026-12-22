@@ -1,0 +1,16 @@
+module A |=
+export pub
+let pub : Int = 1;
+let hid : Int = 2;
+export T
+type T = X + Y;
+type U = P + Q;
+;
+
+module Main |=
+let a : Int = A:pub;
+let b : Int = A:hid;
+let c : A:T = A:T:X;
+let d : U = P 1;
+let main : Int = 0;
+;

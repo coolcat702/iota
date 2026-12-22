@@ -1,0 +1,3 @@
+module Sub |=
+import std/str.iota
+;

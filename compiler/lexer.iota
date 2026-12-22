@@ -13,7 +13,7 @@ module Lexer |=
 import std/str.iota
 
 export Token
-let Token : Type
+type Token
     = Ident String + Let + In + Semi + TypeKw + Class + Instance + Module + Import + Export
     + Question + Amp + Dollar + At + Models + Colon + Eq + Arrow + Star + Plus + Tilde + Comma
     + Underscore + StringLit String + IntLit String + WideLit String + FloatLit String

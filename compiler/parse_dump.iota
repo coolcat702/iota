@@ -1,9 +1,10 @@
 module Main |=
 
-# Parses the file named on the command line and prints the AST in S-expression form
+# Parses the file named on the command line and prints the AST in the same S-expression form as
+# the Rust parser's JSON dump converted by tests/ast_compare.py (or `error: msg @ offset`).
 #
 #     iota compiler/parse_dump.iota --run -- some_file.iota
-He:He
+
 import parser.iota
 import std/str.iota
 

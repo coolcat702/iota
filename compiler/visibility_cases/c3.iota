@@ -1,0 +1,13 @@
+module A |=
+export T
+type T = X Int + Y;
+type V = P + Q;
+;
+
+module Main |=
+let f : T -> Int = @ ? T:X n -> n ? T:Y -> 0 ? V:P -> 2 ? A:T:X m -> m ;
+;
+let g : V -> Int = @ ? V:Q -> 1 ;
+;
+let main : Int = 0;
+;

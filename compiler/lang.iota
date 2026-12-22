@@ -1,0 +1,309 @@
+module Lang |=
+
+# Everything the compiler knows *by name* about the prelude (`src/lang.rs`), read from the lang
+# manifest `prelude/lang.def`, which has two sections:
+#
+#   [lang]         roles the compiler must be able to find (entry point, the list and bool types
+#                  and their constructors, the IO type, ...)
+#   [intrinsics]   the prelude bindings the backend implements itself (math, comparisons, ...)
+#
+# An intrinsic is named by the key on the right of the manifest line (`iadd`, `fs_read`, ...), kept
+# as text: `Intrinsic:Prim "iadd"`. The keys are checked against `known_intrinsics`, which has to
+# list what `src/lang.rs` and `src/rtprims.rs` know.
+
+import std/str.iota
+import std/hashmap.iota
+
+export LangItem
+type LangItem
+    = Entry + IoType + ListType + ListNil + ListCons + BoolFalse + BoolTrue + SumLeft + SumRight
+;
+
+export all_items
+let all_items : List LangItem
+    = [LangItem:Entry, LangItem:IoType, LangItem:ListType, LangItem:ListNil, LangItem:ListCons,
+       LangItem:BoolFalse, LangItem:BoolTrue, LangItem:SumLeft, LangItem:SumRight]
+;
+
+# the name of a role in the manifest
+export key
+let key : LangItem -> String
+    = @ ? LangItem:Entry     -> "entry"
+      ? LangItem:IoType    -> "io.type"
+      ? LangItem:ListType  -> "list.type"
+      ? LangItem:ListNil   -> "list.nil"
+      ? LangItem:ListCons  -> "list.cons"
+      ? LangItem:BoolFalse -> "bool.false"
+      ? LangItem:BoolTrue  -> "bool.true"
+      ? LangItem:SumLeft   -> "sum.left"
+      ? LangItem:SumRight  -> "sum.right"
+    ;
+;
+
+export from_key
+let from_key : String -> Maybe LangItem
+    = @k -> find_item k all_items;
+;
+
+let find_item : String -> List LangItem -> Maybe LangItem
+    = @ ? _, [] -> Maybe:Nil
+        ? k, List:Cons (i * rest) -> cond (eq (key i) k) (Maybe:Val i) (find_item k rest)
+    ;
+;
+
+# a prelude binding implemented by the backend: a primitive by its key, or the `i`th `extern`
+# declaration of the program
+export Intrinsic
+type Intrinsic = Prim String + Foreign Int;
+
+export intrinsic_key
+let intrinsic_key : Intrinsic -> String
+    = @ ? Intrinsic:Prim k -> k
+        ? Intrinsic:Foreign _ -> "foreign"
+    ;
+;
+
+# the pure primitives of the backend
+let pure_keys : List String
+    = ["iadd", "isub", "nsub", "imul", "idiv", "imod",
+       "ieq", "ineq", "igr", "igre", "ils", "ilse",
+       "fadd", "fsub", "fmul", "fdiv",
+       "feq", "fneq", "fgr", "fgre", "fls", "flse",
+       "iand", "ior", "ixor", "ishl", "ishr", "isar",
+       "ord", "chr", "itof", "ftoi",
+       "show_int", "show_float", "float_repr",
+       "putstr", "putstrln", "getln",
+       "io_return", "io_bind",
+       "sum_left", "sum_right"]
+;
+
+# the `Float` functions of libm (`std/math.iota`), with the C name and the number of arguments
+export libm_table
+let libm_table : List (String * (String * Int))
+    = [("fsqrt" * ("sqrt" * 1)), ("fcbrt" * ("cbrt" * 1)), ("ffloor" * ("floor" * 1)),
+       ("fceil" * ("ceil" * 1)), ("ftrunc" * ("trunc" * 1)), ("fround" * ("round" * 1)),
+       ("fsin" * ("sin" * 1)), ("fcos" * ("cos" * 1)), ("ftan" * ("tan" * 1)),
+       ("fasin" * ("asin" * 1)), ("facos" * ("acos" * 1)), ("fatan" * ("atan" * 1)),
+       ("fsinh" * ("sinh" * 1)), ("fcosh" * ("cosh" * 1)), ("ftanh" * ("tanh" * 1)),
+       ("fexp" * ("exp" * 1)), ("flog" * ("log" * 1)), ("flog2" * ("log2" * 1)),
+       ("flog10" * ("log10" * 1)), ("fpow" * ("pow" * 2)), ("fatan2" * ("atan2" * 2))]
+;
+
+# the effectful runtime primitives (`src/rtprims.rs`)
+let rt_keys : List String
+    = ["fs_read", "fs_write", "fs_kind", "fs_stat", "fs_remove", "fs_mkdir", "fs_list",
+       "fs_rename", "fs_cwd", "fs_chdir", "fs_realpath",
+       "sys_args", "sys_exit", "sys_getenv", "sys_environ", "sys_pid",
+       "io_flush", "io_eprint", "io_stdin_all", "io_getln_opt",
+       "time_unix", "time_mono", "time_offset", "time_sleep", "rng_seed",
+       "term_is_tty", "term_raw", "term_key", "term_cols", "term_rows", "term_resized",
+       "proc_run"]
+;
+
+let lookup_key : String -> List (String * String) -> Maybe String
+    = @ ? _, [] -> Maybe:Nil
+        ? k, List:Cons (e * rest) -> cond (eq (fst e) k) (Maybe:Val (rst e)) (lookup_key k rest)
+    ;
+;
+
+export known_intrinsic
+let known_intrinsic : String -> Bool
+    = @k -> or (elem k pure_keys) (or (neq Maybe:Nil (lookup_key k (map (@e -> (fst e * fst e);) libm_table))) (elem k rt_keys));
+;
+
+# the libm function behind a `Float` math intrinsic, and its number of arguments
+export libm
+let libm : Intrinsic -> Maybe (String * Int)
+    = @ ? Intrinsic:Prim k -> libm_of k libm_table
+        ? Intrinsic:Foreign _ -> Maybe:Nil
+    ;
+;
+
+let libm_of : String -> List (String * (String * Int)) -> Maybe (String * Int)
+    = @ ? _, [] -> Maybe:Nil
+        ? k, List:Cons (e * rest) -> cond (eq (fst e) k) (Maybe:Val (rst e)) (libm_of k rest)
+    ;
+;
+
+# cheap, total and effect free: safe to evaluate speculatively when the operands are values
+export is_cheap
+let is_cheap : Intrinsic -> Bool
+    = @ ? Intrinsic:Prim k -> or (neq Maybe:Nil (libm_of k libm_table)) (elem k cheap_keys)
+        ? Intrinsic:Foreign _ -> Bool:False
+    ;
+;
+
+let cheap_keys : List String
+    = ["iadd", "isub", "nsub", "iand", "ior", "ixor", "ishl", "ishr", "isar", "ord", "chr", "itof",
+       "imul", "ieq", "ineq", "igr", "igre", "ils", "ilse",
+       "fadd", "fsub", "fmul", "fdiv", "feq", "fneq", "fgr", "fgre", "fls", "flse"]
+;
+
+export Lang
+type Lang = L (HashMap String String * HashMap String Intrinsic);
+
+# What the manifest has read so far: the section, the roles, the intrinsics, the errors (last
+# first).
+type Acc = Acc (String * (HashMap String String * (HashMap String Intrinsic * List String)));
+
+# `origin:line: message`
+let at : String -> Int -> String -> String
+    = @origin, n, msg -> concat origin (concat ":" (concat (show n) (concat ": " msg)));
+;
+
+let before_hash : String -> String
+    = @s -> Str:trim (take_while (neq '#') s);
+;
+
+let split_eq : String -> Maybe (String * String)
+    = @s -> split_at_eq (Str:find "=" s) s;
+;
+
+let split_at_eq : Maybe Int -> String -> Maybe (String * String)
+    = @ ? Maybe:Nil, _ -> Maybe:Nil
+        ? Maybe:Val i, s -> Maybe:Val (Str:trim (take i s) * Str:trim (drop (succ i) s))
+    ;
+;
+
+# a line `[name]`
+let section_name : String -> Maybe String
+    = @line -> cond (and (Str:starts_with "[" line) (Str:ends_with "]" line))
+                    (Maybe:Val (Str:trim (take (sub (len line) 2) (drop 1 line))))
+                    Maybe:Nil;
+;
+
+let add_error : String -> Acc -> Acc
+    = @e, a -> Acc (acc_section a * (acc_items a * (acc_intr a * cons e (acc_errors a))));
+;
+
+let acc_section : Acc -> String
+    = @ ? Acc:Acc (s * _) -> s;
+;
+
+let acc_items : Acc -> HashMap String String
+    = @ ? Acc:Acc (_ * (i * _)) -> i;
+;
+
+let acc_intr : Acc -> HashMap String Intrinsic
+    = @ ? Acc:Acc (_ * (_ * (i * _))) -> i;
+;
+
+let acc_errors : Acc -> List String
+    = @ ? Acc:Acc (_ * (_ * (_ * e))) -> e;
+;
+
+let line_step : String -> Int -> String -> Acc -> Acc
+    = @origin, n, line, a -> cond (is_empty line) a
+        (maybe_step origin n line (section_name line) a);
+;
+
+let maybe_step : String -> Int -> String -> Maybe String -> Acc -> Acc
+    = @ ? origin, n, line, Maybe:Val name -> section_line origin n name
+        ? origin, n, line, Maybe:Nil -> entry_line origin n line (split_eq line)
+    ;
+;
+
+let section_line : String -> Int -> String -> Acc -> Acc
+    = @origin, n, name, a -> cond (or (eq name "lang") (eq name "intrinsics"))
+        (Acc (name * (acc_items a * (acc_intr a * acc_errors a))))
+        (add_error (at origin n (concat "unknown section `[" (concat name "]`")))
+                   (Acc (name * (acc_items a * (acc_intr a * acc_errors a)))));
+;
+
+let entry_line : String -> Int -> String -> Maybe (String * String) -> Acc -> Acc
+    = @ ? origin, n, line, Maybe:Nil -> add_error (at origin n (concat "expected `key = value`, found `" (concat line "`")))
+        ? origin, n, _, Maybe:Val kv -> entry origin n (fst kv) (rst kv)
+    ;
+;
+
+let entry : String -> Int -> String -> String -> Acc -> Acc
+    = @origin, n, k, v, a -> cond (eq (acc_section a) "lang") (lang_entry origin n k v a)
+        (cond (eq (acc_section a) "intrinsics") (intrinsic_entry origin n k v a)
+              (add_error (at origin n "entry outside any section") a));
+;
+
+let lang_entry : String -> Int -> String -> String -> Acc -> Acc
+    = @origin, n, k, v, a -> lang_item origin n k v (from_key k) a;
+;
+
+let lang_item : String -> Int -> String -> String -> Maybe LangItem -> Acc -> Acc
+    = @ ? origin, n, k, _, Maybe:Nil -> add_error (at origin n (concat "unknown lang item `" (concat k "`")))
+        ? _, _, _, v, Maybe:Val i -> @a -> Acc (acc_section a * (HashMap:insert (key i) v (acc_items a) * (acc_intr a * acc_errors a)));
+    ;
+;
+
+let intrinsic_entry : String -> Int -> String -> String -> Acc -> Acc
+    = @origin, n, k, v, a -> cond (known_intrinsic v)
+        (Acc (acc_section a * (acc_items a * (HashMap:insert k (Intrinsic:Prim v) (acc_intr a) * acc_errors a))))
+        (add_error (at origin n (concat "unknown intrinsic `" (concat v "`"))) a);
+;
+
+let run_lines : String -> Int -> List String -> Acc -> Acc
+    = @ ? _, _, [], a -> a
+        ? origin, n, List:Cons (raw * rest), a -> run_lines origin (succ n) rest (line_step origin n (before_hash raw) a)
+    ;
+;
+
+let missing : String -> HashMap String String -> List String
+    = @origin, items -> map (@i -> concat origin (concat ": missing lang item `" (concat (key i) "`"));)
+        (filter (@i -> not (HashMap:member (key i) items);) all_items);
+;
+
+# Reads a manifest. On failure there is one message per problem (`origin:line: ...`).
+export read
+let read : String -> String -> Either (List String) Lang
+    = @text, origin -> finish origin (run_lines origin 1 (Str:lines text)
+                                       (Acc ("" * (HashMap:empty * (HashMap:empty * [])))));
+;
+
+let finish : String -> Acc -> Either (List String) Lang
+    = @origin, a -> finish_with (append (reverse (acc_errors a)) (missing origin (acc_items a))) a;
+;
+
+let finish_with : List String -> Acc -> Either (List String) Lang
+    = @errs, a -> cond (is_empty errs) (Either:Right (L (acc_items a * acc_intr a))) (Either:Left errs);
+;
+
+# the prelude binding that plays a role
+export item
+let item : LangItem -> Lang -> String
+    = @ ? i, Lang:L (items * _) -> or_else "" (HashMap:get (key i) items)
+    ;
+;
+
+# the prelude binding implemented by intrinsic `canonical`, if it is one
+export intrinsic
+let intrinsic : String -> Lang -> Maybe Intrinsic
+    = @ ? c, Lang:L (_ * ins) -> HashMap:get c ins
+    ;
+;
+
+# records that `canonical` is implemented by the `i`th foreign declaration
+export add_foreign
+let add_foreign : String -> Int -> Lang -> Lang
+    = @ ? c, i, Lang:L (items * ins) -> L (items * HashMap:insert c (Intrinsic:Foreign i) ins)
+    ;
+;
+
+export bool_ctor
+let bool_ctor : Bool -> Lang -> String
+    = @b -> item (cond b LangItem:BoolTrue LangItem:BoolFalse);
+;
+
+# `"List:Cons"` is `("List" * "Cons")`
+export split_ctor
+let split_ctor : String -> String * String
+    = @c -> split_last (reverse (Str:split ':' c));
+;
+
+let split_last : List String -> String * String
+    = @ ? [] -> ("" * "")
+        ? List:Cons (last * before) -> (Str:join ":" (reverse before) * last)
+    ;
+;
+
+# the part after the last `:`
+export bare
+let bare : String -> String
+    = @c -> rst (split_ctor c);
+;

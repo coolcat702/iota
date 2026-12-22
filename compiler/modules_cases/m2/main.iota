@@ -1,0 +1,6 @@
+module Main |=
+import nothing.iota
+import bad.iota
+import std/str.iota
+let main : Int = 0;
+;

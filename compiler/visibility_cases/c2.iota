@@ -1,0 +1,21 @@
+module A |=
+export Cls
+class Cls a |= let meth : a -> Int; ;
+class Hidden a |= let hm : a -> Int; ;
+export shown
+let shown : Int = 1;
+let helper : Int = 2;
+;
+
+module Main |=
+import A:shown as sh
+let a : Int -> Int = meth;
+let b : Int -> Int = hm;
+let c : Int = A:helper;
+let d : Int = sh;
+export nothing
+export a
+export sh
+export A
+let main : Int = 0;
+;

@@ -1,0 +1,48 @@
+module Main |=
+
+# Loads programs the way the compiler does (the prelude, then every file they import) and runs the
+# explicit-exports check on them; prints `ok` or the errors, one line per file named on the
+# command line. `tests/vis_compare.py` compares that with the Rust compiler.
+#
+#     iota compiler/check_files.iota --run -- tests/pass/foo.iota ...
+
+import modules.iota
+import parser.iota
+import visibility.iota
+import std/str.iota
+
+let show_diag : Diagnostic -> String
+    = @d -> concat (Visibility:message d) (concat " => " (Visibility:help d));
+;
+
+let verdict : List Diagnostic -> String
+    = @ds -> cond (is_empty ds) "ok" (Str:join " ; " (map show_diag ds));
+;
+
+let with_prelude : String -> Either (List String) (List (String * Program)) -> Either ParseError Program -> String
+    = @ ? _, Either:Left errs, _ -> concat "load: " (Str:join " | " errs)
+        ? _, _, Either:Left (m * p) -> concat "prelude: " m
+        ? _, Either:Right files, Either:Right pre -> verdict (Visibility:check (Modules:combine pre files))
+    ;
+;
+
+let check_one : String -> IO Unit
+    = @path -> bind (@ ? Either:Right text -> bind (@files -> report path (Parser:parse text) files;) (Modules:load "." path)
+                       ? Either:Left _ -> println "cannot read prelude" ;)
+                    (read_file "prelude/mod.iota");
+;
+
+let report : String -> Either ParseError Program -> Either (List String) (List (String * Program)) -> IO Unit
+    = @path, pre, files -> println (concat path (concat ": " (with_prelude path files pre)));
+;
+
+let go : List String -> IO Int
+    = @ ? [] -> return 0
+        ? List:Cons (f * rest) -> bind (@u -> go rest;) (check_one f)
+    ;
+;
+
+let main : List String -> IO Int
+    = go
+    ;
+;

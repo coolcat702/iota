@@ -1,0 +1,60 @@
+# out: ok Main:main iadd fsqrt fs_read none List:Cons Bool:False
+# out: ok Main:main none
+# out: ok Main:main iadd
+# out: t:12: unknown intrinsic `nope` | t:13: expected `key = value`, found `foo` | t:14: unknown section `[other]` | t:15: entry outside any section
+# out: t:1: entry outside any section | t:4: unknown lang item `bogus` | t: missing lang item `io.type` | t: missing lang item `list.type` | t: missing lang item `list.nil` | t: missing lang item `list.cons` | t: missing lang item `bool.false` | t: missing lang item `bool.true` | t: missing lang item `sum.left` | t: missing lang item `sum.right`
+# out: t:11: unknown section `[]`
+# out: t: missing lang item `entry` | t: missing lang item `io.type` | t: missing lang item `list.type` | t: missing lang item `list.nil` | t: missing lang item `list.cons` | t: missing lang item `bool.false` | t: missing lang item `bool.true` | t: missing lang item `sum.left` | t: missing lang item `sum.right`
+# out: Cons x List,Cons,,Main
+module Main |=
+
+import lang.iota
+import std/str.iota
+
+let render_intrinsic : Maybe Intrinsic -> String
+    = @ ? Maybe:Nil -> "none"
+        ? Maybe:Val i -> Lang:intrinsic_key i
+    ;
+;
+
+let summarize : Either (List String) Lang -> String
+    = @ ? Either:Left errs -> Str:join " | " errs
+        ? Either:Right l -> concat "ok " (concat (Lang:item LangItem:Entry l) (concat " " (render_intrinsic (Lang:intrinsic "Int:add" l))))
+    ;
+;
+
+let full : String
+    = "[lang]\nentry = Main:main\nio.type = IO\nlist.type = List\nlist.nil = List:Nil\nlist.cons = List:Cons\nbool.false = Bool:False\nbool.true = Bool:True\nsum.left = Left\nsum.right = Right\n"
+;
+
+let t : String -> IO Unit
+    = @src -> println (summarize (Lang:read src "t"));
+;
+
+
+# the manifest_test manifest: roles, a primitive, a libm function, a runtime primitive and a missing name
+let manifest_test : IO Unit
+    = bind (@ ? Either:Right text -> show_manifest (Lang:read text "prelude/lang.def")
+               ? Either:Left _ -> println "cannot read prelude/lang.def" ;) (read_file "prelude/lang.def")
+;
+
+let show_manifest : Either (List String) Lang -> IO Unit
+    = @ ? Either:Left errs -> println (Str:join " | " errs)
+        ? Either:Right l ->
+            println (Str:join " " (cons (summarize (Either:Right l)) (cons (render_intrinsic (Lang:intrinsic "Math:sqrt" l))
+                (cons (render_intrinsic (Lang:intrinsic "Prelude:prim_fs_read" l))
+                (cons (render_intrinsic (Lang:intrinsic "Prelude:nothing" l))
+                (cons (Lang:item LangItem:ListCons l) (cons (Lang:bool_ctor Bool:False l) [])))))))
+    ;
+;
+
+let main : IO Unit
+    = manifest_test
+    > then (t full)
+    > then (t (concat full "[intrinsics]\nInt:add = iadd # comment\n"))
+    > then (t (concat full "[intrinsics]\nInt:add = nope\nfoo\n[other]\nx = y\n"))
+    > then (t "x = 1\n[lang]\nentry = Main:main\nbogus = 3\n")
+    > then (t (concat full "[]\n"))
+    > then (t "")
+    > then (println (concat (Lang:bare "List:Cons") (concat " " (concat (Lang:bare "x") (concat " " (Str:join "," [fst (Lang:split_ctor "List:Cons"), rst (Lang:split_ctor "List:Cons"), fst (Lang:split_ctor "Main"), rst (Lang:split_ctor "Main")]))))))
+    ;
