@@ -27,6 +27,16 @@ This directory is the Iota compiler written in Iota.
 | `nbe_test.iota`    | its tests                                                            |
 | `namemap.iota`     | module `Names`: a persistent map keyed by name, on `IntMap`          |
 | `namemap_test.iota`| its tests                                                            |
+| `data.iota`        | module `Data`: declarations, strict positivity (`dtt/data.rs`)       |
+| `data_test.iota`   | its tests                                                            |
+| `total.iota`       | module `Total`: totality and proof families (`dtt/total.rs`)         |
+| `total_test.iota`  | its tests                                                            |
+| `quant.iota`       | module `Quant`: quantity checking (`dtt/quant.rs`)                   |
+| `quant_test.iota`  | its tests                                                            |
+| `conv.iota`        | module `Conv`: conversion, hints, unifier (`dtt/conv.rs`)            |
+| `conv_test.iota`   | its tests                                                            |
+| `check.iota`       | module `Check`: inference, checking, `Case`, `Split` (`dtt/check.rs`) |
+| `check_test.iota`  | its tests                                                            |
 | `intmap.iota`      | module `IntMap`: a persistent map keyed by `Int`                     |
 | `intmap_test.iota` | its tests                                                            |
 
@@ -49,15 +59,24 @@ Roughly in dependency order.
    standard library is read from a directory (`std_root`) instead of being embedded; files are
    known by their normalized path, not their real path (`std/fs.iota` does not compile at this
    commit, so there is no `canonicalize`); the `IOTA_VIS_*` report hooks are not ported.
-4. **Core type theory** (in progress): `dtt/` (terms, normalisation by evaluation, conversion,
+4. **Core type theory** (done): `dtt/` (terms, normalisation by evaluation, conversion,
    checking, universe levels, totality, quantities; about 5k lines). `DESIGN-dtt.md` says how
    terms, values and binders are represented and in what order the files are ported. Done so far:
    `level.iota` (`dtt/level.rs`: levels, `solve`, `solve_open` with variable merging and the
    incremental solver), `term.iota` (`dtt/term.rs`: `Term`, `Qty`, `Lit`, `Prim`, the
    constructors and the printer), and the groundwork of `nbe`: `value.iota` (the value types),
-   `kernel.iota` (tables and the monad `N`), `namemap.iota`, and `nbe.iota` itself
+   `kernel.iota` (tables and the monad `N`), `namemap.iota`, and    `nbe.iota` itself
    (`dtt/nbe.rs`: `eval`, `apply`, `force`, `run_case`, `unfold_raw`, `dict_view`, primitives,
-   `quote`, `show_value`). Next: `data`, `conv`, `check`, `quant`, `total`.
+   `quote`, `show_value`), `data.iota` (`dtt/data.rs`: the declaration fields, occurrence,
+   `max_var`, the application spine, `strictly_positive` and `param_positive`, the declaration
+   checks `add_axiom`, `add_def_with`, `add_data` and `check_ctor`, and the built-in tables
+   `install_builtins` and `new_kernel`), `total.iota` (`dtt/total.rs`: proof families,
+   `must_be_total`, `check_totality`), `quant.iota` (`dtt/quant.rs`: `check_quantities`),
+   `conv.iota` (`dtt/conv.rs`: conversion, subtyping, Nat polynomials, hints and `unify`), and
+   `check.iota` (`dtt/check.rs`: `infer`, `check`, `infer_sort`, `eval_in`, `with_hints`,
+   `infer_case`, `check_split`, `solve_levels`, `prim_type`).
+   This completes the port of `src/dtt` (except `tests.rs`, whose cases are in the
+   `*_test.iota` files). Next: the elaborator (`src/elab/`).
    - *Checked how:* `level_test.iota` has the five unit tests of `level.rs` and the level cases of
      `src/dtt/tests.rs`, ported one for one, plus printing, substitution and merging. The Rust
      kernel has no dump of its results and the Rust may not change, so there is no
@@ -79,7 +98,7 @@ Roughly in dependency order.
      `(ctor * body)`; `Lit:Nat` holds an `Int` (below), not a `BigUint`; a float prints with
      Iota's `show` (not checked against Rust's `Display` for whole numbers: `2.0` is `2` in Rust).
    - *`nbe.iota` checked how:* `nbe_test.iota` has the evaluation-only cases of `src/dtt/tests.rs`
-     (the others go through `check` or `conv`, not ported yet; the ones that compare with `conv`
+     (the others go through `check` or `conv`; the ones that compare with `conv`
      print the normal form the Rust test compares to), and cases for the guard against
      recursion that makes no progress, `dict_view`, metas and refinements. The evaluator was also
      compared with the Rust one through the scratch hook: random terms (closures, `let`, pairs,
@@ -98,6 +117,64 @@ Roughly in dependency order.
      to be equal to an active one is also kept folded here, where Rust unfolds it again until
      fuel runs out. The too-deep error does not say which term (`IOTA_DEBUG_DEEP`). A kernel error is a
      message in `Kern:NErr` together with the meter; `Kern:catch` is where one is recovered from.
+   - *`data.iota` checked how:* `data_test.iota` ports the positivity cases of
+     `data_declarations_are_checked` in `src/dtt/tests.rs` (a function out of the family, a
+     function into it, and the nested `Box`/`Wrap`/`Bad2`, `List` and `Rose` cases), plus the
+     parameter mask (`data_nparams`, parameter positions and their order). It also ports the
+     declaration cases of `data_declarations_are_checked` with `add_data`: the checks of
+     positivity, field universes, constructor results, parameters unchanged, and rollback of
+     a failed declaration; same index-first `Rev` case. On top of those it checks the shape
+     and duplicate errors, `add_axiom`, `add_def` and `add_def_with` (body and type errors,
+     rollback, stored body and dictionary flags), `level_params` and `ctx_err`. It also checks
+     `install_builtins` and `new_kernel` (all data and axiom names, constructor counts and the
+     parameter and field counts of `Equal` and `Sum`) and `prim_type` for all primitive kinds.
+   - *Differences from `data.rs`:* the tables are `NameMap`s, and `visiting` is a list of
+     `(name, parameter)` pairs. `occurs` and `max_var` are exported for the pieces that follow.
+     The declaration checks are `K` actions (`conv.iota`); each removes what it inserted before
+     it returns an error. `data.iota` imports `check.iota` and `check.iota` imports `data.iota`;
+     the loader allows the cycle and the elaborator orders the definitions. `install_builtins`
+     uses `add_data` and `add_axiom` in the kernel state; `new_kernel` runs it on an empty table
+     with 2,000,000 fuel, as `Kernel::new` does. The universe-level check skips an empty list, as
+     the Rust loop does.
+   - *`total.iota` checked how:* `total_test.iota` builds proof-returning and plain definitions
+     (structural recursion, non-decreasing and erased recursion, and two mutually recursive
+     proofs) and checks `is_proof_family`, `must_be_total` and the messages of `check_totality`.
+     It takes the read-only tables as arguments, like `data.iota`; it does not need the kernel
+     state monad.
+   - *`quant.iota` checked how:* `quant_test.iota` ports the `quantities` behavior of
+     `src/elab/tests.rs`: erased use at run time, erased use in a type, proof-constructor
+     arguments, linear dropped/twice/used once, a linear binder under a lambda, and an erased
+     argument of a callee. It returns `Either String Unit`; a missing definition is accepted.
+     It uses `Total:is_proof_family` and the `Data` accessors, and takes the read-only tables.
+   - *`conv.iota` checked how:* `conv_test.iota` runs conversion on literals, pairs and types,
+     Nat addition and multiplication, a polynomial identity, `try_conv` rollback,
+     `nat_residual`, hint creation and rewriting, `unify` (variable solution, refinement,
+     clash, occurs cycle, stuck values, constructor/literal), `unify_all` and `subtype`. It
+     prints one result per test, compared in both optimizer modes.
+   - *Differences from `conv.rs`:* conversion and the unifier use the `K` state monad over the
+     full `Kernel` (context, constraints, hints, meter, open-levels flag); `N` computations
+     run through `lift_n`, which puts the meter back. Constraint truncation keeps constraints
+     newest first: a mark is the list length, and rollback drops the prefix. Polynomial
+     coefficients are `Int`, monomials are sorted lists of atom indices, and there is no
+     `Rc::ptr_eq`, so values are compared structurally. The recursive conversion and unifier
+     groups pass the recursive function as a callback to their helpers; this keeps each
+     definition's universe-constraint set small enough to elaborate. `rewrite` and
+     pattern-matching hints are ported with explicit binding lists instead of mutable slots.
+   - *`check.iota` checked how:* `check_test.iota` builds a small kernel table (`Nat`, `Bool`,
+     `Void`, `Equal` with `Refl`, and the globals `id`, `P`, `f`, `fz`, `fs`) and runs cases
+     for sorts and cumulativity, universe-level inference and `solve_levels`, polymorphic
+     identity, equality over types, rewriting with `using`, primitives and literals, sigma
+     splits, `Case` with lambda and plain motives, refinement rollback, and the error messages
+     of the malformed cases. It prints one result per test, compared in both optimizer modes.
+   - *Differences from `check.rs`:* the local context is `CheckCtx` (a product with accessors,
+     kept newest first) so it does not clash with the kernel table `Ctx`. The mutually recursive
+     checks (`infer`, `check`, `infer_case`, `check_split`, and their helpers) are ordinary
+     top-level functions. The Iota elaborator takes about five minutes on this group; helper
+     functions stay small to keep it tractable. `uses_var` and `closure_uses_arg` live here
+     because `nbe.iota` did not need them yet; `prim_type` lives here because the earlier part
+     of `data.iota` did not need it. `split_args` returns the parameter and index lists as a
+     product. Error messages follow `check.rs`; the stuck-placeholder error for `TStuck` is
+     raised by `infer`.
    - *Differences from `level.rs`:* constants and offsets are `Int` (saturating at 2^31-1), not
      `u32`; `Level.vars` is a sorted association list, not a `BTreeMap` (same order, so the same
      printing and the same choice of variable to raise); the maps are `IntMap`s, not `HashMap`s

@@ -1,0 +1,252 @@
+# out: ok
+# out: err
+# out: ok
+# out: ok
+# out: ok
+# out: err
+# out: ok
+# out: err
+# out: False
+# out: True
+# out: ok
+# out: ok
+# out: ok
+# out: ok
+# out: clash
+# out: clash
+# out: stuck
+# out: ok
+# out: ok
+# out: err
+# out: clash
+module Main |=
+
+# Tests for compiler/conv.iota: conversion (literals, pairs, Nat ring laws, level types),
+# try_conv constraint rollback, Nat residual, hints/make_hint/rewrite, unify (variable solution,
+# refinement, clash, stuck, occurs cycle, literal against constructor), and subtype.
+
+import conv.iota
+import value.iota
+import term.iota
+import kernel.iota
+import level.iota
+import nbe.iota
+import std/str.iota
+
+let lit : Int -> Value
+    = @ n -> Values:lit_nat n ;
+;
+
+let vr : Int -> Value
+    = @ n -> Values:var n ;
+;
+
+let pair : Value -> Value -> Value
+    = @ a, b -> Value:VPair (a * b) ;
+;
+
+let natadd : Value -> Value -> Value
+    = @ x, y -> Value:VNeutral (Head:HPrim Prim:NatAdd * [Elim:ElApp x, Elim:ElApp y]) ;
+;
+
+let natmul : Value -> Value -> Value
+    = @ x, y -> Value:VNeutral (Head:HPrim Prim:NatMul * [Elim:ElApp x, Elim:ElApp y]) ;
+;
+
+let gapp : Name -> Int -> Value
+    = @ n, i -> Value:VNeutral (Head:HGlobal (n * []) * [Elim:ElApp (lit i)]) ;
+;
+
+let nat_data : Value = Value:VData ("Nat" * [] * []);
+
+let kernel : Kernel = Conv:kernel_new Kern:empty_ctx 100000;
+
+# ---- result formatting ----
+
+let show_unit_result : KResult Unit -> String
+    = @ ? KResult:KOk _ -> "ok"
+        ? KResult:KErr _ -> "err"
+    ;
+;
+
+let show_unif : Unif -> String
+    = @ ? Unif:UnifOk -> "ok"
+        ? Unif:UnifClash -> "clash"
+        ? Unif:UnifStuck _ -> "stuck"
+    ;
+;
+
+let show_unif_result : KResult Unif -> String
+    = @ ? KResult:KOk (u * _) -> show_unif u
+        ? KResult:KErr _ -> "error"
+    ;
+;
+
+let show_bool_result : KResult Bool -> String
+    = @ ? KResult:KOk (b * _) -> cond b "True" "False"
+        ? KResult:KErr _ -> "error"
+    ;
+;
+
+let verdict : K Unit -> String
+    = @ c -> show_unit_result (Conv:run_k c kernel) ;
+;
+
+let verdict_unif : K Unif -> String
+    = @ c -> show_unif_result (Conv:run_k c kernel) ;
+;
+
+let verdict_bool : K Bool -> String
+    = @ c -> show_bool_result (Conv:run_k c kernel) ;
+;
+
+let expect : Bool -> K Unit
+    = @ b -> cond b (pure unit) (Conv:k_fail "unexpected") ;
+;
+
+let need_residual : Value -> Value -> Maybe NatRes -> K Unit
+    = @ ex, ey, r ->
+        pure r > bind (@ ? Maybe:Val (NatRes:NatResResidual (x * y)) ->
+                Conv:conv 0 x ex > then (Conv:conv 0 y ey)
+            ? _ -> Conv:k_fail "expected residual"
+        ;)
+    ;
+;
+
+let need_equal_res : Maybe NatRes -> K Unit
+    = @ ? Maybe:Val NatRes:NatResEqual -> pure unit
+        ? _ -> Conv:k_fail "expected equal"
+    ;
+;
+
+let check_refinement : List (Int * Value) -> K Unit
+    = @ ? List:Cons ((l * v) * rest) ->
+            cond (and (eq l 0) (eq (len rest) 0))
+                (Conv:conv 0 v (lit 5))
+                (Conv:k_fail "bad refinement")
+        ? _ -> Conv:k_fail "no refinement"
+    ;
+;
+
+# ---- the tests ----
+
+let t_conv_lit_eq : String
+    = verdict (Conv:conv 0 (lit 7) (lit 7))
+;
+
+let t_conv_lit_ne : String
+    = verdict (Conv:conv 0 (lit 7) (lit 8))
+;
+
+let t_conv_add : String
+    = verdict (Conv:conv 0 (natadd (lit 1) (lit 1)) (lit 2))
+;
+
+let t_conv_mul : String
+    = verdict (Conv:conv 0 (natmul (lit 2) (lit 3)) (lit 6))
+;
+
+let t_conv_poly : String
+    = verdict (Conv:conv 0 (natadd (vr 0) (lit 0)) (vr 0))
+;
+
+let t_conv_pair_ne : String
+    = verdict (Conv:conv 0 (pair (lit 1) (lit 2)) (pair (lit 1) (lit 3)))
+;
+
+let t_conv_type_eq : String
+    = verdict (Conv:conv 0 (Value:VType Levels:zero) (Value:VType Levels:zero))
+;
+
+let t_conv_type_ne : String
+    = verdict (Conv:conv 0 (Value:VType Levels:zero)
+        (Value:VType (Levels:succ_level Levels:zero)))
+;
+
+let t_try_conv_false : String
+    = verdict_bool (Conv:try_conv 0 (lit 1) (lit 2))
+;
+
+let t_try_conv_true : String
+    = verdict_bool (Conv:try_conv 0 (lit 1) (lit 1))
+;
+
+let t_nat_res : String
+    = verdict (Conv:nat_residual 0 (natadd (vr 0) (lit 3)) (natadd (vr 1) (lit 2))
+        > bind (@ r -> need_residual (natadd (vr 0) (lit 1)) (vr 1) r ;))
+;
+
+let t_nat_equal : String
+    = verdict (Conv:nat_residual 0 (lit 2) (lit 2)
+        > bind (@ r -> need_equal_res r ;))
+;
+
+let fapp_eq : Value = Value:VData ("Equal" * [] *
+    [Value:VType Levels:zero, gapp "F" 0, gapp "F" 1]);
+
+let after_rewrite : Value -> K Unit
+    = @ v -> Conv:conv 0 v (gapp "F" 1) ;
+;
+
+let t_hint_rewrite : String
+    = verdict (Conv:make_hint 0 fapp_eq > bind (@ h ->
+        Conv:k_add_hint h > then (
+        Conv:rewrite_value (gapp "F" 0) > bind (@ v -> after_rewrite v ;)) ;))
+;
+
+let t_unify_var : String
+    = verdict (Conv:unify 0 (vr 0) (lit 5) > bind (@ u ->
+        expect (eq (show_unif u) "ok") > then (
+        Conv:k_refinements > bind (@ rs -> check_refinement rs ;)) ;))
+;
+
+let t_unify_clash : String
+    = verdict_unif (Conv:unify 0 (lit 1) (lit 2))
+;
+
+let t_unify_occurs : String
+    = verdict_unif (Conv:unify 0 (vr 0) (pair (vr 0) (lit 1)))
+;
+
+let t_unify_stuck : String
+    = verdict_unif (Conv:unify 0 (gapp "F" 0) (gapp "G" 0))
+;
+
+let t_unify_con : String
+    = verdict_unif (Conv:unify 0 (lit 2)
+        (Value:VCon ("Nat" * 1 * [] * [lit 1])))
+;
+
+let t_subtype_same : String
+    = verdict (Conv:subtype 0 nat_data nat_data)
+;
+
+let t_subtype_bad : String
+    = verdict (Conv:subtype 0 nat_data (lit 0))
+;
+
+let t_unify_all : String
+    = verdict_unif (Conv:unify_all 0
+        [lit 1, lit 2]
+        [lit 1, lit 1])
+;
+
+let tests : List String
+    = [ t_conv_lit_eq, t_conv_lit_ne, t_conv_add, t_conv_mul, t_conv_poly
+      , t_conv_pair_ne, t_conv_type_eq, t_conv_type_ne
+      , t_try_conv_false, t_try_conv_true
+      , t_nat_res, t_nat_equal, t_hint_rewrite
+      , t_unify_var, t_unify_clash, t_unify_occurs, t_unify_stuck, t_unify_con
+      , t_subtype_same, t_subtype_bad, t_unify_all
+      ]
+;
+
+let print_all : List String -> IO Unit
+    = @ ? []                 -> return unit
+        ? List:Cons (l * ls) -> println l > then (print_all ls)
+    ;
+;
+
+let main : IO Unit
+    = print_all tests > then (return unit)
+;

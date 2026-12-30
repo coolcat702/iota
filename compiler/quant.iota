@@ -1,0 +1,314 @@
+module Quant |=
+
+# Quantities (`src/dtt/quant.rs`): a binder of quantity 0 must not be used at run time, and one
+# of quantity 1 must be used exactly once on every path.
+#
+# "Run time" is judged syntactically: types, annotations and arguments that the callee's
+# signature marks erased do not count. Arguments of a variable-headed application are counted
+# as run-time uses of a 1-binder but never reported for a 0-binder (the callee's binder kinds
+# are not known here), so the check has no false alarms.
+#
+# The functions take the read-only tables (`NameMap GlobalDef`, `NameMap DataDecl`) directly;
+# the writable kernel state comes with conv.iota/check.iota.
+
+import term.iota
+import value.iota
+import kernel.iota
+import data.iota
+import total.iota
+import namemap.iota
+import std/str.iota
+
+# uses of a binder: at least `min`, at most `max` times
+type Usage = Usage (Int * Int);
+
+let usage_min : Usage -> Int
+    = @ ? Usage:Usage (a * _) -> a ;
+;
+
+let usage_max : Usage -> Int
+    = @ ? Usage:Usage (_ * b) -> b ;
+;
+
+let usage_none : Usage = Usage:Usage (0 * 0);
+let usage_one : Usage = Usage:Usage (1 * 1);
+
+let usage_seq : Usage -> Usage -> Usage
+    = @ ? Usage:Usage (a1 * b1), Usage:Usage (a2 * b2) ->
+        Usage:Usage (add a1 a2 * add b1 b2)
+    ;
+;
+
+let usage_alt : Usage -> Usage -> Usage
+    = @ ? Usage:Usage (a1 * b1), Usage:Usage (a2 * b2) ->
+        Usage:Usage (min a1 a2 * max b1 b2)
+    ;
+;
+
+# a use under a lambda may happen any number of times
+let usage_under_lam : Usage -> Usage
+    = @ ? Usage:Usage (a * b) ->
+        cond (gr b 0) (Usage:Usage (a * max b 2)) (Usage:Usage (a * b))
+    ;
+;
+
+# ---- the spine ----
+
+let spine_acc : Term -> List Term -> (Term * List Term)
+    = @ ? Term:TApp (f * a), acc -> spine_acc f (List:Cons (a * acc))
+        ? h, acc                 -> (h * reverse acc)
+    ;
+;
+
+let spine : Term -> (Term * List Term)
+    = @ t -> spine_acc t [] ;
+;
+
+# ---- callee signatures ----
+
+let pi_quals : Term -> List Qty -> List Qty
+    = @ ? Term:TPi (q * _ * _ * b), acc -> pi_quals b (List:Cons (q * acc))
+        ? _, acc -> reverse acc
+    ;
+;
+
+let pi_quals_of : Term -> List Qty
+    = @ ty -> pi_quals ty [] ;
+;
+
+let global_quals_of : Maybe GlobalDef -> List Qty
+    = @ ? Maybe:Nil -> []
+        ? Maybe:Val g -> pi_quals_of (Data:global_ty g)
+    ;
+;
+
+let global_quals : Name -> NameMap GlobalDef -> List Qty
+    = @ n, globals -> global_quals_of (Names:get n globals) ;
+;
+
+let nth_ctor : Int -> List CtorDecl -> Maybe CtorDecl
+    = @ ? _, [] -> Maybe:Nil
+        ? i, List:Cons (c * rest) ->
+            cond (eq i 0) (Maybe:Val c) (nth_ctor (pred i) rest)
+    ;
+;
+
+let drop_pis : Int -> Term -> Term
+    = @ ? 0, ty -> ty
+        ? n, Term:TPi (_ * _ * _ * b) -> drop_pis (pred n) b
+        ? _, ty -> ty
+    ;
+;
+
+let repeat_qzero : Int -> List Qty
+    = @ ? 0 -> []
+        ? n -> List:Cons (Qty:QZero * repeat_qzero (pred n))
+    ;
+;
+
+let ctor_quals_ctor : Maybe CtorDecl -> DataDecl -> NameMap DataDecl -> List Qty
+    = @ ? Maybe:Nil, _, _ -> []
+        ? Maybe:Val c, d, datas ->
+            cond (Total:is_proof_family (Data:data_name d) datas)
+                []
+                (append (repeat_qzero (Data:ctor_nparams c))
+                        (pi_quals_of (drop_pis (Data:ctor_nparams c) (Data:ctor_ty c))))
+    ;
+;
+
+let ctor_quals_of : Maybe DataDecl -> Int -> NameMap DataDecl -> List Qty
+    = @ ? Maybe:Nil, _, _ -> []
+        ? Maybe:Val d, c, datas ->
+            ctor_quals_ctor (nth_ctor c (Data:data_ctors d)) d datas
+    ;
+;
+
+let ctor_quals : Name -> Int -> NameMap DataDecl -> List Qty
+    = @ data, c, datas -> ctor_quals_of (Names:get data datas) c datas ;
+;
+
+# a proof family's constructor application is never a run-time use (its fields are erased)
+let is_proof_con : Name -> NameMap DataDecl -> Bool
+    = @ data, datas -> Total:is_proof_family data datas ;
+;
+
+let is_qzero : Qty -> Bool
+    = @ ? Qty:QZero -> Bool:True
+        ? _         -> Bool:False
+    ;
+;
+
+let qual_is_erased : Int -> List Qty -> Bool
+    = @ ? _, [] -> Bool:False
+        ? k, List:Cons (q * rest) ->
+            cond (eq k 0) (is_qzero q) (qual_is_erased (pred k) rest)
+    ;
+;
+
+# ---- run-time uses ----
+
+# These functions call each other, so they are one recursive group.
+let uses : Term -> Int -> NameMap GlobalDef -> NameMap DataDecl -> Usage
+    = @ ? Term:TVar j, i, _, _ -> cond (eq j i) usage_one usage_none
+        ? Term:TApp (f * a), i, globals, datas ->
+            uses_spine (spine (Term:TApp (f * a))) i globals datas
+        ? Term:TLam (_ * _ * b), i, globals, datas ->
+            usage_under_lam (uses b (add i 1) globals datas)
+        ? Term:TPair (a * b), i, globals, datas ->
+            usage_seq (uses a i globals datas) (uses b i globals datas)
+        ? Term:TFst a, i, globals, datas -> uses a i globals datas
+        ? Term:TSnd a, i, globals, datas -> uses a i globals datas
+        ? Term:TLet (_ * _ * v * b), i, globals, datas ->
+            usage_seq (uses v i globals datas) (uses b (add i 1) globals datas)
+        ? Term:TUsing (e * _), i, globals, datas -> uses e i globals datas
+        ? Term:TSplit (data * v * branches), i, globals, datas ->
+            let scrut = cond (eq v i) usage_one usage_none in
+            usage_seq scrut (branches_usage data i branches globals datas)
+        ? Term:TCase (data * scrut * _ * branches), i, globals, datas ->
+            usage_seq (uses scrut i globals datas)
+                      (branches_usage data i branches globals datas)
+        ? _, _, _, _ -> usage_none
+    ;
+;
+
+let branch_fields : NameMap DataDecl -> Name -> Int -> Int
+    = @ datas, data, ctor ->
+        cond (is_empty data)
+            2
+            (fields_of_decl (Names:get data datas) ctor)
+    ;
+;
+
+let fields_of_decl : Maybe DataDecl -> Int -> Int
+    = @ ? Maybe:Nil, _ -> 0
+        ? Maybe:Val d, ctor -> ctor_fields_or_zero (nth_ctor ctor (Data:data_ctors d))
+    ;
+;
+
+let ctor_fields_or_zero : Maybe CtorDecl -> Int
+    = @ ? Maybe:Val c -> Data:ctor_nfields c
+        ? Maybe:Nil   -> 0
+    ;
+;
+
+let branches_usage : Name -> Int -> List (Int * Term) -> NameMap GlobalDef -> NameMap DataDecl -> Usage
+    = @ ? _, _, [], _, _ -> usage_none
+        ? data, i, List:Cons (b * rest), globals, datas ->
+            let u = uses (rst b) (add i (branch_fields datas data (fst b))) globals datas in
+            usage_alt u (branches_usage data i rest globals datas)
+    ;
+;
+
+let uses_spine : (Term * List Term) -> Int -> NameMap GlobalDef -> NameMap DataDecl -> Usage
+    = @         ? (Term:TCon (d * c * _) * args), i, globals, datas ->
+            cond (is_proof_con d datas)
+                usage_none
+                (uses_args args (ctor_quals d c datas)
+                    (uses (Term:TCon (d * c * [])) i globals datas) 0 i globals datas)
+        ? (Term:TGlobal (n * _) * args), i, globals, datas ->
+            uses_args args (global_quals n globals)
+                (uses (Term:TGlobal (n * [])) i globals datas) 0 i globals datas
+        ? (h * args), i, globals, datas ->
+            uses_args args [] (uses h i globals datas) 0 i globals datas
+    ;
+;
+
+# Walk the arguments: an argument in a position the callee marks erased (quantity 0) does not
+# count; every other one adds its uses to the head's.
+let uses_args : List Term -> List Qty -> Usage -> Int -> Int -> NameMap GlobalDef -> NameMap DataDecl -> Usage
+    = @ ? [], _, u, _, _, _, _ -> u
+        ? List:Cons (a * rest), quals, u, k, i, globals, datas ->
+            cond (qual_is_erased k quals)
+                (uses_args rest quals u (add k 1) i globals datas)
+                (uses_args rest quals
+                    (usage_seq u (uses a i globals datas))
+                    (add k 1) i globals datas)
+    ;
+;
+
+# ---- checking a definition ----
+
+let strip_lams : Term -> List (Qty * Name) -> (Term * List (Qty * Name))
+    = @ ? Term:TLam (q * n * b), acc ->
+            strip_lams b (List:Cons ((q * n) * acc))
+        ? t, acc -> (t * reverse acc)
+    ;
+;
+
+let starts_section : Name -> Bool
+    = @ ? List:Cons ('§' * _) -> Bool:True
+        ? _                   -> Bool:False
+    ;
+;
+
+let short_of : List String -> String
+    = @ ? List:Cons (x * _) -> x
+        ? [] -> ""
+    ;
+;
+
+let short_name : String -> String
+    = @ s -> short_of (reverse (Str:split ':' s)) ;
+;
+
+let check_binder_use : Qty -> Name -> Usage -> String -> Either String Unit
+    = @ ? Qty:QZero, n, u, short ->
+            cond (and (gr (usage_max u) 0) (not (starts_section n)))
+                (Either:Left (Str:join "" ["`", short, "`: the erased parameter `", n, "` is used at run time"]))
+                (Either:Right unit)
+        ? Qty:QOne, n, u, short ->
+            cond (and (not (starts_section n))
+                    (or (neq (usage_min u) 1) (neq (usage_max u) 1)))
+                (Either:Left (Str:join "" ["`", short, "`: the linear parameter `", n, "` must be used exactly once (used ", show (usage_min u), "..", show (usage_max u), " times)"]))
+                (Either:Right unit)
+        ? _, _, _, _ -> Either:Right unit
+    ;
+;
+
+let check_one_binder : Qty -> Name -> Int -> Term -> NameMap GlobalDef -> NameMap DataDecl -> String -> Either String Unit
+    = @ q, n, idx, body, globals, datas, short ->
+        check_binder_use q n (uses body idx globals datas) short ;
+;
+
+let is_right : Either String Unit -> Bool
+    = @ ? Either:Right _ -> Bool:True
+        ? Either:Left _  -> Bool:False
+    ;
+;
+
+let left_msg : Either String Unit -> String
+    = @ ? Either:Left m -> m
+        ? Either:Right _ -> ""
+    ;
+;
+
+let check_binders : List (Qty * Name) -> Int -> Term -> NameMap GlobalDef -> NameMap DataDecl -> String -> Either String Unit
+    = @ ? [], _, _, _, _, _ -> Either:Right unit
+        ? List:Cons ((q * n) * rest), idx, body, globals, datas, short ->
+            cond (is_right (check_one_binder q n idx body globals datas short))
+                (check_binders rest (sub idx 1) body globals datas short)
+                (Either:Left (left_msg (check_one_binder q n idx body globals datas short)))
+    ;
+;
+
+let check_quantities_body : Name -> Maybe Term -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
+    = @ ? _, Maybe:Nil, _, _ -> Either:Right unit
+        ? name, Maybe:Val body, globals, datas ->
+            let p = strip_lams body [] in
+            check_binders (rst p) (sub (len (rst p)) 1) (fst p) globals datas (short_name name)
+    ;
+;
+
+let check_quantities_def : Name -> Maybe GlobalDef -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
+    = @ ? _, Maybe:Nil, _, _ -> Either:Right unit
+        ? name, Maybe:Val g, globals, datas ->
+            check_quantities_body name (Data:global_body g) globals datas
+    ;
+;
+
+# check the quantities of the leading lambdas of a definition's body
+export check_quantities
+let check_quantities : Name -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
+    = @ name, globals, datas ->
+        check_quantities_def name (Names:get name globals) globals datas ;
+;

@@ -16,11 +16,11 @@ Each piece is its own module and file, with `compiler/<name>_test.iota`, and is 
 | 1     | `level.rs`      | `level.iota`         | levels, `solve`, `solve_open` (merging, incremental solver) |
 | 2     | `term.rs`       | `term.iota`          | `Term`, `Qty`, `Lit`, `Prim`, the printer                   |
 | 3     | `nbe.rs`        | `nbe.iota`           | values, evaluation, `force`, quoting, primitives            |
-| 4     | `data.rs`       | `data.iota`          | declarations, built-ins, positivity; the kernel tables      |
+| 4     | `data.rs`       | `data.iota`          | positivity, declaration checks, built-ins (done)                   |
 | 5     | `conv.rs`       | `conv.iota`          | conversion, subtyping, Nat polynomials, hints, `unify`      |
-| 6     | `check.rs`      | `check.iota`         | `infer`, `check`, `Case`, `Split`                           |
-| 7     | `quant.rs`      | `quant.iota`         | quantities                                                  |
-| 8     | `total.rs`      | `total.iota`         | totality                                                    |
+| 6     | `check.rs`      | `check.iota`         | `infer`, `check`, `Case`, `Split` (done)                    |
+| 7     | `total.rs`      | `total.iota`         | totality, proof families (read-only tables)                 |
+| 8     | `quant.rs`      | `quant.iota`         | quantities (uses `total` and the read-only tables)          |
 
 The order is the dependency order (`nbe` needs the tables of `data` but only to read them; the
 declarations that fill them come later, and the tests of `nbe` fill them by hand).
@@ -89,7 +89,9 @@ Almost every Rust function is `&mut self` and returns `Res<_>`: it reads `global
 `metas`, `refinements`, `hints`, and writes `fuel`, `depth`, `active`, `constraints` and meta
 solutions. In Iota this becomes a state monad over a kernel value,
 
-    type K a = K (Kernel -> Either KernelError (a * Kernel))
+    type K a = K (Kernel -> KResult a)
+    type KResult a = KErr (String * Kernel) + KOk (a * Kernel)
+    type Kernel = Kernel (Ctx * List LevelConstraint * List Hint * Meter * Bool)
 
 with `Functor/Applicative/Monad` instances like `Parsing` in the parser. Settled now:
 
@@ -103,8 +105,9 @@ with `Functor/Applicative/Monad` instances like `Parsing` in the parser. Settled
 Settled while writing `kernel.iota`: `nbe.rs` only *reads* the tables (`globals`, `datas`, meta
 solutions, refinements) and writes `fuel`, `depth` and `active`. So the monad of `nbe.iota` is
 `N a = Ctx -> Meter -> NResult a`, a reader over the tables and a state of the three counters; the
-tables are not in the state at all. The full kernel state (metas and refinements being written)
-comes with `conv.iota`/`check.iota`, which wrap `N`.
+tables are not in the state at all. `conv.iota` adds `K`, a state monad over the full kernel
+state (context, constraints, hints, meter and the open-levels flag). `lift_n` runs an `N`
+computation in the current `K` state and stores the resulting meter back in the kernel.
 
 A failed `N` computation returns its meter with the error (`NErr (message * meter)`). The Rust
 kernel is mutable, so an attempt that fails and is recovered from (`unify` falling back, and
@@ -122,6 +125,19 @@ latter uses memory in proportion to the iterations). From the parser port: elabo
 deeply nested lambdas. So: small functions, `cond` and accessors instead of wide matches
 over `Term` (it has 21 constructors) with a fallback, no matching through `Maybe` on a big
 sum, and no cyclic *values* (every recursive parser or evaluator step is a function).
+
+For `conv.iota`, a mutually recursive group elaborated together can produce millions of
+universe constraints, and the solver time and memory grow faster than the group size. The
+conversion helpers pass the conversion function as a callback and stay in one chain with
+`conv_plain` first. The polynomial reader and the unifier pass their recursive entry point as
+a parameter, so their helpers are separate items that solve their constraints alone. Public
+definitions (`conv`, `try_conv`, `unify`, `unify_all`, and others) stay visible after these
+groups.
+
+For `check.iota`, the checks call each other directly (no callback kit). This keeps the source
+close to `check.rs`, but the Iota elaborator takes about five minutes for the one recursive group
+of `infer`, `check`, `infer_case`, `check_split` and their helpers. The local context type is
+named `CheckCtx` to avoid a clash with the kernel table type `Ctx`.
 
 ## How each piece is checked
 

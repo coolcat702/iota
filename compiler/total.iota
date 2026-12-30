@@ -1,0 +1,657 @@
+module Total |=
+
+# Totality for proofs (`src/dtt/total.rs`).
+#
+# A definition must terminate when its result is a proof type (a family with a constructor
+# whose result repeats an index, the shape of `Refl : Equal A a a`) or when its signature has
+# an erased binder over something that is not a type (`(0 n : Nat) -> ..`). Anything else may
+# loop; type-level evaluation is bounded by fuel anyway.
+#
+# A checked definition is accepted when every self-call passes, at one fixed argument position,
+# a variable that an enclosing `Split`/`Case` bound as a field of a constructor of that same
+# position's variable (a structural subterm). Unsaturated self references and cycles through
+# other checked definitions are rejected: only self-recursion is analysed.
+#
+# The functions take the read-only tables (`NameMap GlobalDef`, `NameMap DataDecl`) directly;
+# the writable kernel state comes with conv.iota/check.iota.
+
+import term.iota
+import value.iota
+import kernel.iota
+import data.iota
+import namemap.iota
+import std/str.iota
+
+# the `i`-th argument of a definition, a field of a constructor of one (a subterm of argument
+# `i`), or something else
+type Origin = OArg Int + OSub Int + OOther;
+
+# the state while walking one definition: the self-calls (each a list of argument origins),
+# the names referred to, and the first hard error
+type State = State (List (List (Maybe Origin)) * List Name * Maybe String);
+
+let state_calls : State -> List (List (Maybe Origin))
+    = @ ? State:State (c * _ * _) -> c ;
+;
+
+let state_refs : State -> List Name
+    = @ ? State:State (_ * r * _) -> r ;
+;
+
+let state_bad : State -> Maybe String
+    = @ ? State:State (_ * _ * b) -> b ;
+;
+
+let add_ref : Name -> State -> State
+    = @ ? n, State:State (c * rs * b) -> State:State (c * List:Cons (n * rs) * b) ;
+;
+
+let push_call : List (Maybe Origin) -> State -> State
+    = @ ? call, State:State (cs * rs * b) -> State:State (List:Cons (call * cs) * rs * b) ;
+;
+
+let set_bad : String -> State -> State
+    = @ ? msg, State:State (cs * rs * _) -> State:State (cs * rs * Maybe:Val msg) ;
+;
+
+let is_val a : Maybe a -> Bool
+    = @ ? Maybe:Val _ -> Bool:True
+        ? Maybe:Nil   -> Bool:False
+    ;
+;
+
+# ---- the spine ----
+
+let spine_acc : Term -> List Term -> (Term * List Term)
+    = @ ? Term:TApp (f * a), acc -> spine_acc f (List:Cons (a * acc))
+        ? h, acc                 -> (h * reverse acc)
+    ;
+;
+
+let spine : Term -> (Term * List Term)
+    = @ t -> spine_acc t [] ;
+;
+
+# ---- occurrences and utilities ----
+
+let is_sort_like : Term -> Bool
+    = @ ? Term:TType _ -> Bool:True
+        ? Term:TPi (_ * _ * _ * cod) -> is_sort_like cod
+        ? _ -> Bool:False
+    ;
+;
+
+# does variable `v` (counted from the term's own depth) occur in `t`? Forms not tracked here
+# count as an occurrence, which keeps the check strict.
+let mentions_at : Term -> Int -> Int -> Bool
+    = @ ? Term:TVar i, v, d -> eq i (add v d)
+        ? Term:TType _, _, _ -> Bool:False
+        ? Term:TData _, _, _ -> Bool:False
+        ? Term:TGlobal _, _, _ -> Bool:False
+        ? Term:TApp (a * b), v, d -> or (mentions_at a v d) (mentions_at b v d)
+        ? Term:TPair (a * b), v, d -> or (mentions_at a v d) (mentions_at b v d)
+        ? Term:TPi (_ * _ * a * b), v, d ->
+            or (mentions_at a v d) (mentions_at b v (add d 1))
+        ? Term:TSigma (_ * _ * a * b), v, d ->
+            or (mentions_at a v d) (mentions_at b v (add d 1))
+        ? _, _, _ -> Bool:True
+    ;
+;
+
+let mentions_var : Term -> Int -> Int -> Bool
+    = @ t, v, d -> mentions_at t v d ;
+;
+
+let mask_at : Int -> List Bool -> Bool
+    = @ ? _, []                       -> Bool:True
+        ? i, List:Cons (b * rest)     ->
+            cond (eq i 0) b (mask_at (pred i) rest)
+    ;
+;
+
+let var_index : Term -> Maybe Int
+    = @ ? Term:TVar i -> Maybe:Val i
+        ? _           -> Maybe:Nil
+    ;
+;
+
+let is_var_term : Term -> Bool
+    = @ ? Term:TVar _ -> Bool:True
+        ? _           -> Bool:False
+    ;
+;
+
+let is_var_x : Int -> Term -> Bool
+    = @ ? x, Term:TVar y -> eq x y
+        ? _, _           -> Bool:False
+    ;
+;
+
+# ---- proof families ----
+
+let strip_pis : Term -> Term
+    = @ ? Term:TPi (_ * _ * _ * cod) -> strip_pis cod
+        ? t                          -> t
+    ;
+;
+
+let var_of : Term -> Int
+    = @ ? Term:TVar x -> x
+        ? _           -> -1
+    ;
+;
+
+let same_var_in_result : Int -> Int -> List Term -> Int -> Bool
+    = @ ? x, i, [], _ -> Bool:False
+        ? x, i, List:Cons (t * rest), j ->
+            cond (neq i j)
+                (cond (is_var_x x t) Bool:True (same_var_in_result x i rest (add j 1)))
+                (same_var_in_result x i rest (add j 1))
+    ;
+;
+
+let proof_args : List Bool -> List Term -> Int -> Bool
+    = @ ? _, [], _ -> Bool:False
+        ? mask, List:Cons (a * rest), i ->
+            cond (and (not (mask_at i mask)) (is_var_term a))
+                (cond (same_var_in_result (var_of a) i (List:Cons (a * rest)) 0)
+                    Bool:True
+                    (proof_args mask rest (add i 1)))
+                (proof_args mask rest (add i 1))
+    ;
+;
+
+let spine_proof : List Bool -> (Term * List Term) -> Bool
+    = @ ? mask, (_ * args) -> proof_args mask args 0 ;
+;
+
+let ctor_result_proof : List Bool -> Term -> Bool
+    = @ mask, res -> spine_proof mask (spine res) ;
+;
+
+let ctor_is_proof : List Bool -> Term -> Bool
+    = @ mask, cty -> ctor_result_proof mask (strip_pis cty) ;
+;
+
+let any_ctor_proof : List Bool -> List CtorDecl -> Bool
+    = @ ? _, [] -> Bool:False
+        ? mask, List:Cons (c * rest) ->
+            cond (ctor_is_proof mask (Data:ctor_ty c))
+                Bool:True
+                (any_ctor_proof mask rest)
+    ;
+;
+
+let proof_family_of : Maybe DataDecl -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val d -> any_ctor_proof (Data:data_mask d) (Data:data_ctors d)
+    ;
+;
+
+# does the family have a constructor whose result repeats an index?
+export is_proof_family
+let is_proof_family : Name -> NameMap DataDecl -> Bool
+    = @ family, datas -> proof_family_of (Names:get family datas) ;
+;
+
+# ---- binders of a signature ----
+
+# the final codomain and the binders in order, each with its quantity and domain
+let collect_pis : Term -> List (Qty * Term) -> (Term * List (Qty * Term))
+    = @ ? Term:TPi (q * _ * dom * cod), acc ->
+            collect_pis cod (List:Cons ((q * dom) * acc))
+        ? t, acc -> (t * reverse acc)
+    ;
+;
+
+let is_qzero : Qty -> Bool
+    = @ ? Qty:QZero -> Bool:True
+        ? _         -> Bool:False
+    ;
+;
+
+# the indices of binders that are erased over something that is not a type
+let erased_from : Int -> List (Qty * Term) -> List Int
+    = @ ? _, [] -> []
+        ? i, List:Cons ((q * dom) * rest) ->
+            cond (and (is_qzero q) (not (is_sort_like dom)))
+                (List:Cons (i * erased_from (add i 1) rest))
+                (erased_from (add i 1) rest)
+    ;
+;
+
+let erased_indices : List (Qty * Term) -> List Int
+    = @ bs -> erased_from 0 bs ;
+;
+
+# does a domain after binder `d` mention binder `d`?
+let later_domain_mentions : Int -> Int -> List (Qty * Term) -> Bool
+    = @ ? d, j, [] -> Bool:False
+        ? d, j, List:Cons ((_ * dom) * rest) ->
+            cond (gr j d)
+                (cond (mentions_var dom (sub (sub j 1) d) 0)
+                    Bool:True
+                    (later_domain_mentions d (add j 1) rest))
+                (later_domain_mentions d (add j 1) rest)
+    ;
+;
+
+# An erased value binder makes a function a lemma about that value, which must be total. The
+# exception is an index that only describes a later argument and that the result does not
+# depend on (`loop a : Clock a -> IO Unit`): the argument fixes it and nothing can be proved
+# from the result.
+let lemma_like : Int -> Term -> Int -> List (Qty * Term) -> Bool
+    = @ d, cod, depth, binders ->
+        or (mentions_var cod (sub (sub depth 1) d) 0)
+           (not (later_domain_mentions d (add d 1) binders))
+    ;
+;
+
+let any_lemma : List Int -> Term -> Int -> List (Qty * Term) -> Bool
+    = @ ? [], _, _, _ -> Bool:False
+        ? List:Cons (d * rest), cod, depth, binders ->
+            cond (lemma_like d cod depth binders)
+                Bool:True
+                (any_lemma rest cod depth binders)
+    ;
+;
+
+let proof_head : Term -> NameMap DataDecl -> Bool
+    = @ ? Term:TData (n * _), datas -> is_proof_family n datas
+        ? _, _ -> Bool:False
+    ;
+;
+
+let result_is_proof : Term -> NameMap DataDecl -> Bool
+    = @ cod, datas -> proof_head (fst (spine cod)) datas ;
+;
+
+let scan_ty : (Term * List (Qty * Term)) -> NameMap DataDecl -> Bool
+    = @ p, datas ->
+        cond (any_lemma (erased_indices (rst p)) (fst p) (len (rst p)) (rst p))
+            Bool:True
+            (result_is_proof (fst p) datas)
+    ;
+;
+
+let must_total_ty : Term -> NameMap DataDecl -> Bool
+    = @ ty, datas -> scan_ty (collect_pis ty []) datas ;
+;
+
+let must_total_def : Maybe GlobalDef -> NameMap DataDecl -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val g, datas ->
+            cond (and (is_val (Data:global_body g)) (not (Data:global_dict g)))
+                (must_total_ty (Data:global_ty g) datas)
+                Bool:False
+    ;
+;
+
+# must `name` be total?
+export must_be_total
+let must_be_total : Name -> NameMap GlobalDef -> NameMap DataDecl -> Bool
+    = @ name, globals, datas ->
+        must_total_def (Names:get name globals) datas ;
+;
+
+# ---- walking a definition ----
+
+let origin_of : List Origin -> Int -> Origin
+    = @ ? [], _ -> Origin:OOther
+        ? List:Cons (o * rest), i ->
+            cond (eq i 0) o (origin_of rest (pred i))
+    ;
+;
+
+let var_origin : List Origin -> Term -> Origin
+    = @ ? origins, Term:TVar i -> origin_of origins i
+        ? _, _ -> Origin:OOther
+    ;
+;
+
+let arg_origin : List Origin -> Term -> Maybe Origin
+    = @ ? origins, Term:TVar i -> Maybe:Val (origin_of origins i)
+        ? _, _ -> Maybe:Nil
+    ;
+;
+
+let call_args_origins : List Origin -> List Term -> List (Maybe Origin)
+    = @ ? _, [] -> []
+        ? origins, List:Cons (a * rest) ->
+            List:Cons (arg_origin origins a * call_args_origins origins rest)
+    ;
+;
+
+let nth_ctor : Int -> List CtorDecl -> Maybe CtorDecl
+    = @ ? _, [] -> Maybe:Nil
+        ? i, List:Cons (c * rest) ->
+            cond (eq i 0) (Maybe:Val c) (nth_ctor (pred i) rest)
+    ;
+;
+
+let ctor_field_or_one : Maybe CtorDecl -> Int
+    = @ ? Maybe:Val c -> Data:ctor_nfields c
+        ? Maybe:Nil   -> 1
+    ;
+;
+
+let fields_of_decl : Maybe DataDecl -> Int -> Int
+    = @ ? Maybe:Nil, _ -> 1
+        ? Maybe:Val d, ctor -> ctor_field_or_one (nth_ctor ctor (Data:data_ctors d))
+    ;
+;
+
+let branch_fields : NameMap DataDecl -> Name -> Int -> Int
+    = @ datas, data, ctor ->
+        cond (is_empty data)
+            2
+            (fields_of_decl (Names:get data datas) ctor)
+    ;
+;
+
+let repeat_origin : Int -> Origin -> List Origin -> List Origin
+    = @ ? 0, _, origins -> origins
+        ? n, o, origins -> repeat_origin (pred n) o (List:Cons (o * origins))
+    ;
+;
+
+let is_sub_of : Origin -> Int -> Bool
+    = @ ? Origin:OSub q, p -> eq q p
+        ? _, _             -> Bool:False
+    ;
+;
+
+let sub_origin : Origin -> Origin
+    = @ ? Origin:OArg p -> Origin:OSub p
+        ? Origin:OSub p -> Origin:OSub p
+        ? Origin:OOther -> Origin:OOther
+    ;
+;
+
+# These functions walk one term. They call each other, so they are one recursive group.
+let walk : Name -> NameMap DataDecl -> Term -> List Origin -> State -> State
+    = @ ? me, datas, Term:TApp (f * a), origins, st ->
+            walk_app me datas (spine (Term:TApp (f * a))) origins st
+        ? me, _, Term:TGlobal (n * _), _, st ->
+            let st1 = add_ref n st in
+            cond (eq n me) (push_call [] st1) st1
+        ? me, datas, Term:TLam (_ * _ * b), origins, st ->
+            walk me datas b (List:Cons (Origin:OOther * origins)) st
+        ? me, datas, Term:TPair (a * b), origins, st ->
+            walk me datas b origins (walk me datas a origins st)
+        ? me, datas, Term:TFst a, origins, st ->
+            walk me datas a origins st
+        ? me, datas, Term:TSnd a, origins, st ->
+            walk me datas a origins st
+        ? me, datas, Term:TLet (_ * _ * v * b), origins, st ->
+            let st1 = walk me datas v origins st in
+            let o = var_origin origins v in
+            walk me datas b (List:Cons (o * origins)) st1
+        ? me, datas, Term:TUsing (e * _), origins, st ->
+            walk me datas e origins st
+        ? me, datas, Term:TCase (data * scrut * _ * branches), origins, st ->
+            let st1 = walk me datas scrut origins st in
+            let o = var_origin origins scrut in
+            walk_branches me datas data o branches origins st1
+        ? me, datas, Term:TSplit (data * v * branches), origins, st ->
+            walk_branches me datas data (origin_of origins v) branches origins st
+        ? _, _, Term:TMeta _, _, st -> set_bad "unsolved metavariable" st
+        ? _, _, _, _, st -> st
+    ;
+;
+
+let walk_app : Name -> NameMap DataDecl -> (Term * List Term) -> List Origin -> State -> State
+    = @ ? me, datas, (Term:TGlobal (n * _) * args), origins, st ->
+            let st1 = add_ref n st in
+            let st2 = cond (eq n me)
+                        (push_call (call_args_origins origins args) st1)
+                        st1 in
+            walk_args me datas args origins st2
+        ? me, datas, (h * args), origins, st ->
+            walk_args me datas args origins (walk me datas h origins st)
+    ;
+;
+
+let walk_args : Name -> NameMap DataDecl -> List Term -> List Origin -> State -> State
+    = @ ? _, _, [], _, st -> st
+        ? me, datas, List:Cons (a * rest), origins, st ->
+            walk_args me datas rest origins (walk me datas a origins st)
+    ;
+;
+
+let walk_branches : Name -> NameMap DataDecl -> Name -> Origin -> List (Int * Term) -> List Origin -> State -> State
+    = @ ? _, _, _, _, [], _, st -> st
+        ? me, datas, data, scrut, List:Cons (b * rest), origins, st ->
+            let st1 = walk_branch me datas data scrut b origins st in
+            walk_branches me datas data scrut rest origins st1
+    ;
+;
+
+let walk_branch : Name -> NameMap DataDecl -> Name -> Origin -> (Int * Term) -> List Origin -> State -> State
+    = @ me, datas, data, scrut, b, origins, st ->
+        let nf = branch_fields datas data (fst b) in
+        let sub = sub_origin scrut in
+        walk me datas (rst b) (repeat_origin nf sub origins) st
+    ;
+;
+
+# ---- the checks of one definition ----
+
+let strip_lams : Term -> Int -> List Origin -> (Term * Int * List Origin)
+    = @ ? Term:TLam (_ * _ * b), i, origins ->
+            strip_lams b (add i 1) (List:Cons (Origin:OArg i * origins))
+        ? t, i, origins -> (t * i * origins)
+    ;
+;
+
+let positions_from : Int -> Int -> List Int
+    = @ i, n -> cond (gre i n) [] (List:Cons (i * positions_from (add i 1) n)) ;
+;
+
+let positions : Int -> List Int
+    = @ n -> positions_from 0 n ;
+;
+
+let nth_maybe a : Int -> List a -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? i, List:Cons (x * rest) ->
+            cond (eq i 0) (Maybe:Val x) (nth_maybe (pred i) rest)
+    ;
+;
+
+let origin_decreases : Maybe Origin -> Int -> Bool
+    = @ ? Maybe:Val o, p -> is_sub_of o p
+        ? Maybe:Nil, _   -> Bool:False
+    ;
+;
+
+let flatten_origin : Maybe (Maybe Origin) -> Maybe Origin
+    = @ ? Maybe:Val (Maybe:Val o) -> Maybe:Val o
+        ? _                       -> Maybe:Nil
+    ;
+;
+
+let call_decreases : List (Maybe Origin) -> Int -> Bool
+    = @ call, p -> origin_decreases (flatten_origin (nth_maybe p call)) p ;
+;
+
+let all_calls_decrease : List (List (Maybe Origin)) -> Int -> Bool
+    = @ ? [], _ -> Bool:True
+        ? List:Cons (call * rest), p ->
+            cond (call_decreases call p) (all_calls_decrease rest p) Bool:False
+    ;
+;
+
+let keep_positions : List (List (Maybe Origin)) -> List Int -> List Int
+    = @ ? _, [] -> []
+        ? calls, List:Cons (p * rest) ->
+            cond (all_calls_decrease calls p)
+                (List:Cons (p * keep_positions calls rest))
+                (keep_positions calls rest)
+    ;
+;
+
+let decreasing_positions : Int -> List (List (Maybe Origin)) -> List Int
+    = @ i, calls -> keep_positions calls (positions i) ;
+;
+
+let short_of : List String -> String
+    = @ ? List:Cons (x * _) -> x
+        ? [] -> ""
+    ;
+;
+
+let short_name : String -> String
+    = @ s -> short_of (reverse (Str:split ':' s)) ;
+;
+
+let decide_error : Name -> Int -> Maybe String -> List (List (Maybe Origin)) -> Maybe (Name * String)
+    = @ ? name, _, Maybe:Val m, _ ->
+            Maybe:Val (name * Str:join "" ["`", short_name name, "` must be total (it is a proof or has an erased binder): ", m])
+        ? name, depth, Maybe:Nil, calls ->
+            cond (is_empty calls)
+                Maybe:Nil
+                (cond (is_empty (decreasing_positions depth calls))
+                    (Maybe:Val (name * Str:join "" ["`", short_name name, "` must be total, but its recursive calls do not decrease one argument structurally (pass a field bound by a pattern on that argument)"]))
+                    Maybe:Nil)
+    ;
+;
+
+let finish_error : Name -> Int -> State -> Maybe (Name * String)
+    = @ name, depth, st ->
+        decide_error name depth (state_bad st) (state_calls st) ;
+;
+
+let check_one_body : Name -> Maybe Term -> NameMap DataDecl -> (Maybe (Name * String) * List Name)
+    = @ ? name, Maybe:Nil, _ -> (Maybe:Nil * [])
+        ? name, Maybe:Val body, datas ->
+            let set0 = State:State ([] * [] * Maybe:Nil) in
+            let t0 = strip_lams body 0 [] in
+            let st = walk name datas (fst t0) (rst (rst t0)) set0 in
+            (finish_error name (fst (rst t0)) st * state_refs st)
+    ;
+;
+
+let check_one_def : Name -> Maybe GlobalDef -> NameMap DataDecl -> (Maybe (Name * String) * List Name)
+    = @ ? name, Maybe:Nil, _ -> (Maybe:Nil * [])
+        ? name, Maybe:Val g, datas ->
+            check_one_body name (Data:global_body g) datas
+    ;
+;
+
+# returns the error of this definition (if any) and the names it refers to
+let check_one : Name -> NameMap GlobalDef -> NameMap DataDecl -> (Maybe (Name * String) * List Name)
+    = @ name, globals, datas ->
+        check_one_def name (Names:get name globals) datas ;
+;
+
+# ---- the whole check ----
+
+let member_name : Name -> List Name -> Bool
+    = @ ? _, [] -> Bool:False
+        ? n, List:Cons (x * rest) ->
+            cond (eq n x) Bool:True (member_name n rest)
+    ;
+;
+
+let filter_refs : Name -> List Name -> List Name -> List Name
+    = @ ? _, _, [] -> []
+        ? me, checked, List:Cons (r * rest) ->
+            cond (and (neq r me) (member_name r checked))
+                (List:Cons (r * filter_refs me checked rest))
+                (filter_refs me checked rest)
+    ;
+;
+
+let refs_of : Name -> List (Name * List Name) -> List Name
+    = @ ? _, [] -> []
+        ? n, List:Cons (e * rest) ->
+            cond (eq n (fst e)) (rst e) (refs_of n rest)
+    ;
+;
+
+let reaches : Name -> List Name -> List (Name * List Name) -> List Name -> Bool
+    = @ ? target, [], _, _ -> Bool:False
+        ? target, List:Cons (g * rest), graph, seen ->
+            cond (eq g target)
+                Bool:True
+                (cond (member_name g seen)
+                    (reaches target rest graph seen)
+                    (reaches target (append (refs_of g graph) rest) graph (List:Cons (g * seen))))
+    ;
+;
+
+let has_cycle : Name -> List (Name * List Name) -> Bool
+    = @ f, graph -> reaches f (refs_of f graph) graph [] ;
+;
+
+let has_error : Name -> List (Name * String) -> Bool
+    = @ ? _, [] -> Bool:False
+        ? n, List:Cons (e * rest) ->
+            cond (eq n (fst e)) Bool:True (has_error n rest)
+    ;
+;
+
+let str_lt : String -> String -> Bool
+    = @ ? [], [] -> Bool:False
+        ? [], _  -> Bool:True
+        ? _, []  -> Bool:False
+        ? List:Cons (a * as), List:Cons (b * bs) ->
+            cond (eq a b) (str_lt as bs) (ls (ord a) (ord b))
+    ;
+;
+
+let insert_error : (Name * String) -> List (Name * String) -> List (Name * String)
+    = @ ? e, [] -> [e]
+        ? e, List:Cons (x * rest) ->
+            cond (str_lt (fst e) (fst x))
+                (List:Cons (e * List:Cons (x * rest)))
+                (List:Cons (x * insert_error e rest))
+    ;
+;
+
+let sort_errors : List (Name * String) -> List (Name * String)
+    = @ es -> foldl (@ acc, e -> insert_error e acc ;) [] es ;
+;
+
+let add_error : Maybe (Name * String) -> List (Name * String) -> List (Name * String)
+    = @ ? Maybe:Val e, errs -> List:Cons (e * errs)
+        ? Maybe:Nil, errs   -> errs
+    ;
+;
+
+# `all` is the whole checked list, kept for filtering refs; `rest` is what is left to check
+let check_checked_all : List Name -> List Name -> NameMap GlobalDef -> NameMap DataDecl -> List (Name * String) -> List (Name * List Name) -> (List (Name * String) * List (Name * List Name))
+    = @ ? [], all, _, _, errors, graph -> (errors * reverse graph)
+        ? List:Cons (n * rest), all, globals, datas, errors, graph ->
+            let r = check_one n globals datas in
+            let errs1 = add_error (fst r) errors in
+            let gr = List:Cons ((n * filter_refs n all (rst r)) * graph) in
+            check_checked_all rest all globals datas errs1 gr
+    ;
+;
+
+let checked_names : List Name -> NameMap GlobalDef -> NameMap DataDecl -> List Name
+    = @ names, globals, datas ->
+        filter (@ n -> must_be_total n globals datas ;) names ;
+;
+
+let cycle_errors : List Name -> List (Name * List Name) -> List (Name * String) -> List (Name * String)
+    = @ ? [], _, errors -> errors
+        ? List:Cons (f * rest), graph, errors ->
+            let errors2 = cond (and (has_cycle f graph) (not (has_error f errors)))
+                (List:Cons ((f * Str:join "" ["`", short_name f, "` must be total, but it is mutually recursive with another proof: only self-recursion is checked"]) * errors))
+                errors in
+            cycle_errors rest graph errors2
+    ;
+;
+
+# check the totality of the given definitions; returns `(name, message)` per failure
+export check_totality
+let check_totality : List Name -> NameMap GlobalDef -> NameMap DataDecl -> List (Name * String)
+    = @ names, globals, datas ->
+        let checked = checked_names names globals datas in
+        let res = check_checked_all checked checked globals datas [] [] in
+        sort_errors (cycle_errors checked (rst res) (fst res))
+    ;
+;
