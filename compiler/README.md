@@ -15,6 +15,20 @@ This directory is the Iota compiler written in Iota.
 | `modules.iota`     | module `Modules`: loading a program and its imports                  |
 | `check_files.iota` | loads files and checks them, for `tests/vis_compare.py`              |
 | `*_cases/`         | the programs of the visibility and modules tests                     |
+| `DESIGN-dtt.md`    | how the core type theory (`src/dtt/`) is represented and ported      |
+| `level.iota`       | module `Levels`: universe levels and their solvers (`dtt/level.rs`)  |
+| `level_test.iota`  | its tests                                                            |
+| `term.iota`        | module `Terms`: kernel terms and their printer (`dtt/term.rs`)       |
+| `term_test.iota`   | its tests                                                            |
+| `value.iota`       | module `Values`: values, closures, environments (`dtt/nbe.rs`, types)  |
+| `kernel.iota`      | module `Kern`: the kernel tables and the monad `N` (fuel, depth)     |
+| `kernel_test.iota` | its tests                                                            |
+| `nbe.iota`         | module `Nbe`: evaluation, application, forcing, primitives, quoting  |
+| `nbe_test.iota`    | its tests                                                            |
+| `namemap.iota`     | module `Names`: a persistent map keyed by name, on `IntMap`          |
+| `namemap_test.iota`| its tests                                                            |
+| `intmap.iota`      | module `IntMap`: a persistent map keyed by `Int`                     |
+| `intmap_test.iota` | its tests                                                            |
 
 ## Roadmap
 
@@ -35,9 +49,62 @@ Roughly in dependency order.
    standard library is read from a directory (`std_root`) instead of being embedded; files are
    known by their normalized path, not their real path (`std/fs.iota` does not compile at this
    commit, so there is no `canonicalize`); the `IOTA_VIS_*` report hooks are not ported.
-4. **Core type theory**: `dtt/` (terms, normalisation by evaluation, conversion, checking,
-   universe levels, totality, quantities; about 5k lines). The largest single piece of design: it
-   decides how terms and binders are represented (de Bruijn levels/indices, `Int` or `Nat`).
+4. **Core type theory** (in progress): `dtt/` (terms, normalisation by evaluation, conversion,
+   checking, universe levels, totality, quantities; about 5k lines). `DESIGN-dtt.md` says how
+   terms, values and binders are represented and in what order the files are ported. Done so far:
+   `level.iota` (`dtt/level.rs`: levels, `solve`, `solve_open` with variable merging and the
+   incremental solver), `term.iota` (`dtt/term.rs`: `Term`, `Qty`, `Lit`, `Prim`, the
+   constructors and the printer), and the groundwork of `nbe`: `value.iota` (the value types),
+   `kernel.iota` (tables and the monad `N`), `namemap.iota`, and `nbe.iota` itself
+   (`dtt/nbe.rs`: `eval`, `apply`, `force`, `run_case`, `unfold_raw`, `dict_view`, primitives,
+   `quote`, `show_value`). Next: `data`, `conv`, `check`, `quant`, `total`.
+   - *Checked how:* `level_test.iota` has the five unit tests of `level.rs` and the level cases of
+     `src/dtt/tests.rs`, ported one for one, plus printing, substitution and merging. The Rust
+     kernel has no dump of its results and the Rust may not change, so there is no
+     `tests/*_compare.py` for it yet (one becomes possible when the elaborator can produce kernel
+     terms from source). Instead the solvers were compared with the Rust ones through a throwaway
+     hook in a *scratch copy* of the compiler (not committed) that read constraint sets and printed
+     the Rust answer: 1,500 random sets and 300 sets biased toward solvable systems (many
+     `?a <= ?b <= ?a` cycles, joins on the right, parameters), with `solve` and `solve_open`:
+     no difference, no crash. About a third are unsatisfiable or divergent, which Rust and Iota
+     both report as an error.
+   - *`term.iota` checked how:* `term_test.iota` prints one term per constructor and the
+     awkward cases (shadowed names, variables out of scope, parentheses, characters). The printer
+     was also compared with the Rust `Display` through the scratch hook: 300 random terms built
+     from one generator that emitted both the Rust and the Iota constructors, covering all 21
+     constructors, levels, every kind of literal (control characters, quotes, `é`, an emoji,
+     negative numbers and floats) and free variables: no difference.
+   - *Differences from `term.rs`:* constructors are `TVar`, `TPi`, ... (a `Type` constructor would
+     clash with the universe) and take one product argument; a `Branch` is the pair
+     `(ctor * body)`; `Lit:Nat` holds an `Int` (below), not a `BigUint`; a float prints with
+     Iota's `show` (not checked against Rust's `Display` for whole numbers: `2.0` is `2` in Rust).
+   - *`nbe.iota` checked how:* `nbe_test.iota` has the evaluation-only cases of `src/dtt/tests.rs`
+     (the others go through `check` or `conv`, not ported yet; the ones that compare with `conv`
+     print the normal form the Rust test compares to), and cases for the guard against
+     recursion that makes no progress, `dict_view`, metas and refinements. The evaluator was also
+     compared with the Rust one through the scratch hook: random terms (closures, `let`, pairs,
+     Nat primitives, splits on `Nat` and `Bool`, calls of recursive and stuck definitions),
+     evaluated and quoted, in the same tables on both sides, same fuel: 350 untyped terms (about
+     a third error, with the same message) and 460 well-typed ones, 810 in all, no difference.
+     That comparison found one real bug (below), fixed before it was committed.
+   - *Differences from `nbe.rs`:* a natural number is an `Int`, so `NatAdd`, `NatMul` and the
+     successor of a literal report "natural number too large" where the result does not fit in
+     2^31-1 (Rust has a `BigUint`); `same_shape`, which guards `unfold_raw` against a recursive
+     call that cannot make progress, compares values structurally (equal literals and universes,
+     closures with equal body terms and environments, via `Terms:key`) where Rust asks whether
+     they are the same object (`Rc::ptr_eq`). The first version treated every closure as
+     different, so `spin (@ x -> ..)` (`spin n = spin n`) looped until the depth limit where Rust
+     keeps it folded; the Rust test for that is in `nbe_test.iota`. A fresh value that happens
+     to be equal to an active one is also kept folded here, where Rust unfolds it again until
+     fuel runs out. The too-deep error does not say which term (`IOTA_DEBUG_DEEP`). A kernel error is a
+     message in `Kern:NErr` together with the meter; `Kern:catch` is where one is recovered from.
+   - *Differences from `level.rs`:* constants and offsets are `Int` (saturating at 2^31-1), not
+     `u32`; `Level.vars` is a sorted association list, not a `BTreeMap` (same order, so the same
+     printing and the same choice of variable to raise); the maps are `IntMap`s, not `HashMap`s
+     (see below), so the order in which constraints are re-examined can differ (the result does
+     not); the progress callback of `solve_open_progress` is not ported; a system that diverges
+     takes about a second and a few seconds' worth of memory churn before the error (Rust: a
+     few milliseconds), because it runs all 10,000 rounds.
 5. **Elaboration**: `elab/` (about 9k lines): unification, implicit arguments, classes, matching.
 6. **Middle end**: `ir`, `erase`, `spec`, `lift_spec`, `optimize`, then `backend/` up to MIR and
    reference counting.
@@ -47,3 +114,30 @@ Roughly in dependency order.
 8. **Bootstrap**: stage 0 (Rust) builds `compiler/main.iota` into stage 1; stage 1 builds itself into
    stage 2; stage 1 and stage 2 must be identical.
 9. **Celebrate**: Yippee :D
+
+## Writing Iota that runs well
+
+Two things found while porting `level.rs`, both from measurements of this compiler; they apply
+to everything that follows.
+
+* **A loop written with `cond` takes memory in proportion to its iterations; written as a `match`
+  it is constant.** `cond` takes lazy arguments, so a recursive call in one of its branches is not
+  a tail call. The same counting loop over 3,000,000 numbers uses 734 MB with `cond` and 11 MB
+  (and runs 80 times faster) with the recursive call in a match arm, e.g. on a `Bool` argument
+  (`? Bool:True, ... -> result ? Bool:False, ... -> loop ...`). Recursion that is as deep as a
+  term is fine; a loop over rounds, passes or a list of unbounded length is not.
+* **`std/hashmap.iota` loses memory under repeated updates**: 300,000 inserts into a map of 7 keys
+  grew the process by about 700 bytes per insert (209 MB), even in a clean tail-recursive loop;
+  `IntMap` (a bit trie, `intmap.iota`) did the same in constant memory in the solver (11 MB where
+  `HashMap` took 311 MB to 1 GB and aborted at a 2 GB limit on some inputs). Cause not found; the
+  Rust compiler and `std/hashmap.iota` were not touched. The kernel keys its maps by numbers
+  (inference variables, constraints), so it uses `IntMap`; maps keyed by names will need a
+  decision when `data.iota` is written.
+* **One printer with a four-function cycle failed in the kernel** ("kernel: unknown definition") and
+  the same printer with `show_with` as the only recursive function (the helpers take it as an
+  argument) did not. A plain cycle of four small functions works, so the trigger is something
+  else about that group (not found).
+* **Closed constants are normalized at compile time, with a fuel budget per definition**, so a
+  long test list built from map operations can fail with "evaluation ran out of fuel" while
+  lowering. Keep each test constant small and split the rest (as `namemap_test.iota` does).
+

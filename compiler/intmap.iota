@@ -1,0 +1,142 @@
+module IntMap |=
+
+# A persistent map from non-negative `Int` keys, a binary trie on the bits of the key (least
+# significant first). It is what the kernel uses where the Rust uses a `HashMap<u32, _>`:
+# inference variables and constraints are numbered. Lookups, inserts and removals take at most
+# 31 steps. Iteration (`to_list`, `keys`) is in the order of the trie, not of the keys.
+#
+# Why not `std/hashmap.iota`: in a long loop that updates a map, its memory use grew by about
+# 700 bytes per insert in this compiler (see README.md); this one does not.
+
+export IntMap
+type IntMap v = IEmpty + ILeaf (Int * v) + IBranch (IntMap v * IntMap v);
+
+export empty
+let empty v
+    : IntMap v
+    = IntMap:IEmpty
+;
+
+export is_empty
+let is_empty v
+    : IntMap v -> Bool
+    = @ ? IntMap:IEmpty -> Bool:True
+        ? _             -> Bool:False
+    ;
+;
+
+# `key` is `k` shifted right by the depth so far
+let lookup v
+    : Int -> Int -> IntMap v -> Maybe v
+    = @ ? _, _, IntMap:IEmpty                -> Maybe:Nil
+        ? _, k, IntMap:ILeaf (k2 * x)        -> cond (eq k k2) (Maybe:Val x) Maybe:Nil
+        ? key, k, IntMap:IBranch (l * r)     -> cond (eq (mod key 2) 0) (lookup (div key 2) k l) (lookup (div key 2) k r)
+    ;
+;
+
+export get
+let get v
+    : Int -> IntMap v -> Maybe v
+    = @ k, t -> lookup k k t ;
+;
+
+export member
+let member v
+    : Int -> IntMap v -> Bool
+    = @ k, t -> is_val (get k t) ;
+;
+
+let is_val v
+    : Maybe v -> Bool
+    = @ ? Maybe:Val _ -> Bool:True
+        ? Maybe:Nil   -> Bool:False
+    ;
+;
+
+# `k` shifted right by `d` bits
+let shr
+    : Int -> Int -> Int
+    = @ ? k, 0 -> k
+        ? k, d -> shr (div k 2) (sub d 1)
+    ;
+;
+
+# `d` is the depth, `key` is `k` shifted by it
+let ins v
+    : Int -> Int -> Int -> v -> IntMap v -> IntMap v
+    = @ ? _, _, k, x, IntMap:IEmpty            -> IntMap:ILeaf (k * x)
+        ? d, key, k, x, IntMap:ILeaf (k2 * y)  ->
+            cond (eq k k2)
+                (IntMap:ILeaf (k * x))
+                (ins d key k x (ins d (shr k2 d) k2 y (IntMap:IBranch (IntMap:IEmpty * IntMap:IEmpty))))
+        ? d, key, k, x, IntMap:IBranch (l * r) ->
+            cond (eq (mod key 2) 0)
+                (IntMap:IBranch (ins (succ d) (div key 2) k x l * r))
+                (IntMap:IBranch (l * ins (succ d) (div key 2) k x r))
+    ;
+;
+
+export insert
+let insert v
+    : Int -> v -> IntMap v -> IntMap v
+    = @ k, x, t -> ins 0 k k x t ;
+;
+
+# a branch with nothing in it is nothing, and one with a single leaf is that leaf
+let tidy v
+    : IntMap v -> IntMap v
+    = @ ? IntMap:IBranch (IntMap:IEmpty * IntMap:IEmpty)           -> IntMap:IEmpty
+        ? IntMap:IBranch (IntMap:ILeaf (k * x) * IntMap:IEmpty)    -> IntMap:ILeaf (k * x)
+        ? IntMap:IBranch (IntMap:IEmpty * IntMap:ILeaf (k * x))    -> IntMap:ILeaf (k * x)
+        ? t                                                        -> t
+    ;
+;
+
+let del v
+    : Int -> Int -> IntMap v -> IntMap v
+    = @ ? _, _, IntMap:IEmpty            -> IntMap:IEmpty
+        ? _, k, IntMap:ILeaf (k2 * y)    -> cond (eq k k2) IntMap:IEmpty (IntMap:ILeaf (k2 * y))
+        ? key, k, IntMap:IBranch (l * r) ->
+            cond (eq (mod key 2) 0)
+                (tidy (IntMap:IBranch (del (div key 2) k l * r)))
+                (tidy (IntMap:IBranch (l * del (div key 2) k r)))
+    ;
+;
+
+export remove
+let remove v
+    : Int -> IntMap v -> IntMap v
+    = @ k, t -> del k k t ;
+;
+
+export to_list
+let to_list v
+    : IntMap v -> List (Int * v)
+    = @ t -> entries t [] ;
+;
+
+let entries v
+    : IntMap v -> List (Int * v) -> List (Int * v)
+    = @ ? IntMap:IEmpty, acc            -> acc
+        ? IntMap:ILeaf (k * x), acc     -> List:Cons ((k * x) * acc)
+        ? IntMap:IBranch (l * r), acc   -> entries l (entries r acc)
+    ;
+;
+
+export keys
+let keys v
+    : IntMap v -> List Int
+    = @ t -> map fst (to_list t) ;
+;
+
+export singleton
+let singleton v
+    : Int -> v -> IntMap v
+    = @ k, x -> insert k x IntMap:IEmpty ;
+;
+
+export from_list
+let from_list v
+    : List (Int * v) -> IntMap v
+    = @ kvs -> foldl (@ t, p -> insert (fst p) (rst p) t ;) IntMap:IEmpty kvs ;
+;

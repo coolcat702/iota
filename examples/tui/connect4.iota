@@ -155,7 +155,7 @@ let score_of : Board -> List (List Int) -> Int
 let inf : Int = 1000000;
 
 let perspective : Int -> Int -> Int
-    = @p -> cond (eq 1 p) id neg;
+    = choose id neg ~ eq 1
 ;
 
 # Negamax with α-β pruning: the value of the position for the player `p` who is
@@ -532,7 +532,7 @@ let is_resize : Key -> Bool
 let drain : IO Unit
     = bind (@
       ? Maybe:Nil   -> return Unit:Unit
-        ? Maybe:Val k -> cond (eq Key:Eof k) (return Unit:Unit) drain
+      ? Maybe:Val k -> cond (eq Key:Eof k) (return Unit:Unit) drain
     ;) Term:poll_key;
 
 # Menus

@@ -1,0 +1,1167 @@
+module Nbe |=
+
+# Normalization by evaluation (`src/dtt/nbe.rs`): evaluation of terms to values, application,
+# forcing (looking through refinements, solved metas, stuck cases that can now run), primitives,
+# and quoting values back to terms.
+#
+# * Definitions unfold lazily, once saturated (arity = leading lambdas). A definition applied to
+#   neutral arguments that only gets stuck on a case stays folded; otherwise quoting a recursive
+#   function would diverge.
+# * Branches of `Case`/`Split` are not evaluated until selected (a stuck branch is an
+#   environment plus a term).
+# * Every evaluation step costs fuel (`Kern:tick`).
+#
+# Differences from the Rust module:
+#
+#   - A natural number literal is an `Int` (term.iota), so `NatAdd` and `NatMul` of two literals
+#     report an error when the result does not fit (2^31-1), where Rust has a `BigUint`.
+#   - `same_shape` cannot ask whether two values are the same object (`Rc::ptr_eq`). It asks
+#     whether they are equal, structurally: equal literals and universes, closures with equal
+#     bodies and environments. A value passed on unchanged is always equal to itself, so what
+#     Rust keeps folded because it is the same object is kept folded here; a *fresh* value that
+#     happens to be equal (which Rust unfolds again, until it runs out of fuel) is kept folded
+#     too.
+#   - Errors for a too deep evaluation do not mention the term (`IOTA_DEBUG_DEEP`).
+#   - `Nbe:show_value` takes the printable names as a list with the innermost first.
+#
+# The functions here call each other all round, but only through `N`: `eval`, `apply`, `force`,
+# `unfold_raw`, `run_case`, `prim` and `quote` are one recursive group.
+
+import level.iota
+import term.iota
+import value.iota
+import kernel.iota
+import namemap.iota
+import std/str.iota
+
+# ---- small helpers ----
+
+# `f` on each element, in order
+let mapm a b : (a -> N b) -> List a -> N (List b)
+    = @ ? _, []                  -> pure []
+        ? f, List:Cons (x * xs)  -> f x > bind (@ y -> mapm f xs > bind (@ ys -> pure (List:Cons (y * ys));) ;)
+    ;
+;
+
+let nth_item a : Int -> List a -> Maybe a
+    = @ ? _, []                  -> Maybe:Nil
+        ? i, List:Cons (x * xs)  -> cond (eq i 0) (Maybe:Val x) (nth_item (pred i) xs)
+    ;
+;
+
+# the sublist from `i` (all of it if `i` is 0, nothing if `i` is beyond the end)
+let from_item a : Int -> List a -> List a
+    = @ i, xs -> drop i xs ;
+;
+
+let subst_lvls : Env Value -> List Level -> List Level
+    = @ env, lv -> map (@ l -> Levels:subst_params l (Values:env_lvls env) ;) lv ;
+;
+
+# the arguments of the applications in a spine
+let spine_args : List (Elim Value) -> List Value
+    = @ ? []                              -> []
+        ? List:Cons (Elim:ElApp a * es)   -> List:Cons (a * spine_args es)
+        ? List:Cons (_ * es)              -> spine_args es
+    ;
+;
+
+# `1` for a constructor of `Bool`
+let bool_value : Bool -> Value
+    = @ b -> Value:VCon ("Bool" * cond b 1 0 * [] * []) ;
+;
+
+let stuck_prim : Prim -> Value -> Value -> Value
+    = @ p, a, b -> Value:VNeutral (Head:HPrim p * [Elim:ElApp a, Elim:ElApp b]) ;
+;
+
+let neutral_of : Head Value -> Value
+    = @ h -> Value:VNeutral (h * []) ;
+;
+
+# ---- what a value is, for the functions that look at one ----
+#
+# These answer with small types, so that the functions that use them choose with `cond`.
+
+# the head and spine of a neutral value
+let neutral_view : Value -> Maybe (Head Value * List (Elim Value))
+    = @ ? Value:VNeutral (h * sp) -> Maybe:Val (h * sp)
+        ? _                       -> Maybe:Nil
+    ;
+;
+
+let head_var : Head Value -> Maybe Int
+    = @ ? Head:HVar l -> Maybe:Val l
+        ? _           -> Maybe:Nil
+    ;
+;
+
+let head_meta : Head Value -> Maybe Int
+    = @ ? Head:HMeta m -> Maybe:Val m
+        ? _            -> Maybe:Nil
+    ;
+;
+
+let head_prim : Head Value -> Maybe Prim
+    = @ ? Head:HPrim p -> Maybe:Val p
+        ? _            -> Maybe:Nil
+    ;
+;
+
+let head_global : Head Value -> Maybe (Name * List Level)
+    = @ ? Head:HGlobal (n * lv) -> Maybe:Val (n * lv)
+        ? _                     -> Maybe:Nil
+    ;
+;
+
+let head_case : Head Value -> Maybe (StuckCase Value)
+    = @ ? Head:HCase sc -> Maybe:Val sc
+        ? _             -> Maybe:Nil
+    ;
+;
+
+let is_some a : Maybe a -> Bool
+    = @ ? Maybe:Val _ -> Bool:True
+        ? Maybe:Nil   -> Bool:False
+    ;
+;
+
+# a case or a lambda: what a definition's unfolding is kept folded for
+export keep_folded
+let keep_folded : Value -> Bool
+    = @ v -> or (is_lam v) (is_stuck_case v) ;
+;
+
+let is_lam : Value -> Bool
+    = @ ? Value:VLam _ -> Bool:True
+        ? _            -> Bool:False
+    ;
+;
+
+let is_stuck_case : Value -> Bool
+    = @ v -> stuck_case_head (neutral_view v) ;
+;
+
+let stuck_case_head : Maybe (Head Value * List (Elim Value)) -> Bool
+    = @ ? Maybe:Val (h * _) -> is_some (head_case h)
+        ? Maybe:Nil         -> Bool:False
+    ;
+;
+
+# ---- tables ----
+
+export field_count
+let field_count : Name -> Int -> N Int
+    = @ data, ctor ->
+        cond (is_empty data)
+            (pure 2)
+            (map (@ d -> fields_of d ctor ;) (Kern:data_decl data))
+    ;
+;
+
+let fields_of : Maybe DataDecl -> Int -> Int
+    = @ ? Maybe:Nil, _                                         -> 0
+        ? Maybe:Val (DataDecl:DataDecl (_ * _ * _ * _ * cs * _)), c -> ctor_fields (nth_item c cs)
+    ;
+;
+
+let ctor_fields : Maybe CtorDecl -> Int
+    = @ ? Maybe:Val (CtorDecl:CtorDecl (_ * _ * _ * nf)) -> nf
+        ? Maybe:Nil                                      -> 0
+    ;
+;
+
+let ctor_params : Maybe CtorDecl -> Int
+    = @ ? Maybe:Val (CtorDecl:CtorDecl (_ * _ * np * _)) -> np
+        ? Maybe:Nil                                      -> 0
+    ;
+;
+
+# ---- evaluation ----
+
+export eval
+let eval : Env Value -> Term -> N Value
+    = @ env, t -> Kern:nested (Kern:tick > then (eval_inner env t)) ;
+;
+
+let eval_inner : Env Value -> Term -> N Value
+    = @ ? env, Term:TVar i                         -> eval_var env i
+        ? env, Term:TGlobal (n * lv)               -> global_value n (subst_lvls env lv)
+        ? env, Term:TType l                        -> pure (Value:VType (Levels:subst_params l (Values:env_lvls env)))
+        ? env, Term:TPi (q * _ * a * b)            -> eval_binder Value:VPi env q a b
+        ? env, Term:TSigma (q * _ * a * b)         -> eval_binder Value:VSigma env q a b
+        ? env, Term:TLam (q * _ * b)               -> pure (Value:VLam (q * Closure:Closure (env * b)))
+        ? env, Term:TApp (f * a)                   -> eval_app env f a
+        ? env, Term:TPair (a * b)                  -> eval_pair env a b
+        ? env, Term:TFst p                         -> eval env p > bind val_fst
+        ? env, Term:TSnd p                         -> eval env p > bind val_snd
+        ? env, Term:TLit l                         -> pure (Value:VLit l)
+        ? env, Term:TData (n * lv)                 -> pure (Value:VData (n * subst_lvls env lv * []))
+        ? env, Term:TCon (n * i * lv)              -> mk_con n i (subst_lvls env lv) []
+        ? env, Term:TPrim p                        -> pure (neutral_of (Head:HPrim p))
+        ? env, Term:TCase (data * scrut * _ * bs)  -> eval env scrut > bind (@ s -> run_case data s bs env ;)
+        ? env, Term:TSplit (data * v * bs)         -> eval_split env data v bs
+        ? env, Term:TLet (_ * _ * v * b)           -> eval env v > bind (@ x -> eval (Values:env_push env x) b ;)
+        ? env, Term:TUsing (e * _)                 -> eval env e
+        ? env, Term:TMeta m                        -> meta_value m
+        ? env, Term:TStuck s                       -> Kern:fail (Str:join "" ["kernel: cannot evaluate a stuck placeholder (", s, ")"])
+    ;
+;
+
+let eval_var : Env Value -> Int -> N Value
+    = @ env, i ->
+        eval_var_of (Values:env_get env i) i
+    ;
+;
+
+let eval_var_of : Maybe Value -> Int -> N Value
+    = @ ? Maybe:Val v, _ -> pure v
+        ? Maybe:Nil, i   -> Kern:fail (append "kernel: unbound variable #" (show i))
+    ;
+;
+
+# a pi or a sigma: the domain is evaluated, the codomain waits for its argument
+let eval_binder : ((Qty * Value * Closure Value) -> Value) -> Env Value -> Qty -> Term -> Term -> N Value
+    = @ mk, env, q, a, b ->
+        eval env a > bind (@ av -> pure (mk (q * av * Closure:Closure (env * b))) ;)
+    ;
+;
+
+let eval_app : Env Value -> Term -> Term -> N Value
+    = @ env, f, a -> eval env f > bind (@ fv -> eval env a > bind (@ av -> apply fv av ;) ;) ;
+;
+
+let eval_pair : Env Value -> Term -> Term -> N Value
+    = @ env, a, b -> eval env a > bind (@ av -> eval env b > bind (@ bv -> pure (Value:VPair (av * bv)) ;) ;) ;
+;
+
+let eval_split : Env Value -> Name -> Int -> List (Int * Term) -> N Value
+    = @ env, data, v, bs ->
+        eval_split_of (Values:env_get env v) env data v bs
+    ;
+;
+
+let eval_split_of : Maybe Value -> Env Value -> Name -> Int -> List (Int * Term) -> N Value
+    = @ ? Maybe:Val s, env, data, _, bs -> run_case data s bs env
+        ? Maybe:Nil, _, _, v, _         -> Kern:fail (append "kernel: unbound split variable #" (show v))
+    ;
+;
+
+# instantiate a closure with its argument
+export inst
+let inst : Closure Value -> Value -> N Value
+    = @ c, a -> eval (Values:env_push (Values:closure_env c) a) (Values:closure_body c) ;
+;
+
+let meta_value : Int -> N Value
+    = @ m -> map (@ s -> solution_or_meta m s ;) (Kern:meta_solution m) ;
+;
+
+let solution_or_meta : Int -> Maybe Value -> Value
+    = @ ? _, Maybe:Val v -> v
+        ? m, Maybe:Nil   -> neutral_of (Head:HMeta m)
+    ;
+;
+
+# a definition with no arguments is its value; any other is a neutral global until applied
+let global_value : Name -> List Level -> N Value
+    = @ n, lv -> Kern:global_def n > bind (@ d -> global_of d n lv ;) ;
+;
+
+let global_of : Maybe GlobalDef -> Name -> List Level -> N Value
+    = @ ? Maybe:Nil, n, _ -> Kern:fail (Str:join "" ["kernel: unknown definition `", n, "`"])
+        ? Maybe:Val (GlobalDef:GlobalDef (_ * _ * body * arity * opaque * _)), n, lv ->
+            global_unfolds body arity opaque n lv
+    ;
+;
+
+let global_unfolds : Maybe Term -> Int -> Bool -> Name -> List Level -> N Value
+    = @ ? Maybe:Val b, 0, Bool:False, _, lv -> eval (Values:env_new lv) b
+        ? _, _, _, n, lv                    -> pure (neutral_of (Head:HGlobal (n * lv)))
+    ;
+;
+
+# ---- application ----
+
+export apply
+let apply : Value -> Value -> N Value
+    = @ f, a -> Kern:tick > then (force f > bind (@ fv -> apply_forced fv a ;)) ;
+;
+
+let apply_forced : Value -> Value -> N Value
+    = @ ? Value:VLam (_ * c), a              -> inst c a
+        ? Value:VNeutral (h * sp), a         -> neutral_step h (append sp [Elim:ElApp a])
+        ? Value:VCon (n * i * lv * args), a  -> mk_con n i lv (append args [a])
+        ? Value:VData (n * lv * args), a     -> pure (Value:VData (n * lv * append args [a]))
+        ? _, _                               -> Kern:fail "kernel: applying something that is not a function"
+    ;
+;
+
+export apply_spine
+let apply_spine : Value -> List (Elim Value) -> N Value
+    = @ ? f, []                  -> pure f
+        ? f, List:Cons (e * es)  -> apply_elim f e > bind (@ g -> apply_spine g es ;)
+    ;
+;
+
+let apply_elim : Value -> Elim Value -> N Value
+    = @ ? f, Elim:ElApp a -> apply f a
+        ? f, Elim:ElFst   -> val_fst f
+        ? f, Elim:ElSnd   -> val_snd f
+    ;
+;
+
+export val_fst
+let val_fst : Value -> N Value
+    = @ p -> force p > bind (@ pv -> fst_forced pv ;) ;
+;
+
+let fst_forced : Value -> N Value
+    = @ ? Value:VPair (a * _)      -> pure a
+        ? Value:VNeutral (h * sp)  -> pure (Value:VNeutral (h * append sp [Elim:ElFst]))
+        ? _                        -> Kern:fail "kernel: `fst` of something that is not a pair"
+    ;
+;
+
+export val_snd
+let val_snd : Value -> N Value
+    = @ p -> force p > bind (@ pv -> snd_forced pv ;) ;
+;
+
+let snd_forced : Value -> N Value
+    = @ ? Value:VPair (_ * b)      -> pure b
+        ? Value:VNeutral (h * sp)  -> pure (Value:VNeutral (h * append sp [Elim:ElSnd]))
+        ? _                        -> Kern:fail "kernel: `snd` of something that is not a pair"
+    ;
+;
+
+# a neutral head gained an argument: run primitives, unfold saturated definitions
+let neutral_step : Head Value -> List (Elim Value) -> N Value
+    = @ h, sp -> neutral_by h sp (head_prim h) (head_global h) ;
+;
+
+let neutral_by : Head Value -> List (Elim Value) -> Maybe Prim -> Maybe (Name * List Level) -> N Value
+    = @ ? h, sp, Maybe:Val p, _                -> prim_step h sp p
+        ? h, sp, Maybe:Nil, Maybe:Val (n * lv) -> unfold_step h sp n lv
+        ? h, sp, Maybe:Nil, Maybe:Nil          -> pure (Value:VNeutral (h * sp))
+    ;
+;
+
+# a primitive with exactly two arguments runs
+let prim_step : Head Value -> List (Elim Value) -> Prim -> N Value
+    = @ h, sp, p ->
+        two_args (spine_args sp) (len sp) h sp p
+    ;
+;
+
+let two_args : List Value -> Int -> Head Value -> List (Elim Value) -> Prim -> N Value
+    = @ ? List:Cons (a * List:Cons (b * [])), 2, _, _, p -> prim p a b
+        ? _, _, h, sp, _                                  -> pure (Value:VNeutral (h * sp))
+    ;
+;
+
+let unfold_step : Head Value -> List (Elim Value) -> Name -> List Level -> N Value
+    = @ h, sp, n, lv -> unfold_raw n lv sp > bind (@ r -> unfolded_or_neutral h sp r ;) ;
+;
+
+let unfolded_or_neutral : Head Value -> List (Elim Value) -> Maybe Value -> N Value
+    = @ ? h, sp, Maybe:Val r -> cond (keep_folded r) (pure (Value:VNeutral (h * sp))) (pure r)
+        ? h, sp, Maybe:Nil   -> pure (Value:VNeutral (h * sp))
+    ;
+;
+
+# ---- constructors ----
+
+export nat_max
+let nat_max : Int = 2147483647;
+
+export mk_con
+let mk_con : Name -> Int -> List Level -> List Value -> N Value
+    = @ n, i, lv, args -> Kern:data_decl n > bind (@ d -> mk_con_in d n i lv args ;) ;
+;
+
+let mk_con_in : Maybe DataDecl -> Name -> Int -> List Level -> List Value -> N Value
+    = @ ? Maybe:Nil, n, _, _, _ -> Kern:fail (Str:join "" ["kernel: unknown data type `", n, "`"])
+        ? Maybe:Val (DataDecl:DataDecl (_ * _ * _ * _ * cs * _)), n, i, lv, args ->
+            mk_con_checked (nth_item i cs) n i lv args
+    ;
+;
+
+let mk_con_checked : Maybe CtorDecl -> Name -> Int -> List Level -> List Value -> N Value
+    = @ ? Maybe:Nil, n, i, _, _ -> Kern:fail (Str:join "" ["kernel: data type `", n, "` has no constructor ", show i])
+        ? Maybe:Val (CtorDecl:CtorDecl (cn * _ * np * nf)), n, i, lv, args ->
+            cond (gr (len args) (add np nf))
+                (Kern:fail (Str:join "" ["kernel: constructor `", cn, "` applied to too many arguments"]))
+                (cond (eq n "Nat") (nat_constructor i lv args) (pure (Value:VCon (n * i * lv * args))))
+    ;
+;
+
+# `Nat` is a literal where it can be: zero, and a successor of a literal
+let nat_constructor : Int -> List Level -> List Value -> N Value
+    = @ i, lv, args ->
+        cond (eq i 0)
+            (pure (Values:lit_nat 0))
+            (cond (and (eq i 1) (eq (len args) 1))
+                (nat_successor lv args)
+                (pure (Value:VCon ("Nat" * i * lv * args))))
+    ;
+;
+
+let nat_successor : List Level -> List Value -> N Value
+    = @ ? lv, List:Cons (a * _) -> force a > bind (@ av -> successor_of av lv a ;)
+        ? lv, []                -> pure (Value:VCon ("Nat" * 1 * lv * []))
+    ;
+;
+
+let successor_of : Value -> List Level -> Value -> N Value
+    = @ ? Value:VLit (Lit:LNat k), _, _ ->
+            cond (gre k nat_max) (Kern:fail "kernel: natural number too large") (pure (Values:lit_nat (succ k)))
+        ? _, lv, a -> pure (Value:VCon ("Nat" * 1 * lv * [a]))
+    ;
+;
+
+export nat_succ
+let nat_succ : Value -> N Value
+    = @ v -> mk_con "Nat" 1 [] [v] ;
+;
+
+# the constructor a value is built with and its fields, if it is built with one
+export constructor_view
+let constructor_view : Value -> N (Maybe (Int * List Value))
+    = @ ? Value:VCon (n * i * _ * args) -> map (@ d -> con_fields d i args ;) (Kern:data_decl n)
+        ? Value:VLit (Lit:LNat n)       -> pure (Maybe:Val (nat_view n))
+        ? Value:VPair (a * b)           -> pure (Maybe:Val (0 * [a, b]))
+        ? _                             -> pure Maybe:Nil
+    ;
+;
+
+let nat_view : Int -> (Int * List Value)
+    = @ n -> cond (eq n 0) (0 * []) (1 * [Values:lit_nat (pred n)]) ;
+;
+
+let con_fields : Maybe DataDecl -> Int -> List Value -> Maybe (Int * List Value)
+    = @ ? Maybe:Nil, _, _                                              -> Maybe:Nil
+        ? Maybe:Val (DataDecl:DataDecl (_ * _ * _ * _ * cs * _)), i, args ->
+            Maybe:Val (i * drop (min (ctor_params (nth_item i cs)) (len args)) args)
+    ;
+;
+
+# ---- case analysis ----
+
+let find_branch : Int -> List (Int * Term) -> Maybe Term
+    = @ ? _, []                   -> Maybe:Nil
+        ? i, List:Cons (b * rest) -> cond (eq (fst b) i) (Maybe:Val (rst b)) (find_branch i rest)
+    ;
+;
+
+let find_stuck : Int -> List (StuckBranch Value) -> Maybe (Env Value * Term)
+    = @ ? _, []                   -> Maybe:Nil
+        ? i, List:Cons (b * rest) -> cond (eq (stuck_ctor b) i) (Maybe:Val (stuck_env b * stuck_body b)) (find_stuck i rest)
+    ;
+;
+
+let stuck_ctor : StuckBranch Value -> Int
+    = @ ? StuckBranch:StuckBranch (c * _ * _) -> c ;
+;
+
+let stuck_env : StuckBranch Value -> Env Value
+    = @ ? StuckBranch:StuckBranch (_ * e * _) -> e ;
+;
+
+let stuck_body : StuckBranch Value -> Term
+    = @ ? StuckBranch:StuckBranch (_ * _ * b) -> b ;
+;
+
+let push_all : Env Value -> List Value -> Env Value
+    = @ env, fields -> foldl Values:env_push env fields ;
+;
+
+export run_case
+let run_case : Name -> Value -> List (Int * Term) -> Env Value -> N Value
+    = @ data, scrut, branches, env ->
+        force scrut > bind (@ s -> dict_view s > bind (@ s2 -> case_on data s2 branches env ;) ;)
+    ;
+;
+
+let case_on : Name -> Value -> List (Int * Term) -> Env Value -> N Value
+    = @ data, s, branches, env ->
+        constructor_view s > bind (@ cv -> case_with cv data s branches env ;)
+    ;
+;
+
+let case_with : Maybe (Int * List Value) -> Name -> Value -> List (Int * Term) -> Env Value -> N Value
+    = @ ? Maybe:Val (i * fields), _, _, branches, env -> select_branch (find_branch i branches) fields env
+        ? Maybe:Nil, data, s, branches, env           -> pure (stuck_case data s branches env)
+    ;
+;
+
+let select_branch : Maybe Term -> List Value -> Env Value -> N Value
+    = @ ? Maybe:Val body, fields, env -> eval (push_all env fields) body
+        ? Maybe:Nil, _, _             -> Kern:fail "kernel: no branch for the constructor a case reduced to"
+    ;
+;
+
+let stuck_case : Name -> Value -> List (Int * Term) -> Env Value -> Value
+    = @ data, s, branches, env ->
+        Value:VNeutral (Head:HCase (StuckCase:StuckCase (data * s * map (@ b -> StuckBranch:StuckBranch (fst b * env * rst b) ;) branches)) * [])
+    ;
+;
+
+# ---- forcing ----
+
+# Look through refinements, solved metas and stuck cases that can now run. A refined variable
+# is still a variable for anything that inspects spines as written.
+export force
+let force : Value -> N Value
+    = @ v -> force_step v > bind (@ next -> forced next v ;) ;
+;
+
+let forced : Maybe (Value * List (Elim Value)) -> Value -> N Value
+    = @ ? Maybe:Nil, v               -> pure v
+        ? Maybe:Val (r * sp), _      -> apply_spine r sp > bind force
+    ;
+;
+
+# what the value turns into when it is looked through, with the spine to apply to it
+let force_step : Value -> N (Maybe (Value * List (Elim Value)))
+    = @ v -> force_neutral (neutral_view v) ;
+;
+
+let force_neutral : Maybe (Head Value * List (Elim Value)) -> N (Maybe (Value * List (Elim Value)))
+    = @ ? Maybe:Nil          -> pure Maybe:Nil
+        ? Maybe:Val (h * sp) -> force_head h sp
+    ;
+;
+
+let force_head : Head Value -> List (Elim Value) -> N (Maybe (Value * List (Elim Value)))
+    = @ h, sp ->
+        force_by h sp (head_var h) (head_meta h) (head_prim h) (head_global h) (head_case h)
+    ;
+;
+
+let force_by : Head Value -> List (Elim Value) -> Maybe Int -> Maybe Int -> Maybe Prim -> Maybe (Name * List Level) -> Maybe (StuckCase Value) -> N (Maybe (Value * List (Elim Value)))
+    = @ ? _, sp, Maybe:Val l, _, _, _, _      -> map (@ r -> with_spine r sp ;) (Kern:refinement l)
+        ? _, sp, _, Maybe:Val m, _, _, _      -> map (@ r -> with_spine r sp ;) (Kern:meta_solution m)
+        ? h, sp, _, _, Maybe:Val p, _, _      -> force_prim h sp p
+        ? _, sp, _, _, _, Maybe:Val (n * lv), _ -> force_global sp n lv
+        ? _, sp, _, _, _, _, Maybe:Val sc     -> force_stuck_case sc sp
+        ? _, _, _, _, _, _, Maybe:Nil         -> pure Maybe:Nil
+    ;
+;
+
+let with_spine : Maybe Value -> List (Elim Value) -> Maybe (Value * List (Elim Value))
+    = @ ? Maybe:Val r, sp -> Maybe:Val (r * sp)
+        ? Maybe:Nil, _    -> Maybe:Nil
+    ;
+;
+
+# a primitive whose arguments were refined can run now
+let force_prim : Head Value -> List (Elim Value) -> Prim -> N (Maybe (Value * List (Elim Value)))
+    = @ h, sp, p -> prim_args (spine_args sp) (len sp) p ;
+;
+
+let prim_args : List Value -> Int -> Prim -> N (Maybe (Value * List (Elim Value)))
+    = @ ? List:Cons (a * List:Cons (b * [])), 2, p ->
+            prim p a b > bind (@ r -> pure (prim_progress r p) ;)
+        ? _, _, _ -> pure Maybe:Nil
+    ;
+;
+
+# the result is stuck on the same primitive again: no progress
+let prim_progress : Value -> Prim -> Maybe (Value * List (Elim Value))
+    = @ r, p -> prim_progress_of (neutral_view r) r p ;
+;
+
+let prim_progress_of : Maybe (Head Value * List (Elim Value)) -> Value -> Prim -> Maybe (Value * List (Elim Value))
+    = @ ? Maybe:Val (h * sp), r, p ->
+            cond (same_prim_head (head_prim h) p (len sp)) Maybe:Nil (Maybe:Val (r * []))
+        ? Maybe:Nil, r, _ -> Maybe:Val (r * [])
+    ;
+;
+
+let same_prim_head : Maybe Prim -> Prim -> Int -> Bool
+    = @ ? Maybe:Val q, p, n -> and (eq (show_prim q) (show_prim p)) (eq n 2)
+        ? Maybe:Nil, _, _   -> Bool:False
+    ;
+;
+
+let show_prim : Prim -> String
+    = @ p -> Terms:show_prim p ;
+;
+
+# a folded definition whose arguments were refined can run now
+let force_global : List (Elim Value) -> Name -> List Level -> N (Maybe (Value * List (Elim Value)))
+    = @ sp, n, lv ->
+        Kern:has_refinements > bind (@ any ->
+            cond any (unfold_raw n lv sp > bind (@ r -> pure (kept_unfolded r) ;)) (pure Maybe:Nil) ;
+        )
+    ;
+;
+
+let kept_unfolded : Maybe Value -> Maybe (Value * List (Elim Value))
+    = @ ? Maybe:Val r -> cond (keep_folded r) Maybe:Nil (Maybe:Val (r * []))
+        ? Maybe:Nil   -> Maybe:Nil
+    ;
+;
+
+let force_stuck_case : StuckCase Value -> List (Elim Value) -> N (Maybe (Value * List (Elim Value)))
+    = @ ? StuckCase:StuckCase (_ * scrut * branches), sp ->
+            force scrut > bind (@ s -> dict_view s > bind (@ s2 -> constructor_view s2 > bind (@ cv -> stuck_branch cv branches sp ;) ;) ;)
+    ;
+;
+
+let stuck_branch : Maybe (Int * List Value) -> List (StuckBranch Value) -> List (Elim Value) -> N (Maybe (Value * List (Elim Value)))
+    = @ ? Maybe:Nil, _, _ -> pure Maybe:Nil
+        ? Maybe:Val (i * fields), branches, sp -> run_stuck (find_stuck i branches) fields sp
+    ;
+;
+
+let run_stuck : Maybe (Env Value * Term) -> List Value -> List (Elim Value) -> N (Maybe (Value * List (Elim Value)))
+    = @ ? Maybe:Nil, _, _ -> Kern:fail "kernel: no branch for the constructor a case reduced to"
+        ? Maybe:Val (e * body), fields, sp -> eval (push_all e fields) body > bind (@ r -> pure (Maybe:Val (r * sp)) ;)
+    ;
+;
+
+# ---- unfolding definitions ----
+
+let shape_tag : Value -> Int
+    = @ ? Value:VNeutral _ -> 0
+        ? Value:VPair _    -> 1
+        ? Value:VCon _     -> 2
+        ? Value:VLit _     -> 3
+        ? Value:VType _    -> 4
+        ? Value:VPi _      -> 5
+        ? Value:VSigma _   -> 6
+        ? Value:VLam _     -> 7
+        ? Value:VData _    -> 8
+    ;
+;
+
+let pair_parts : Value -> Maybe (Value * Value)
+    = @ ? Value:VPair p -> Maybe:Val p
+        ? _             -> Maybe:Nil
+    ;
+;
+
+let con_parts : Value -> Maybe (Name * Int * List Value)
+    = @ ? Value:VCon (n * i * _ * args) -> Maybe:Val (n * i * args)
+        ? _                             -> Maybe:Nil
+    ;
+;
+
+# Do two values have the same shape: both stuck, or built alike down to `depth` (and for
+# literals and universes, equal)? Stands in for "the very same value" in the guard of
+# `unfold_raw`; see the header for how it differs.
+export same_shape
+let same_shape : Value -> Value -> Int -> Bool
+    = @ p, a, d -> same_tagged (shape_tag p) (shape_tag a) p a d ;
+;
+
+let same_tagged : Int -> Int -> Value -> Value -> Int -> Bool
+    = @ tp, ta, p, a, d ->
+        cond (neq tp ta) Bool:False
+        (cond (eq tp 0) Bool:True
+        (cond (eq tp 1) (same_pair (pair_parts p) (pair_parts a) d)
+        (cond (eq tp 2) (same_con (con_parts p) (con_parts a) d)
+        (cond (eq tp 3) (same_lit p a)
+        (cond (eq tp 4) (same_type p a)
+        (cond (eq tp 5) (same_binder (pi_parts p) (pi_parts a) d)
+        (cond (eq tp 6) (same_binder (sigma_parts p) (sigma_parts a) d)
+        (cond (eq tp 7) (same_lam (lam_parts p) (lam_parts a) d)
+        (same_data (data_parts p) (data_parts a) d)))))))))
+    ;
+;
+
+let same_pair : Maybe (Value * Value) -> Maybe (Value * Value) -> Int -> Bool
+    = @ ? Maybe:Val (p1 * p2), Maybe:Val (a1 * a2), d ->
+            and (gr d 0) (and (same_shape p1 a1 (pred d)) (same_shape p2 a2 (pred d)))
+        ? _, _, _ -> Bool:False
+    ;
+;
+
+let same_con : Maybe (Name * Int * List Value) -> Maybe (Name * Int * List Value) -> Int -> Bool
+    = @ ? Maybe:Val (n1 * i1 * xs), Maybe:Val (n2 * i2 * ys), d ->
+            and (gr d 0) (and (eq n1 n2) (and (eq i1 i2) (and (eq (len xs) (len ys)) (same_all xs ys (pred d)))))
+        ? _, _, _ -> Bool:False
+    ;
+;
+
+let same_all : List Value -> List Value -> Int -> Bool
+    = @ ? [], _, _                                  -> Bool:True
+        ? _, [], _                                  -> Bool:True
+        ? List:Cons (x * xs), List:Cons (y * ys), d -> and (same_shape x y d) (same_all xs ys d)
+    ;
+;
+
+let pi_parts : Value -> Maybe (Qty * Value * Closure Value)
+    = @ ? Value:VPi p -> Maybe:Val p
+        ? _           -> Maybe:Nil
+    ;
+;
+
+let sigma_parts : Value -> Maybe (Qty * Value * Closure Value)
+    = @ ? Value:VSigma p -> Maybe:Val p
+        ? _              -> Maybe:Nil
+    ;
+;
+
+let lam_parts : Value -> Maybe (Qty * Closure Value)
+    = @ ? Value:VLam p -> Maybe:Val p
+        ? _            -> Maybe:Nil
+    ;
+;
+
+let data_parts : Value -> Maybe (Name * List Level * List Value)
+    = @ ? Value:VData p -> Maybe:Val p
+        ? _             -> Maybe:Nil
+    ;
+;
+
+let same_qty : Qty -> Qty -> Bool
+    = @ a, b -> eq (Terms:key (Term:TLam (a * "" * Term:TVar 0))) (Terms:key (Term:TLam (b * "" * Term:TVar 0))) ;
+;
+
+let same_binder : Maybe (Qty * Value * Closure Value) -> Maybe (Qty * Value * Closure Value) -> Int -> Bool
+    = @ ? Maybe:Val (q1 * a1 * c1), Maybe:Val (q2 * a2 * c2), d ->
+            and (gr d 0) (and (same_qty q1 q2) (and (same_shape a1 a2 (pred d)) (same_closure c1 c2 (pred d))))
+        ? _, _, _ -> Bool:False
+    ;
+;
+
+let same_lam : Maybe (Qty * Closure Value) -> Maybe (Qty * Closure Value) -> Int -> Bool
+    = @ ? Maybe:Val (q1 * c1), Maybe:Val (q2 * c2), d -> and (gr d 0) (and (same_qty q1 q2) (same_closure c1 c2 (pred d)))
+        ? _, _, _ -> Bool:False
+    ;
+;
+
+let same_data : Maybe (Name * List Level * List Value) -> Maybe (Name * List Level * List Value) -> Int -> Bool
+    = @ ? Maybe:Val (n1 * l1 * xs), Maybe:Val (n2 * l2 * ys), d ->
+            and (gr d 0) (and (eq n1 n2) (and (same_levels l1 l2) (and (eq (len xs) (len ys)) (same_all xs ys (pred d)))))
+        ? _, _, _ -> Bool:False
+    ;
+;
+
+let same_levels : List Level -> List Level -> Bool
+    = @ a, b -> eq (Str:join "," (map Levels:show_level a)) (Str:join "," (map Levels:show_level b)) ;
+;
+
+# the same body, the same levels and the same values in scope
+let same_closure : Closure Value -> Closure Value -> Int -> Bool
+    = @ c1, c2, d ->
+        and (eq (Terms:key (Values:closure_body c1)) (Terms:key (Values:closure_body c2)))
+        (and (same_levels (Values:env_lvls (Values:closure_env c1)) (Values:env_lvls (Values:closure_env c2)))
+        (and (eq (Values:env_len (Values:closure_env c1)) (Values:env_len (Values:closure_env c2)))
+             (same_all (Values:env_vals (Values:closure_env c1)) (Values:env_vals (Values:closure_env c2)) d)))
+    ;
+;
+
+let same_lit : Value -> Value -> Bool
+    = @ ? Value:VLit l1, Value:VLit l2 -> eq (Terms:show_lit l1) (Terms:show_lit l2)
+        ? _, _                         -> Bool:False
+    ;
+;
+
+let same_type : Value -> Value -> Bool
+    = @ ? Value:VType l1, Value:VType l2 -> Levels:same l1 l2
+        ? _, _                           -> Bool:False
+    ;
+;
+
+let def_body : GlobalDef -> Maybe Term
+    = @ ? GlobalDef:GlobalDef (_ * _ * b * _ * _ * _) -> b ;
+;
+
+let def_arity : GlobalDef -> Int
+    = @ ? GlobalDef:GlobalDef (_ * _ * _ * a * _ * _) -> a ;
+;
+
+let def_opaque : GlobalDef -> Bool
+    = @ ? GlobalDef:GlobalDef (_ * _ * _ * _ * o * _) -> o ;
+;
+
+let def_dict : GlobalDef -> Bool
+    = @ ? GlobalDef:GlobalDef (_ * _ * _ * _ * _ * d) -> d ;
+;
+
+# The unfolding of a definition applied to `spine`, when there is one: it has a body, is not
+# opaque, is applied to at least its arity, and is not a recursive call that cannot make progress.
+# Gives the body applied to the spine.
+export unfold_raw
+let unfold_raw : Name -> List Level -> List (Elim Value) -> N (Maybe Value)
+    = @ n, lv, sp -> Kern:global_def n > bind (@ d -> unfold_def d n lv sp ;) ;
+;
+
+let unfold_def : Maybe GlobalDef -> Name -> List Level -> List (Elim Value) -> N (Maybe Value)
+    = @ ? Maybe:Nil, _, _, _ -> pure Maybe:Nil
+        ? Maybe:Val d, n, lv, sp -> unfold_body (def_body d) (def_arity d) (def_opaque d) n lv sp
+    ;
+;
+
+let unfold_body : Maybe Term -> Int -> Bool -> Name -> List Level -> List (Elim Value) -> N (Maybe Value)
+    = @ ? Maybe:Nil, _, _, _, _, _ -> pure Maybe:Nil
+        ? Maybe:Val b, arity, opaque, n, lv, sp ->
+            cond (or opaque (ls (len (spine_args sp)) arity))
+                (pure Maybe:Nil)
+                (unfold_guarded b n lv sp)
+    ;
+;
+
+# A recursive call that cannot make progress: some active call of the same definition has
+# arguments that are, position by position, the same shape. Unfolding it would only run the body
+# again; keep it folded.
+let unfold_guarded : Term -> Name -> List Level -> List (Elim Value) -> N (Maybe Value)
+    = @ b, n, lv, sp ->
+        Kern:any_active (same_call n (spine_args sp)) > bind (@ looping ->
+            cond looping (pure Maybe:Nil) (run_unfold b n lv sp) ;
+        )
+    ;
+;
+
+let same_call : Name -> List Value -> Name -> List Value -> Bool
+    = @ n, args, m, prev ->
+        and (eq m n) (and (eq (len prev) (len args)) (same_all prev args 8))
+    ;
+;
+
+let run_unfold : Term -> Name -> List Level -> List (Elim Value) -> N (Maybe Value)
+    = @ b, n, lv, sp ->
+        Kern:with_active n (spine_args sp)
+            (eval (Values:env_new lv) b > bind (@ f -> apply_spine f sp ;))
+            > map (@ r -> Maybe:Val r ;)
+    ;
+;
+
+# If `v` is an instance dictionary applied to its arguments, its definition: the one place a
+# dictionary is unfolded is when a selection scrutinizes it.
+export dict_view
+let dict_view : Value -> N Value
+    = @ v -> dict_of (neutral_view v) v ;
+;
+
+let dict_of : Maybe (Head Value * List (Elim Value)) -> Value -> N Value
+    = @ ? Maybe:Nil, v          -> pure v
+        ? Maybe:Val (h * sp), v -> dict_head (head_global h) sp v
+    ;
+;
+
+let dict_head : Maybe (Name * List Level) -> List (Elim Value) -> Value -> N Value
+    = @ ? Maybe:Nil, _, v           -> pure v
+        ? Maybe:Val (n * lv), sp, v -> Kern:global_def n > bind (@ d -> dict_def d lv sp v ;)
+    ;
+;
+
+let dict_def : Maybe GlobalDef -> List Level -> List (Elim Value) -> Value -> N Value
+    = @ ? Maybe:Nil, _, _, v -> pure v
+        ? Maybe:Val d, lv, sp, v ->
+            dict_body (def_dict d) (def_body d) (ls (len (spine_args sp)) (def_arity d)) lv sp v
+    ;
+;
+
+let dict_body : Bool -> Maybe Term -> Bool -> List Level -> List (Elim Value) -> Value -> N Value
+    = @ ? Bool:True, Maybe:Val b, Bool:False, lv, sp, _ ->
+            eval (Values:env_new lv) b > bind (@ f -> apply_spine f sp > bind force ;)
+        ? _, _, _, _, _, v -> pure v
+    ;
+;
+
+# ---- primitives ----
+
+let nat_unroll : Int = 32;
+
+export NatShape
+type NatShape = ShLit Int + ShSucc Value + ShOther;
+
+let nat_shape : Value -> N NatShape
+    = @ v -> force v > bind (@ f -> pure (shape_of f) ;) ;
+;
+
+let shape_of : Value -> NatShape
+    = @ ? Value:VLit (Lit:LNat n)          -> NatShape:ShLit n
+        ? Value:VCon (n * i * _ * args)    -> con_shape n i args
+        ? _                                -> NatShape:ShOther
+    ;
+;
+
+let con_shape : Name -> Int -> List Value -> NatShape
+    = @ n, i, args ->
+        cond (and (eq n "Nat") (and (eq i 1) (eq (len args) 1))) (succ_shape args) NatShape:ShOther
+    ;
+;
+
+let succ_shape : List Value -> NatShape
+    = @ ? List:Cons (a * _) -> NatShape:ShSucc a
+        ? []                -> NatShape:ShOther
+    ;
+;
+
+# the literal a shape is, or -1
+let shape_lit : NatShape -> Int
+    = @ ? NatShape:ShLit n -> n
+        ? _                -> -1
+    ;
+;
+
+let shape_pred : NatShape -> Maybe Value
+    = @ ? NatShape:ShSucc a -> Maybe:Val a
+        ? _                 -> Maybe:Nil
+    ;
+;
+
+let lit_int : Int -> Value
+    = @ n -> Values:lit_nat n ;
+;
+
+export prim
+let prim : Prim -> Value -> Value -> N Value
+    = @ p, a, b -> Kern:tick > then (prim_dispatch p a b) ;
+;
+
+let prim_dispatch : Prim -> Value -> Value -> N Value
+    = @ ? Prim:NatAdd, a, b   -> nat_add a b
+        ? Prim:NatMul, a, b   -> nat_mul a b
+        ? Prim:NatSub, a, b   -> nat_shapes a b > bind (@ s -> pure (sub_shapes a b (fst s) (rst s)) ;)
+        ? Prim:NatDiv, a, b   -> nat_shapes a b > bind (@ s -> pure (div_shapes Prim:NatDiv a b (fst s) (rst s)) ;)
+        ? Prim:NatMod, a, b   -> nat_shapes a b > bind (@ s -> pure (div_shapes Prim:NatMod a b (fst s) (rst s)) ;)
+        ? p, a, b             -> force a > bind (@ x -> force b > bind (@ y -> pure (eq_lits p a b x y) ;) ;)
+    ;
+;
+
+let nat_shapes : Value -> Value -> N (NatShape * NatShape)
+    = @ a, b -> nat_shape a > bind (@ sa -> nat_shape b > bind (@ sb -> pure (sa * sb) ;) ;) ;
+;
+
+# `x - y`, truncated at 0
+let sub_shapes : Value -> Value -> NatShape -> NatShape -> Value
+    = @ a, b, sa, sb ->
+        cond (and (gre (shape_lit sa) 0) (gre (shape_lit sb) 0))
+            (lit_int (cond (gr (shape_lit sa) (shape_lit sb)) (sub (shape_lit sa) (shape_lit sb)) 0))
+            (cond (eq (shape_lit sb) 0) a (stuck_prim Prim:NatSub a b))
+    ;
+;
+
+# total: x / 0 = 0 and x % 0 = x
+let div_shapes : Prim -> Value -> Value -> NatShape -> NatShape -> Value
+    = @ p, a, b, sa, sb ->
+        cond (and (gre (shape_lit sa) 0) (gre (shape_lit sb) 0))
+            (lit_int (divmod_lits p (shape_lit sa) (shape_lit sb)))
+            (stuck_prim p a b)
+    ;
+;
+
+let divmod_lits : Prim -> Int -> Int -> Int
+    = @ p, x, y ->
+        cond (eq (Terms:show_prim p) "NatDiv")
+            (cond (eq y 0) 0 (div x y))
+            (cond (eq y 0) x (mod x y))
+    ;
+;
+
+# `IntEq`, `FloatEq`, `CharEq` on literals; stuck on anything else
+let eq_lits : Prim -> Value -> Value -> Value -> Value -> Value
+    = @ p, a, b, x, y -> lits_equal p (lit_of x) (lit_of y) a b ;
+;
+
+let lit_of : Value -> Maybe Lit
+    = @ ? Value:VLit l -> Maybe:Val l
+        ? _            -> Maybe:Nil
+    ;
+;
+
+let lits_equal : Prim -> Maybe Lit -> Maybe Lit -> Value -> Value -> Value
+    = @ ? Prim:IntEq, Maybe:Val (Lit:LInt i), Maybe:Val (Lit:LInt j), _, _       -> bool_value (eq i j)
+        ? Prim:FloatEq, Maybe:Val (Lit:LFloat i), Maybe:Val (Lit:LFloat j), _, _ -> bool_value (eq i j)
+        ? Prim:CharEq, Maybe:Val (Lit:LChar i), Maybe:Val (Lit:LChar j), _, _    -> bool_value (eq i j)
+        ? p, _, _, a, b                                                          -> stuck_prim p a b
+    ;
+;
+
+let checked_add : Int -> Int -> N Int
+    = @ x, y ->
+        cond (gr x (sub nat_max y)) (Kern:fail "kernel: natural number too large") (pure (add x y))
+    ;
+;
+
+let checked_mul : Int -> Int -> N Int
+    = @ x, y ->
+        cond (and (neq x 0) (gr y (div nat_max x))) (Kern:fail "kernel: natural number too large") (pure (mul x y))
+    ;
+;
+
+export nat_add
+let nat_add : Value -> Value -> N Value
+    = @ a, b -> nat_shapes a b > bind (@ s -> add_shapes a b (fst s) (rst s) ;) ;
+;
+
+let add_shapes : Value -> Value -> NatShape -> NatShape -> N Value
+    = @ a, b, sa, sb ->
+        cond (and (gre (shape_lit sa) 0) (gre (shape_lit sb) 0))
+            (checked_add (shape_lit sa) (shape_lit sb) > bind (@ n -> pure (lit_int n) ;))
+            (cond (eq (shape_lit sa) 0) (pure b)
+            (cond (eq (shape_lit sb) 0) (pure a)
+            (cond (and (gre (shape_lit sa) 0) (lse (shape_lit sa) nat_unroll))
+                (nat_add (lit_int (pred (shape_lit sa))) b > bind nat_succ)
+                (add_succ a b sa))))
+    ;
+;
+
+let add_succ : Value -> Value -> NatShape -> N Value
+    = @ ? a, b, NatShape:ShSucc a1 -> nat_add a1 b > bind nat_succ
+        ? a, b, _                  -> pure (stuck_prim Prim:NatAdd a b)
+    ;
+;
+
+export nat_mul
+let nat_mul : Value -> Value -> N Value
+    = @ a, b -> nat_shapes a b > bind (@ s -> mul_shapes a b (fst s) (rst s) ;) ;
+;
+
+let mul_shapes : Value -> Value -> NatShape -> NatShape -> N Value
+    = @ a, b, sa, sb ->
+        cond (and (gre (shape_lit sa) 0) (gre (shape_lit sb) 0))
+            (checked_mul (shape_lit sa) (shape_lit sb) > bind (@ n -> pure (lit_int n) ;))
+            (cond (eq (shape_lit sa) 0) (pure a)
+            (cond (eq (shape_lit sb) 0) (pure b)
+            (cond (eq (shape_lit sa) 1) (pure b)
+            (cond (eq (shape_lit sb) 1) (pure a)
+            (cond (and (gre (shape_lit sa) 0) (lse (shape_lit sa) nat_unroll))
+                (nat_mul (lit_int (pred (shape_lit sa))) b > bind (@ r -> nat_add b r ;))
+                (mul_succ a b sa))))))
+    ;
+;
+
+let mul_succ : Value -> Value -> NatShape -> N Value
+    = @ ? a, b, NatShape:ShSucc a1 -> nat_mul a1 b > bind (@ r -> nat_add b r ;)
+        ? a, b, _                  -> pure (stuck_prim Prim:NatMul a b)
+    ;
+;
+
+# ---- quoting ----
+
+# `v` as a term, under `depth` bound variables
+export quote
+let quote : Int -> Value -> N Term
+    = @ depth, v -> Kern:tick > then (force v > bind (@ fv -> quote_forced depth fv ;)) ;
+;
+
+let quote_forced : Int -> Value -> N Term
+    = @ ? _, Value:VType l                  -> pure (Term:TType l)
+        ? d, Value:VPi (q * a * c)          -> quote_binder (@ q2, qa, qb -> Term:TPi (q2 * "x" * qa * qb) ;) d q a c
+        ? d, Value:VSigma (q * a * c)       -> quote_binder (@ q2, qa, qb -> Term:TSigma (q2 * "x" * qa * qb) ;) d q a c
+        ? d, Value:VLam (q * c)             -> quote_lam d q c
+        ? d, Value:VPair (a * b)            -> quote d a > bind (@ qa -> quote d b > bind (@ qb -> pure (Term:TPair (qa * qb)) ;) ;)
+        ? _, Value:VLit l                   -> pure (Term:TLit l)
+        ? d, Value:VData (n * lv * args)    -> quote_args d (Term:TData (n * lv)) args
+        ? d, Value:VCon (n * i * lv * args) -> quote_args d (Term:TCon (n * i * lv)) args
+        ? d, Value:VNeutral (h * sp)        -> quote_head d h > bind (@ t -> quote_spine d t sp ;)
+    ;
+;
+
+let quote_binder : (Qty -> Term -> Term -> Term) -> Int -> Qty -> Value -> Closure Value -> N Term
+    = @ mk, d, q, a, c ->
+        quote d a > bind (@ qa -> inst c (Values:var d) > bind (@ body -> quote (succ d) body > bind (@ qb -> pure (mk q qa qb) ;) ;) ;)
+    ;
+;
+
+let quote_lam : Int -> Qty -> Closure Value -> N Term
+    = @ d, q, c ->
+        inst c (Values:var d) > bind (@ body -> quote (succ d) body > bind (@ qb -> pure (Term:TLam (q * "x" * qb)) ;) ;)
+    ;
+;
+
+let quote_args : Int -> Term -> List Value -> N Term
+    = @ ? _, t, []                  -> pure t
+        ? d, t, List:Cons (a * as)  -> quote d a > bind (@ qa -> quote_args d (Term:TApp (t * qa)) as ;)
+    ;
+;
+
+let quote_spine : Int -> Term -> List (Elim Value) -> N Term
+    = @ ? _, t, []                  -> pure t
+        ? d, t, List:Cons (e * es)  -> quote_elim d t e > bind (@ t2 -> quote_spine d t2 es ;)
+    ;
+;
+
+let quote_elim : Int -> Term -> Elim Value -> N Term
+    = @ ? d, t, Elim:ElApp a -> quote d a > bind (@ qa -> pure (Term:TApp (t * qa)) ;)
+        ? _, t, Elim:ElFst   -> pure (Term:TFst t)
+        ? _, t, Elim:ElSnd   -> pure (Term:TSnd t)
+    ;
+;
+
+let quote_head : Int -> Head Value -> N Term
+    = @ ? d, Head:HVar l          -> quote_var d l
+        ? _, Head:HGlobal (n * lv) -> pure (Term:TGlobal (n * lv))
+        ? _, Head:HMeta m          -> pure (Term:TMeta m)
+        ? _, Head:HPrim p          -> pure (Term:TPrim p)
+        ? _, Head:HPat _           -> pure (Term:TStuck "pattern variable")
+        ? d, Head:HCase sc         -> quote_case d sc
+    ;
+;
+
+let quote_var : Int -> Int -> N Term
+    = @ d, l ->
+        cond (ls (sub d (succ l)) 0)
+            (Kern:fail "kernel: a variable escaped its scope while quoting")
+            (pure (Term:TVar (sub d (succ l))))
+    ;
+;
+
+# a case that is stuck on a variable is a `Split` on it; on anything else it cannot be written
+let quote_case : Int -> StuckCase Value -> N Term
+    = @ ? d, StuckCase:StuckCase (data * scrut * branches) ->
+            force scrut > bind (@ s -> quote_case_on d data branches (bare_var s) ;)
+    ;
+;
+
+let bare_var : Value -> Maybe Int
+    = @ ? Value:VNeutral (Head:HVar l * []) -> Maybe:Val l
+        ? _                                 -> Maybe:Nil
+    ;
+;
+
+let quote_case_on : Int -> Name -> List (StuckBranch Value) -> Maybe Int -> N Term
+    = @ ? _, _, _, Maybe:Nil -> pure (Term:TStuck "match on a non-variable")
+        ? d, data, branches, Maybe:Val l ->
+            cond (ls (sub d (succ l)) 0)
+                (pure (Term:TStuck "match on a non-variable"))
+                (mapm (quote_branch d data) branches > bind (@ bs -> pure (Term:TSplit (data * sub d (succ l) * bs)) ;))
+    ;
+;
+
+let quote_branch : Int -> Name -> StuckBranch Value -> N (Int * Term)
+    = @ d, data, b ->
+        field_count data (stuck_ctor b) > bind (@ n ->
+            eval (push_all (stuck_env b) (vars_from d n)) (stuck_body b) > bind (@ body ->
+                quote (add d n) body > bind (@ qb -> pure (stuck_ctor b * qb) ;) ;) ;)
+    ;
+;
+
+# the variables at levels `d`, `d + 1`, .. (`n` of them)
+let vars_from : Int -> Int -> List Value
+    = @ d, n -> cond (eq n 0) [] (List:Cons (Values:var d * vars_from (succ d) (pred n))) ;
+;
+
+# a printable form of a value (for error messages), with the names of the variables in scope
+export show_value
+let show_value : Int -> Value -> List Name -> N String
+    = @ depth, v, names ->
+        Kern:catch (quote depth v) > bind (@ r -> pure (shown_quote r depth names) ;)
+    ;
+;
+
+let shown_quote : Either String Term -> Int -> List Name -> String
+    = @ ? Either:Left e, _, _   -> Str:join "" ["<", e, ">"]
+        ? Either:Right t, d, ns -> Terms:show_with t (pad_names ns d)
+    ;
+;
+
+# names for the variables nobody named: `x<level>`, the innermost first
+let pad_names : List Name -> Int -> List Name
+    = @ ns, depth -> cond (gre (len ns) depth) ns (pad_names (List:Cons (append "x" (show (len ns)) * ns)) depth) ;
+;
+
+export nat_to_int
+let nat_to_int : Value -> Maybe Int
+    = @ ? Value:VLit (Lit:LNat n) -> Maybe:Val n
+        ? _                       -> Maybe:Nil
+    ;
+;

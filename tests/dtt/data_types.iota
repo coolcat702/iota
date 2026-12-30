@@ -1,0 +1,36 @@
+# Basic data type tests for built-in types: Nat, Bool, Unit, Sum
+module Main is
+
+let main : IO Unit = do
+  > # Test Nat type (Natural numbers) with constructors Zero and Succ
+  < println "Testing Nat type"         > then
+  < let z : Nat = Zero                 > then
+  < printn                             > then   # Should print 0
+  < println ""                         > then
+  
+  > # S(Zero) = 1
+  < let one : Nat = Succ z             > then
+  < printn                             > then   # Should print 1
+  < println ""                         > then
+  
+  > # S(S(Zero)) = 2
+  < let two : Nat = Succ one           > then
+  < printn                             > then   # Should print 2
+  < println ""                         > then
+  
+  
+  > # Test Bool type with constructors False and True
+  < println "Testing Bool type"        > then
+  < let false_val : Bool = False       > then
+  < let true_val : Bool = True         > then
+  < printb                             > then   # Should print False
+  < println ""                         > then
+  < printb                             > then   # Should print True
+  
+  
+  > # Test Unit type with constructor tt
+  < println "Testing Unit type"        > then
+  < let unit_val : Unit = tt           > then
+  < printu                             > then   # Should print ()
+  
+end

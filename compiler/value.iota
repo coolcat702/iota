@@ -1,0 +1,129 @@
+module Values |=
+
+# Values of normalization by evaluation (the types at the top of `src/dtt/nbe.rs`): what a term
+# evaluates to. Variables in values are de Bruijn *levels*, counted from the outermost binder; in
+# terms they are indices.
+#
+# `Value`, `Closure`, `Env`, `Head`, `Elim` and `StuckCase` refer to each other, and Iota has no
+# mutually recursive types, so all but `Value` are defined over a parameter `v`, the type of
+# values, and `Value` instantiates them at itself (`Closure Value`), as `Ty e` is in ast.iota.
+#
+# Differences from the Rust module:
+#
+#   - An environment is a list with the newest binding first (`Var i` is the `i`th), where the
+#     Rust one is an `im::Vector` indexed from the back.
+#   - There is no `Rc`, so no pointer equality (see `same_shape` in nbe.iota).
+#   - A neutral value's spine, constructor arguments and level lists are lists, in order.
+
+import level.iota
+import term.iota
+
+# the values of the variables in scope (newest first), and the levels the level parameters of
+# the current definition stand for
+export Env
+type Env v = Env (List v * List Level);
+
+# an environment and a term that has one more variable free than the environment has
+export Closure
+type Closure v = Closure (Env v * Term);
+
+# a branch of a stuck case: the constructor, and the environment and body it was met with
+export StuckBranch
+type StuckBranch v = StuckBranch (Int * Env v * Term);
+
+# a case analysis that is stuck on its scrutinee: the data type ("" for a sigma), the scrutinee
+# and the branches
+export StuckCase
+type StuckCase v = StuckCase (Name * v * List (StuckBranch v));
+
+export Head
+type Head v
+    = HVar Int
+    + HGlobal (Name * List Level)
+    + HMeta Int
+    + HPrim Prim
+    # a pattern variable of a hint
+    + HPat Int
+    + HCase (StuckCase v)
+;
+
+export Elim
+type Elim v = ElApp v + ElFst + ElSnd;
+
+export Value
+type Value
+    = VType Level
+    + VPi (Qty * Value * Closure Value)
+    + VSigma (Qty * Value * Closure Value)
+    + VLam (Qty * Closure Value)
+    + VPair (Value * Value)
+    + VLit Lit
+    # a (possibly partially applied) data type
+    + VData (Name * List Level * List Value)
+    # a (possibly partially applied) constructor: parameters, then fields
+    + VCon (Name * Int * List Level * List Value)
+    + VNeutral (Head Value * List (Elim Value))
+;
+
+# ---- environments ----
+
+export env_new
+let env_new v : List Level -> Env v
+    = @ lvls -> Env:Env ([] * lvls) ;
+;
+
+export env_push
+let env_push v : Env v -> v -> Env v
+    = @ ? Env:Env (vals * lvls), x -> Env:Env (List:Cons (x * vals) * lvls) ;
+;
+
+export env_vals
+let env_vals v : Env v -> List v
+    = @ ? Env:Env (vals * _) -> vals ;
+;
+
+export env_lvls
+let env_lvls v : Env v -> List Level
+    = @ ? Env:Env (_ * lvls) -> lvls ;
+;
+
+# how many variables the environment binds
+export env_len
+let env_len v : Env v -> Int
+    = @ e -> len (env_vals e) ;
+;
+
+# the value of the variable with de Bruijn index `i`
+export env_get
+let env_get v : Env v -> Int -> Maybe v
+    = @ e, i -> nth_of i (env_vals e) ;
+;
+
+let nth_of a : Int -> List a -> Maybe a
+    = @ ? _, []                  -> Maybe:Nil
+        ? i, List:Cons (x * xs)  -> cond (eq i 0) (Maybe:Val x) (nth_of (pred i) xs)
+    ;
+;
+
+export closure_env
+let closure_env v : Closure v -> Env v
+    = @ ? Closure:Closure (e * _) -> e ;
+;
+
+export closure_body
+let closure_body v : Closure v -> Term
+    = @ ? Closure:Closure (_ * b) -> b ;
+;
+
+# ---- building values ----
+
+# the variable with de Bruijn level `l`
+export var
+let var : Int -> Value
+    = @ l -> Value:VNeutral (Head:HVar l * []) ;
+;
+
+export lit_nat
+let lit_nat : Int -> Value
+    = @ n -> Value:VLit (Lit:LNat n) ;
+;

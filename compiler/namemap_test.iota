@@ -1,0 +1,90 @@
+# out: 9967
+# out: 9967
+# out: Val 1
+# out: Val 3
+# out: Val 4
+# out: Nil
+# out: Nil
+# out: Val 30
+# out: Val 4
+# out: 5
+# out: Nil
+# out: Val 4
+# out: False
+# out: 5
+# out: alpha beta em gamma syaa
+# out: Val 1
+module Main |=
+
+# Tests for compiler/namemap.iota. "em" and "syaa" have the same hash, so they share a bucket.
+
+import namemap.iota
+import std/str.iota
+
+let sorted : List String -> List String
+    = @ ns -> foldr insert_name [] ns ;
+;
+
+let insert_name : String -> List String -> List String
+    = @ ? n, []                    -> [n]
+        ? n, List:Cons (x * rest)  -> cond (ls_str n x) (List:Cons (n * List:Cons (x * rest))) (List:Cons (x * insert_name n rest))
+    ;
+;
+
+# `a < b` on strings by their characters
+let ls_str : String -> String -> Bool
+    = @ ? [], []                          -> Bool:False
+        ? [], _                           -> Bool:True
+        ? _, []                           -> Bool:False
+        ? List:Cons (a * as), List:Cons (b * bs) -> cond (eq a b) (ls_str as bs) (ls (ord a) (ord b))
+    ;
+;
+
+let m1 : NameMap Int
+    = Names:from_list [("alpha" * 1), ("beta" * 2), ("em" * 3), ("syaa" * 4), ("gamma" * 5)]
+;
+
+let hashes : List String
+    = [ show (Names:hash "em")
+      , show (Names:hash "syaa")
+      , show (Names:get "alpha" m1)
+      , show (Names:get "em" m1)
+      , show (Names:get "syaa" m1)
+      , show (Names:get "delta" m1)
+      , show (Names:get "" m1)
+      ]
+;
+
+# insert replaces, and does not disturb the name it shares a bucket with
+let inserts : List String
+    = [ show (Names:get "em" (Names:insert "em" 30 m1))
+      , show (Names:get "syaa" (Names:insert "em" 30 m1))
+      , show (len (Names:to_list (Names:insert "em" 30 m1)))
+      ]
+;
+
+let removes : List String
+    = [ show (Names:get "em" (Names:remove "em" m1))
+      , show (Names:get "syaa" (Names:remove "em" m1))
+      , show (Names:member "beta" (Names:remove "beta" m1))
+      , show (len (Names:to_list (Names:remove "nothing" m1)))
+      ]
+;
+
+let others : List String
+    = [ Str:join " " (sorted (Names:keys m1))
+      # an old map is unchanged by an update
+      , show (Names:get "alpha" m1)
+      ]
+;
+
+let print_all : List String -> IO Unit
+    = @ ? []                  -> return unit
+        ? List:Cons (l * ls)  -> println l > then (print_all ls)
+    ;
+;
+
+let main : IO Unit
+    = print_all hashes > then (print_all inserts) > then (print_all removes) > then (print_all others)
+    ;
+;

@@ -1,7 +1,6 @@
 module Main |=
 
-let main
-    : IO Unit
+let main : IO Unit
     = println "Say something:" > then
     < getln > bind @line ->
         println < concat "You said: " line;

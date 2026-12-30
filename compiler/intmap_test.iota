@@ -1,0 +1,120 @@
+# out: Val 30
+# out: Nil
+# out: Val 31
+# out: 0=1 1=2 2=3 1073741823=5 1073741824=4
+# out: Val 4
+# out: True
+# out: False
+# out: False
+# out: True
+# out: 0=0 32=2 48=3
+# out: Val 10
+# out: Nil
+# out: [9]
+# out: disagreements during the run: 0
+# out: entries: 73 (model 73)
+# out: same entries at the end: yes
+module Main |=
+
+# Tests for compiler/intmap.iota: hand-picked cases, and a long run of pseudo-random inserts,
+# removals and lookups checked against a plain association list.
+
+import intmap.iota
+import std/str.iota
+
+let model_get : Int -> List (Int * Int) -> Maybe Int
+    = @ ? _, []                  -> Maybe:Nil
+        ? k, List:Cons (p * ps)  -> cond (eq k (fst p)) (Maybe:Val (rst p)) (model_get k ps)
+    ;
+;
+
+let model_remove : Int -> List (Int * Int) -> List (Int * Int)
+    = @ k, m -> filter (@ p -> neq (fst p) k ;) m ;
+;
+
+let model_insert : Int -> Int -> List (Int * Int) -> List (Int * Int)
+    = @ k, v, m -> List:Cons ((k * v) * model_remove k m) ;
+;
+
+let same_maybe : Maybe Int -> Maybe Int -> Bool
+    = @ ? Maybe:Nil, Maybe:Nil      -> Bool:True
+        ? Maybe:Val a, Maybe:Val b  -> eq a b
+        ? _, _                      -> Bool:False
+    ;
+;
+
+# the entries ordered by key
+let sorted : List (Int * Int) -> List (Int * Int)
+    = @ es -> foldr insert_sorted [] es ;
+;
+
+let insert_sorted : (Int * Int) -> List (Int * Int) -> List (Int * Int)
+    = @ ? e, []                   -> [e]
+        ? e, List:Cons (x * rest) -> cond (ls (fst e) (fst x)) (List:Cons (e * List:Cons (x * rest))) (List:Cons (x * insert_sorted e rest))
+    ;
+;
+
+let show_entries : List (Int * Int) -> String
+    = @ es -> Str:join " " (map (@ p -> Str:join "" [show (fst p), "=", show (rst p)] ;) es) ;
+;
+
+let lcg : Int -> Int
+    = @ x -> mod (add (mul x 75) 74) 65537 ;
+;
+
+# `steps` random operations on keys 0..149; the number of times the map disagreed with the model
+let random_run : Int -> Int -> IntMap Int -> List (Int * Int) -> Int -> (IntMap Int * List (Int * Int) * Int)
+    = @ ? 0, _, t, m, bad -> (t * m * bad)
+        ? steps, seed, t, m, bad -> random_step steps (lcg seed) (lcg (lcg seed)) t m bad
+    ;
+;
+
+let random_step : Int -> Int -> Int -> IntMap Int -> List (Int * Int) -> Int -> (IntMap Int * List (Int * Int) * Int)
+    = @ steps, r1, r2, t, m, bad ->
+        cond (eq (mod r2 3) 0)
+            (random_run (sub steps 1) r2 (IntMap:insert (mod r1 150) steps t) (model_insert (mod r1 150) steps m) bad)
+            (cond (eq (mod r2 3) 1)
+                (random_run (sub steps 1) r2 (IntMap:remove (mod r1 150) t) (model_remove (mod r1 150) m) bad)
+                (random_run (sub steps 1) r2 t m
+                    (cond (same_maybe (IntMap:get (mod r1 150) t) (model_get (mod r1 150) m)) bad (succ bad))))
+    ;
+;
+
+let summary : (IntMap Int * List (Int * Int) * Int) -> List String
+    = @ ? (t * m * bad) ->
+        [ Str:join "" ["disagreements during the run: ", show bad]
+        , Str:join "" ["entries: ", show (len (IntMap:to_list t)), " (model ", show (len m), ")"]
+        , Str:join "" ["same entries at the end: ", cond (eq (show_entries (sorted (IntMap:to_list t))) (show_entries (sorted m))) "yes" "no"]
+        ]
+    ;
+;
+
+let basics : List String
+    = [ show (IntMap:get 3 (IntMap:insert 3 30 IntMap:empty))
+      , show (IntMap:get 4 (IntMap:insert 3 30 IntMap:empty))
+      , show (IntMap:get 3 (IntMap:insert 3 31 (IntMap:insert 3 30 IntMap:empty)))
+      , show_entries (sorted (IntMap:to_list (IntMap:from_list [(0 * 1), (1 * 2), (2 * 3), (1073741824 * 4), (1073741823 * 5)])))
+      , show (IntMap:get 1073741824 (IntMap:from_list [(0 * 1), (1073741824 * 4)]))
+      , show (IntMap:is_empty (IntMap:remove 7 (IntMap:insert 7 1 IntMap:empty)))
+      , show (IntMap:is_empty (IntMap:insert 7 1 IntMap:empty))
+      , show (IntMap:member 5 (IntMap:remove 5 (IntMap:from_list [(5 * 1), (6 * 2)])))
+      , show (IntMap:member 6 (IntMap:remove 5 (IntMap:from_list [(5 * 1), (6 * 2)])))
+      # keys that agree in their low bits go down the same branches
+      , show_entries (sorted (IntMap:to_list (IntMap:remove 16 (IntMap:from_list [(0 * 0), (16 * 1), (32 * 2), (48 * 3)]))))
+      # an old map is not changed by an update
+      , show (IntMap:get 1 (IntMap:from_list [(1 * 10)]))
+      , show (IntMap:get 1 (IntMap:remove 1 (IntMap:from_list [(1 * 10)])))
+      , show (IntMap:keys (IntMap:singleton 9 0))
+      ]
+;
+
+let print_all : List String -> IO Unit
+    = @ ? []                  -> return unit
+        ? List:Cons (l * ls)  -> println l > then (print_all ls)
+    ;
+;
+
+let main : IO Unit
+    = print_all basics > then (print_all (summary (random_run 3000 7 IntMap:empty [] 0)))
+    ;
+;

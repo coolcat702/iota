@@ -1,0 +1,147 @@
+# out: ?0 = 1; ?1 = 2
+# out: ?0 = u0; ?1 = u1
+# out: ?0 = u0
+# out: (none)
+# out: error
+# out: error
+# out: yes
+# out: no
+# out: yes
+# out: no
+# out: yes
+# out: no
+# out: yes
+# out: ?0 = 3; ?1 = 4; ?2 = 4
+# out: ?0 = 2; ?1 = 2
+# out: ?1 = ?0
+# out: error
+# out: ?0 = 0
+# out: error
+# out: 0
+# out: 3
+# out: u0
+# out: max(2, u1+2)
+# out: max(1, ?4+1)
+# out: max(2, u0+1, ?1)
+# out: max(u1, ?2)
+# out: max(3, u0+3)
+# out: max(6, ?0+1)
+# out: max(2, u7)
+# out: 4
+# out: max(4, ?1+1)
+# out: ?0 = 2; ?1 = 2
+# out: ?2 = ?1; ?3 = ?1
+# out: ?0 = 0; ?1 = 0
+# out: ?0 = u0; ?1 = u0
+module Main |=
+
+# Tests for compiler/level.iota. The cases of `level.rs` and of the level section of
+# `src/dtt/tests.rs` are ported one for one (the Rust test is named in a comment); the last
+# group is for what those do not isolate: printing, substitution, merging of variables.
+
+import level.iota
+import std/str.iota
+import intmap.iota
+
+let le : Level -> Level -> LevelConstraint
+    = @ lhs, rhs -> LevelConstraint:LevelConstraint (lhs * rhs * "") ;
+;
+
+let insert_entry : (Int * Level) -> List (Int * Level) -> List (Int * Level)
+    = @ ? e, []                     -> [e]
+        ? e, List:Cons (x * rest)   -> cond (ls (fst e) (fst x)) (List:Cons (e * List:Cons (x * rest))) (List:Cons (x * insert_entry e rest))
+    ;
+;
+
+let entries : Sol -> List (Int * Level)
+    = @ sol -> foldr insert_entry [] (IntMap:to_list sol) ;
+;
+
+let show_entry : (Int * Level) -> String
+    = @ e -> Str:join "" ["?", show (fst e), " = ", Levels:show_level (rst e)] ;
+;
+
+# the solutions in the order of their variables, or `error`
+let show_sol : Either String Sol -> String
+    = @ ? Either:Left _    -> "error"
+        ? Either:Right sol -> cond (is_empty (entries sol)) "(none)" (Str:join "; " (map show_entry (entries sol)))
+    ;
+;
+
+let yes_no : Bool -> String
+    = @ b -> cond b "yes" "no" ;
+;
+
+let u : Level = Levels:param 0;
+let w : Level = Levels:param 1;
+
+let lines : List String
+    = [ # level_solver_least_solution (solve)
+        show_sol (Levels:solve [le (Levels:konst 1) (Levels:meta 0), le (Levels:plus (Levels:meta 0) 1) (Levels:meta 1)])
+      # level_constraint_raises_the_variable_on_the_right
+      , show_sol (Levels:solve [le u (Levels:meta 0), le w (Levels:meta 1)])
+      # level_join_on_the_right_raises_one_variable
+      , show_sol (Levels:solve [le u (Levels:lmax (Levels:meta 0) (Levels:meta 1))])
+      # level_upper_bound_on_an_unconstrained_variable_is_zero
+      , show_sol (Levels:solve [le (Levels:meta 0) (Levels:konst 3)])
+      , show_sol (Levels:solve [le (Levels:konst 5) (Levels:meta 0), le (Levels:meta 0) (Levels:konst 3)])
+      # level_cycles_are_errors
+      , show_sol (Levels:solve [le (Levels:plus (Levels:meta 0) 1) (Levels:meta 0)])
+      # levels_compare_by_normal_form
+      , yes_no (Levels:leq_rigid u (Levels:plus u 1))
+      , yes_no (Levels:leq_rigid (Levels:plus u 1) u)
+      , yes_no (Levels:leq_rigid u (Levels:lmax u w))
+      , yes_no (Levels:leq_rigid (Levels:lmax u w) u)
+      , yes_no (Levels:leq_rigid (Levels:konst 2) (Levels:plus u 2))
+      , yes_no (Levels:leq_rigid u (Levels:konst 5))
+      , yes_no (and (Levels:leq_rigid (Levels:lmax u u) u) (Levels:leq_rigid u (Levels:lmax u u)))
+      # level.rs: a_chain_of_solutions_reads_as_the_last_one (solve_open)
+      , show_sol (Levels:solve_open [le (Levels:konst 3) (Levels:meta 0), le (Levels:plus (Levels:meta 0) 1) (Levels:meta 1), le (Levels:meta 1) (Levels:meta 2)])
+      # a_later_solution_reaches_the_ones_that_mention_it
+      , show_sol (Levels:solve_open [le (Levels:meta 0) (Levels:meta 1), le (Levels:konst 2) (Levels:meta 0)])
+      # a_free_variable_stays_a_variable
+      , show_sol (Levels:solve_open [le (Levels:meta 0) (Levels:meta 1)])
+      # a_level_below_itself_has_no_solution
+      , show_sol (Levels:solve_open [le (Levels:plus (Levels:meta 0) 1) (Levels:meta 0)])
+      # a_fixed_bound_forces_zero
+      , show_sol (Levels:solve_open [le (Levels:meta 0) (Levels:konst 0)])
+      , show_sol (Levels:solve_open [le (Levels:konst 1) (Levels:konst 0)])
+      ]
+;
+
+let more : List String
+    = [ # printing
+        Levels:show_level Levels:zero
+      , Levels:show_level (Levels:konst 3)
+      , Levels:show_level u
+      , Levels:show_level (Levels:plus w 2)
+      , Levels:show_level (Levels:plus (Levels:meta 4) 1)
+      , Levels:show_level (Levels:lmax (Levels:konst 2) (Levels:lmax (Levels:meta 1) (Levels:plus u 1)))
+      , Levels:show_level (Levels:lmax (Levels:meta 2) w)
+      # the join keeps the larger offset of a variable, and sorts parameters before variables
+      , Levels:show_level (Levels:lmax (Levels:plus u 3) (Levels:plus u 1))
+      # substitution
+      , Levels:show_level (Levels:subst_params (Levels:plus (Levels:lmax u w) 1) [Levels:konst 5, Levels:meta 0])
+      , Levels:show_level (Levels:subst_params (Levels:lmax u (Levels:param 7)) [Levels:konst 2])
+      , Levels:show_level (Levels:subst_metas (Levels:lmax (Levels:meta 0) (Levels:plus (Levels:meta 1) 1)) (IntMap:from_list [(0 * Levels:konst 4)]))
+      , Levels:show_level (Levels:subst_solved (Levels:lmax (Levels:meta 0) (Levels:plus (Levels:meta 1) 1)) (IntMap:from_list [(0 * Levels:konst 4)]))
+      # equal variables are merged: ?0 <= ?1 and ?1 <= ?0 make them one
+      , show_sol (Levels:solve_open [le (Levels:meta 0) (Levels:meta 1), le (Levels:meta 1) (Levels:meta 0), le (Levels:konst 2) (Levels:meta 0)])
+      , show_sol (Levels:solve_open [le (Levels:meta 3) (Levels:meta 1), le (Levels:meta 1) (Levels:meta 3), le (Levels:meta 1) (Levels:meta 2), le (Levels:meta 2) (Levels:meta 1)])
+      # a variable below a bounded one is fixed to 0
+      , show_sol (Levels:solve_open [le (Levels:lmax (Levels:meta 0) (Levels:meta 1)) (Levels:konst 2)])
+      # a parameter is a lower bound
+      , show_sol (Levels:solve_open [le u (Levels:meta 0), le (Levels:meta 0) (Levels:meta 1)])
+      ]
+;
+
+let print_all : List String -> IO Unit
+    = @ ? []                  -> return unit
+        ? List:Cons (l * ls)  -> println l > then (print_all ls)
+    ;
+;
+
+let main : IO Unit
+    = print_all lines > then (print_all more)
+    ;
+;

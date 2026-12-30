@@ -361,7 +361,7 @@ let p_type_param : P Constraint
 ;
 
 let bare_param : P Constraint
-    = @st -> mapp (@v -> Constraint:Constraint (v * [] * Quantity:Omega * Maybe:Nil);) ident st;
+    = @st -> mapp (@v -> Constraint (v * [] * Quantity:Omega * Maybe:Nil);) ident st;
 ;
 
 let binder : P Constraint
@@ -380,7 +380,7 @@ let binder_rest : String -> Quantity -> P Constraint
     = @v, q, st ->
         cond (is_next Token:Colon st)
             (binder_annotation v q (skip st))
-            (go (eat Token:RParen > thenp (pure_p (Constraint:Constraint (v * [] * q * Maybe:Nil)))) st)
+            (go (eat Token:RParen > thenp (pure_p (Constraint (v * [] * q * Maybe:Nil)))) st)
     ;
 ;
 
@@ -388,9 +388,9 @@ let binder_annotation : String -> Quantity -> P Constraint
     = @v, q, st ->
         cond (class_list_ahead st)
             (go (class_names > bindp (@names -> eat Token:RParen
-                  > thenp (pure_p (Constraint:Constraint (v * names * q * Maybe:Nil)));)) st)
+                  > thenp (pure_p (Constraint (v * names * q * Maybe:Nil)));)) st)
             (go (p_kind > bindp (@k -> eat Token:RParen
-                  > thenp (pure_p (Constraint:Constraint (v * [] * q * Maybe:Val k)));)) st)
+                  > thenp (pure_p (Constraint (v * [] * q * Maybe:Val k)));)) st)
     ;
 ;
 
@@ -430,7 +430,7 @@ let implicit_named : Quantity -> P Constraint
         go (ident
           > bindp (@x -> eat Token:Colon > thenp p_kind
           > bindp (@k -> eat Token:RBracket > thenp (eat Token:Arrow)
-          > thenp (pure_p (Constraint:Constraint (x * [] * q * Maybe:Val k))) ;) ;) )
+          > thenp (pure_p (Constraint (x * [] * q * Maybe:Val k))) ;) ;) )
         st
     ;
 ;
@@ -1353,7 +1353,7 @@ let binding_tail : Bool -> Bool -> (String * Span) -> (Typ * List Constraint) ->
 
 let mk_binding : (String * Span) -> (Typ * List Constraint) -> Maybe Expr -> List Binding -> Binding
     = @ns, tc, value, ws ->
-        Binding:Binding (pfst ns * psnd ns * psnd tc * pfst tc * value * ws * Maybe:Nil);
+        Binding (pfst ns * psnd ns * psnd tc * pfst tc * value * ws * Maybe:Nil);
 ;
 
 let pfst a b : (a * b) -> a
@@ -1420,18 +1420,18 @@ let ends_in_type : List Spanned -> Bool
 ;
 
 let kind_of_binder : Constraint -> Maybe Kind
-    = @ ? Constraint:Constraint (_ * _ * _ * Maybe:Val k)                  -> Maybe:Val k
-        ? Constraint:Constraint (_ * List:Cons (one * []) * _ * Maybe:Nil) -> Maybe:Val (Kind:Data one)
+    = @ ? Constraint (_ * _ * _ * Maybe:Val k)                  -> Maybe:Val k
+        ? Constraint (_ * List:Cons (one * []) * _ * Maybe:Nil) -> Maybe:Val (Kind:Data one)
         ? _                                                                -> Maybe:Nil
     ;
 ;
 
 let binder_var : Constraint -> String
-    = @? Constraint:Constraint (v * _ * _ * _) -> v;
+    = @? Constraint (v * _ * _ * _) -> v;
 ;
 
 let binder_quantity : Constraint -> Quantity
-    = @? Constraint:Constraint (_ * _ * q * _) -> q;
+    = @? Constraint (_ * _ * q * _) -> q;
 ;
 
 # parameters, their kinds and quantities, all last first
@@ -1499,7 +1499,7 @@ let type_def : P TopLevel
 let type_def_of : Qualified -> (TdAcc * Maybe Kind) -> Typ -> TopLevel
     = @name, r, body ->
         TopLevel:TypeDef (name * reverse (acc_params (pfst r)) * body
-            * TypeHeader:TypeHeader (reverse (acc_kinds (pfst r)) * reverse (acc_quants (pfst r)) * psnd r * Bool:False));
+            * TypeHeader (reverse (acc_kinds (pfst r)) * reverse (acc_quants (pfst r)) * psnd r * Bool:False));
 ;
 
 let acc_params : TdAcc -> List String
@@ -1537,7 +1537,7 @@ let class_params : List String -> List String -> P (List String * List String)
 ;
 
 let class_param : List String -> List String -> Constraint -> P (List String * List String)
-    = @? ps, ss, (Constraint:Constraint (v * names * q * k)), st ->
+    = @? ps, ss, (Constraint (v * names * q * k)), st ->
         cond (or (is_some k) (not (is_omega q)))
             (err "a class parameter is written `p` or `(p : Superclass, ...)`; kinds and quantities are inferred" st)
             (class_params (cons v ps) (append ss names) st)
@@ -1637,7 +1637,7 @@ let opaque_type : P TopLevel
         go (eat Token:TypeKw > thenp qualified
           > bindp (@name -> eat Token:Semi
           > thenp (pure_p (TopLevel:TypeDef
-              (name * [] * Expr:UnitT * TypeHeader:TypeHeader ([] * [] * Maybe:Nil * Bool:True)))) ;) )
+              (name * [] * Expr:UnitT * TypeHeader ([] * [] * Maybe:Nil * Bool:True)))) ;) )
         st
     ;
 ;
@@ -1671,16 +1671,16 @@ let foreign_of : String -> String -> Binding -> P TopLevel
 ;
 
 let b_value : Binding -> Maybe Expr
-    = @? Binding:Binding (_ * _ * _ * _ * v * _ * _) -> v;
+    = @? Binding (_ * _ * _ * _ * v * _ * _) -> v;
 ;
 
 let b_clauses : Binding -> List Binding
-    = @? Binding:Binding (_ * _ * _ * _ * _ * ws * _) -> ws;
+    = @? Binding (_ * _ * _ * _ * _ * ws * _) -> ws;
 ;
 
 let with_foreign : String -> String -> Binding -> Binding
-    = @? lib, sym, Binding:Binding (name * span * cs * t * v * ws * _) ->
-        Binding:Binding (name * span * cs * t * v * ws * Maybe:Val (lib * sym));
+    = @? lib, sym, Binding (name * span * cs * t * v * ws * _) ->
+        Binding (name * span * cs * t * v * ws * Maybe:Val (lib * sym));
 ;
 
 let module_decl : P TopLevel
@@ -1822,7 +1822,7 @@ let last_as_list : Maybe String -> List String
 
 let check_item : List String -> Item -> Maybe ParseError
     = @ ? exported, (TopLevel:Module (_ * body) * _) -> check_exports body
-        ? exported, (TopLevel:Bind (Binding:Binding (name * (s * _) * _ * Expr:THole * _)) * _) ->
+        ? exported, (TopLevel:Bind (Binding (name * (s * _) * _ * Expr:THole * _)) * _) ->
             cond (elem name exported)
                 (Maybe:Val (concat "`" (concat name "` is exported, so its type must be written out") * s))
                 Maybe:Nil

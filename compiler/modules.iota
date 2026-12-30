@@ -37,22 +37,22 @@ let std_names : List String
 # name of its file) and the errors (last first)
 type LState = LState (HashSet String * List (String * Program) * List String);
 
-let seen : LState -> HashSet String = @ ? LState:LState (s * _ * _) -> s;;
-let programs : LState -> List (String * Program) = @ ? LState:LState (_ * p * _) -> p;;
-let errors : LState -> List String = @ ? LState:LState (_ * _ * e) -> e;;
+let seen : LState -> HashSet String = @ ? LState (s * _ * _) -> s;;
+let programs : LState -> List (String * Program) = @ ? LState (_ * p * _) -> p;;
+let errors : LState -> List String = @ ? LState (_ * _ * e) -> e;;
 
 let mark : String -> LState -> LState
-    = @ ? key, LState:LState (s * p * e) -> LState (HashSet:insert key s * p * e)
+    = @ ? key, LState (s * p * e) -> LState (HashSet:insert key s * p * e)
     ;
 ;
 
 let push_program : String -> Program -> LState -> LState
-    = @ ? name, prog, LState:LState (s * p * e) -> LState (s * cons (name * prog) p * e)
+    = @ ? name, prog, LState (s * p * e) -> LState (s * cons (name * prog) p * e)
     ;
 ;
 
 let fail : String -> LState -> LState
-    = @ ? msg, LState:LState (s * p * e) -> LState (s * p * cons msg e)
+    = @ ? msg, LState (s * p * e) -> LState (s * p * cons msg e)
     ;
 ;
 

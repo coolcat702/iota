@@ -223,7 +223,7 @@ let r_kind : Kind -> String
 ;
 
 let r_constraint : Constraint -> String
-    = @? Constraint:Constraint (v * cs * q * k) ->
+    = @? Constraint (v * cs * q * k) ->
         node "Constraint" [quote v, seq (map quote cs), r_quantity q, opt r_kind k];
 ;
 
@@ -234,7 +234,7 @@ let r_bool : Bool -> String
 ;
 
 let r_binding : Binding -> String
-    = @? Binding:Binding (name * _ * cs * t * v * ws * f) ->
+    = @? Binding (name * _ * cs * t * v * ws * f) ->
         node "Binding"
             [ quote name, seq (map r_constraint cs), r_typ t, opt r_expr v, seq (map r_binding ws)
             , opt r_foreign f ];
@@ -245,7 +245,7 @@ let r_foreign : (String * String) -> String
 ;
 
 let r_header : TypeHeader -> String
-    = @? TypeHeader:TypeHeader (ks * qs * k * opaque) ->
+    = @? TypeHeader (ks * qs * k * opaque) ->
         node "TypeHeader" [seq (map (opt r_kind) ks), seq (map r_quantity qs), opt r_kind k, r_bool opaque];
 ;
 

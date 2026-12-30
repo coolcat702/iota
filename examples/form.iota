@@ -14,23 +14,25 @@ type Field a =
 ;
 
 # how to ask, how to show an answer
-type Form a = Mk (IO a * (a -> List String));
+type Form a = Form (IO a * (a -> List String));
+
+let print_nl : IO Unit = putstrln "";
 
 let asker a : Form a -> IO a
-    = @? Form:Mk (go * _) -> go;
+    = @? Form (go * _) -> go;
 ;
 
 let shower a : Form a -> a -> List String
-    = @? Form:Mk (_ * show_it) -> show_it;
+    = @? Form (_ * show_it) -> show_it;
 ;
 
 let leaf a : Field a -> Form a
-    = @f -> Form:Mk (ask_field f * (@v -> [describe f v];));
+    = @f -> Form (ask_field f * (@v -> [describe f v];));
 ;
 
 # the answer to `both l r` is the answer to `l` and the answer to `r`
 let both a b : Form a -> Form b -> Form (a * b)
-    = @l, r -> Form:Mk (
+    = @l, r -> Form (
         (asker l > bind (@x -> asker r > bind (return ~ pair x);))
       * (fork append (shower l ~ fst) (shower r ~ rst))
     );
@@ -64,7 +66,7 @@ let confirm : Form Bool
 
 let print_all : List String -> IO Unit
     = @ ? []                   -> return Unit:Unit
-        ? List:Cons (l * rest) -> putstrln l > then (print_all rest);
+        ? List:Cons (l * rest) -> println l > then (print_all rest);
 ;
 
 # "? Label (hint) › "
@@ -74,13 +76,13 @@ let question : String -> String -> String
 ;
 
 let complain : String -> IO Unit
-    = @why -> putstrln (Ansi:red (append "  ✗ " why));
+    = @why -> println (Ansi:red (append "  ✗ " why));
 ;
 
 # the input has run out: there is nobody left to ask
 let bye : IO String
-    = putstrln "" > then
-    < putstrln (Ansi:dim "Input closed, giving up.") > then
+    = print_nl > then
+    < println (Ansi:dim "Input closed, giving up.") > then
     < exit 1 > then
     < return "";
 
@@ -155,12 +157,10 @@ let parse_choice : List String -> String -> Either String String
 ;
 
 let list_options : Int -> List String -> IO Unit
-    = @i -> @
-        @ ? []                      -> return Unit:Unit
-          ? List:Cons (o * rest)    ->
-            putstrln (flatten ["  ", Ansi:cyan (show i), ") ", o]) > then
-            (list_options (succ i) rest);
-    ;
+    = @ ? _, []                   -> return Unit:Unit
+        ? i, List:Cons (o * rest) ->
+          println (flatten ["  ", Ansi:cyan (show i), ") ", o]) > then
+          (list_options (succ i) rest);
 ;
 
 # ======================================================================================
@@ -216,33 +216,33 @@ let greeting
 
 let review : (String * Int * Bool * String * String) -> IO Unit
     = @answers ->
-        putstrln "" > then
-      < putstrln (Ansi:bold "Your answers") > then
+        print_nl > then
+      < println (Ansi:bold "Your answers") > then
       < print_all (shower signup answers);
 ;
 
 let finish : (String * Int * Bool * String * String) -> IO Unit
     = @answers ->
-        putstrln "" > then
-      < putstrln (Ansi:green (greeting answers));
+        print_nl > then
+      < println (Ansi:green (greeting answers));
 ;
 
 # ask, show, confirm; if the answers are not confirmed, start over
 let session : IO Unit
     = asker signup > bind (@answers ->
         review answers > then
-      < putstrln "" > then
+        print_nl > then
       < asker confirm > bind (@ok -> cond ok
             (finish answers)
-            (putstrln "" > then session)
+            (print_nl > then session)
         ;)
     ;)
 ;
 
 let banner : IO Unit
-    = putstrln (Ansi:bold (Ansi:cyan "Sign up")) > then
-    < putstrln (Ansi:dim "Answer each question and press Enter. Ctrl-D quits.") > then
-    < putstrln "";
+    = println (Ansi:bold (Ansi:cyan "Sign up")) > then
+    < println (Ansi:dim "Answer each question and press Enter. Ctrl-D quits.") > then
+      print_nl;
 
 let main : IO Unit
     = banner > then session;

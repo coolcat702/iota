@@ -267,6 +267,11 @@ let cond a : Bool -> a -> a -> a
     ;
 ;
 
+export choose
+let choose a : a -> a -> Bool -> a
+    = @a, b, c -> cond c a b;
+;
+
 # ============================================================
 
 # List Functions

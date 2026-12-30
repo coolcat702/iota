@@ -1,0 +1,326 @@
+module Terms |=
+
+# Kernel terms (`src/dtt/term.rs`). Types are terms. Variables are de Bruijn indices: `TVar 0` is
+# the innermost binder.
+#
+# Differences from the Rust module:
+#
+#   - Constructors have a letter in front (`TVar`, `TPi`, ...), and take one argument, a product,
+#     as every constructor does; `Type` would clash with the universe `Type`.
+#   - A `Branch { ctor, body }` is the pair `(ctor * body)`.
+#   - A natural number literal is an `Int` (not a `BigUint`): see DESIGN-dtt.md. It is never
+#     negative; arithmetic on it is checked for overflow in nbe.iota.
+#   - A `Float` prints with Iota's `show`, which is not always Rust's `Display` for `f64`
+#     (`2.0` is `2` in Rust).
+#   - Names are `String`s, and the environment of `show` is a list with the innermost name first.
+
+import level.iota
+import std/str.iota
+
+export Name
+type Name = String;
+
+# Quantity of a binder: 0 (erased), 1 (linear) or many.
+export Qty
+type Qty = QZero + QOne + QMany;
+
+export Lit
+type Lit = LNat Int + LInt Int + LFloat Float + LChar Char;
+
+# Built-in primitive operations on literals. Each takes two arguments.
+export Prim
+type Prim = NatAdd + NatMul + NatSub + NatDiv + NatMod + IntEq + FloatEq + CharEq;
+
+# In `Case` and `Split`, a branch is the index of the constructor in its data type (0 for a
+# sigma split) and a body under one binder per constructor field (two for a sigma).
+export Term
+type Term
+    = TVar Int
+    + TGlobal (Name * List Level)
+    + TType Level
+    + TPi (Qty * Name * Term * Term)
+    + TLam (Qty * Name * Term)
+    + TApp (Term * Term)
+    + TSigma (Qty * Name * Term * Term)
+    + TPair (Term * Term)
+    + TFst Term
+    + TSnd Term
+    + TLit Lit
+    + TData (Name * List Level)
+    + TCon (Name * Int * List Level)
+    + TPrim Prim
+    # `data` (it is "" for a sigma), the scrutinee, the motive and the branches
+    + TCase (Name * Term * Term * List (Int * Term))
+    # case analysis on a variable, against the expected type (no motive)
+    + TSplit (Name * Int * List (Int * Term))
+    + TLet (Name * Term * Term * Term)
+    # `e using h1, h2, ..`: hints are equations used as rewrite rules while checking `e`
+    + TUsing (Term * List Term)
+    + TMeta Int
+    + TStuck Name
+;
+
+# ---- building terms ----
+
+export app_all
+let app_all : Term -> List Term -> Term
+    = @ f, args -> foldl (@ acc, a -> Term:TApp (acc * a) ;) f args ;
+;
+
+export var
+let var : Int -> Term
+    = @ i -> Term:TVar i ;
+;
+
+export ty
+let ty : Level -> Term
+    = @ l -> Term:TType l ;
+;
+
+export pi
+let pi : Name -> Term -> Term -> Term
+    = @ x, a, b -> Term:TPi (Qty:QMany * x * a * b) ;
+;
+
+export pi0
+let pi0 : Name -> Term -> Term -> Term
+    = @ x, a, b -> Term:TPi (Qty:QZero * x * a * b) ;
+;
+
+export lam
+let lam : Name -> Term -> Term
+    = @ x, b -> Term:TLam (Qty:QMany * x * b) ;
+;
+
+export lam0
+let lam0 : Name -> Term -> Term
+    = @ x, b -> Term:TLam (Qty:QZero * x * b) ;
+;
+
+export sigma
+let sigma : Name -> Term -> Term -> Term
+    = @ x, a, b -> Term:TSigma (Qty:QMany * x * a * b) ;
+;
+
+export global
+let global : Name -> List Level -> Term
+    = @ n, lv -> Term:TGlobal (n * lv) ;
+;
+
+export data
+let data : Name -> List Level -> Term
+    = @ n, lv -> Term:TData (n * lv) ;
+;
+
+export con
+let con : Name -> Int -> List Level -> Term
+    = @ n, i, lv -> Term:TCon (n * i * lv) ;
+;
+
+export nat
+let nat : Int -> Term
+    = @ n -> Term:TLit (Lit:LNat n) ;
+;
+
+# ---- printing ----
+
+# a character as Rust's `{:?}` writes it: `'a'`, `'\n'`, `'\''`, `'\u{7f}'`
+let show_char : Char -> String
+    = @ c -> Str:join "" ["'", escape_char c, "'"] ;
+;
+
+let escape_char : Char -> String
+    = @ c ->
+        cond (eq c '\'') "\\'"
+        (cond (eq c '\\') "\\\\"
+        (cond (eq c '\n') "\\n"
+        (cond (eq c '\r') "\\r"
+        (cond (eq c '\t') "\\t"
+        (cond (eq c '\x00') "\\0"
+        (cond (or (ls (ord c) 32) (eq (ord c) 127)) (Str:join "" ["\\u{", hex_text (ord c), "}"])
+        [c]))))))
+    ;
+;
+
+# lower case hexadecimal
+let hex_text : Int -> String
+    = @ n -> cond (ls n 16) [hex_digit n] (append (hex_text (div n 16)) [hex_digit (mod n 16)]) ;
+;
+
+let hex_digit : Int -> Char
+    = @ d -> cond (ls d 10) (chr (add 48 d)) (chr (add 87 d)) ;
+;
+
+export show_lit
+let show_lit : Lit -> String
+    = @ ? Lit:LNat n   -> show n
+        ? Lit:LInt n   -> show n
+        ? Lit:LFloat x -> show x
+        ? Lit:LChar c  -> show_char c
+    ;
+;
+
+export show_prim
+let show_prim : Prim -> String
+    = @ ? Prim:NatAdd   -> "NatAdd"
+        ? Prim:NatMul   -> "NatMul"
+        ? Prim:NatSub   -> "NatSub"
+        ? Prim:NatDiv   -> "NatDiv"
+        ? Prim:NatMod   -> "NatMod"
+        ? Prim:IntEq    -> "IntEq"
+        ? Prim:FloatEq  -> "FloatEq"
+        ? Prim:CharEq   -> "CharEq"
+    ;
+;
+
+let show_qty : Qty -> String
+    = @ ? Qty:QZero -> "0 "
+        ? Qty:QOne  -> "1 "
+        ? Qty:QMany -> ""
+    ;
+;
+
+# the name of the variable `i` binders out, or `#i`
+let name_of : Int -> List Name -> String
+    = @ i, names -> name_or (nth_name i names) i ;
+;
+
+let name_or : Maybe Name -> Int -> String
+    = @ ? Maybe:Val n, _ -> n
+        ? Maybe:Nil, i   -> append "#" (show i)
+    ;
+;
+
+let nth_name : Int -> List Name -> Maybe Name
+    = @ ? _, []                 -> Maybe:Nil
+        ? i, List:Cons (n * ns) -> cond (eq i 0) (Maybe:Val n) (nth_name (pred i) ns)
+    ;
+;
+
+# a term that needs no parentheses as an argument
+let is_atom : Term -> Bool
+    = @ ? Term:TVar _       -> Bool:True
+        ? Term:TGlobal _    -> Bool:True
+        ? Term:TType _      -> Bool:True
+        ? Term:TLit _       -> Bool:True
+        ? Term:TData _      -> Bool:True
+        ? Term:TCon _       -> Bool:True
+        ? Term:TPrim _      -> Bool:True
+        ? Term:TMeta _      -> Bool:True
+        ? Term:TStuck _     -> Bool:True
+        ? _                 -> Bool:False
+    ;
+;
+
+# The helpers take the printer as an argument, so `show_with` is the only recursive function.
+let atom : (Term -> List Name -> String) -> Term -> List Name -> String
+    = @ pr, t, names -> cond (is_atom t) (pr t names) (Str:join "" ["(", pr t names, ")"]) ;
+;
+
+# the body of a binder, printed with the binder's name in scope
+let under : (Term -> List Name -> String) -> Name -> Term -> List Name -> String
+    = @ pr, x, body, names -> pr body (List:Cons (x * names)) ;
+;
+
+let show_levels : List Level -> String
+    = @ lv -> Str:join ", " (map Levels:show_level lv) ;
+;
+
+let show_global : Name -> List Level -> String
+    = @ ? n, []  -> n
+        ? n, lv  -> Str:join "" [n, ".{", show_levels lv, "}"]
+    ;
+;
+
+let show_binder : (Term -> List Name -> String) -> Qty -> Name -> Term -> Term -> String -> List Name -> String
+    = @ pr, q, x, a, b, sep, names ->
+        Str:join "" ["(", show_qty q, x, " : ", pr a names, ") ", sep, " ", under pr x b names]
+    ;
+;
+
+# Print with de Bruijn indices turned back into the binder names (`names` has the innermost first).
+export show_with
+let show_with : Term -> List Name -> String
+    = @ ? Term:TVar i, names              -> name_of i names
+        ? Term:TGlobal (n * lv), _        -> show_global n lv
+        ? Term:TType l, _                 -> append "Type " (Levels:show_level l)
+        ? Term:TPi (q * x * a * b), names -> show_binder show_with q x a b "->" names
+        ? Term:TSigma (_ * x * a * b), names -> show_binder show_with Qty:QMany x a b "*" names
+        ? Term:TLam (_ * x * b), names    -> Str:join "" ["@ ", x, " -> ", under show_with x b names, " ;"]
+        ? Term:TApp (f * a), names        -> Str:join "" [show_with f names, " ", atom show_with a names]
+        ? Term:TPair (a * b), names       -> Str:join "" ["(", show_with a names, " , ", show_with b names, ")"]
+        ? Term:TFst p, names              -> append "fst " (atom show_with p names)
+        ? Term:TSnd p, names              -> append "snd " (atom show_with p names)
+        ? Term:TLit l, _                  -> show_lit l
+        ? Term:TData (n * _), _           -> n
+        ? Term:TCon (n * i * _), _        -> Str:join "" [n, "#", show i]
+        ? Term:TPrim p, _                 -> show_prim p
+        ? Term:TCase (_ * scrut * _ * branches), names ->
+            Str:join "" ["case ", atom show_with scrut names, " of ", show (len branches), " branches"]
+        ? Term:TSplit (_ * v * branches), names ->
+            Str:join "" ["split ", atom show_with (Term:TVar v) names, " (", show (len branches), " branches)"]
+        ? Term:TLet (x * a * v * b), names ->
+            Str:join "" ["let ", x, " : ", show_with a names, " = ", show_with v names, " ; ", under show_with x b names]
+        ? Term:TUsing (e * hs), names     -> Str:join "" [atom show_with e names, " using ", show (len hs), " hints"]
+        ? Term:TMeta m, _                 -> append "?" (show m)
+        ? Term:TStuck s, _                -> Str:join "" ["<stuck ", s, ">"]
+    ;
+;
+
+export show_term
+let show_term : Term -> String
+    = @ t -> show_with t [] ;
+;
+
+# ---- structural equality ----
+
+# A string that determines a term completely: two terms are equal exactly when their keys are
+# (the Rust `PartialEq` of `Term`, which compares names too). `show` leaves things out.
+export key
+let key : Term -> String
+    = @ ? Term:TVar i                       -> Str:join "" ["(v ", show i, ")"]
+        ? Term:TGlobal (n * lv)             -> Str:join "" ["(g ", n, " ", levels_key lv, ")"]
+        ? Term:TType l                      -> Str:join "" ["(t ", Levels:show_level l, ")"]
+        ? Term:TPi (q * x * a * b)          -> Str:join "" ["(pi ", qty_key q, " ", x, " ", key a, " ", key b, ")"]
+        ? Term:TLam (q * x * b)             -> Str:join "" ["(lam ", qty_key q, " ", x, " ", key b, ")"]
+        ? Term:TApp (f * a)                 -> Str:join "" ["(app ", key f, " ", key a, ")"]
+        ? Term:TSigma (q * x * a * b)       -> Str:join "" ["(sigma ", qty_key q, " ", x, " ", key a, " ", key b, ")"]
+        ? Term:TPair (a * b)                -> Str:join "" ["(pair ", key a, " ", key b, ")"]
+        ? Term:TFst p                       -> Str:join "" ["(fst ", key p, ")"]
+        ? Term:TSnd p                       -> Str:join "" ["(snd ", key p, ")"]
+        ? Term:TLit l                       -> Str:join "" ["(lit ", lit_key l, ")"]
+        ? Term:TData (n * lv)               -> Str:join "" ["(data ", n, " ", levels_key lv, ")"]
+        ? Term:TCon (n * i * lv)            -> Str:join "" ["(con ", n, " ", show i, " ", levels_key lv, ")"]
+        ? Term:TPrim p                      -> Str:join "" ["(prim ", show_prim p, ")"]
+        ? Term:TCase (d * s * m * bs)       -> Str:join "" ["(case ", d, " ", key s, " ", key m, " ", branches_key bs, ")"]
+        ? Term:TSplit (d * v * bs)          -> Str:join "" ["(split ", d, " ", show v, " ", branches_key bs, ")"]
+        ? Term:TLet (x * a * v * b)         -> Str:join "" ["(let ", x, " ", key a, " ", key v, " ", key b, ")"]
+        ? Term:TUsing (e * hs)              -> Str:join "" ["(using ", key e, " ", Str:join " " (map key hs), ")"]
+        ? Term:TMeta m                      -> Str:join "" ["(meta ", show m, ")"]
+        ? Term:TStuck s                     -> Str:join "" ["(stuck ", s, ")"]
+    ;
+;
+
+let qty_key : Qty -> String
+    = @ ? Qty:QZero -> "0"
+        ? Qty:QOne  -> "1"
+        ? Qty:QMany -> "w"
+    ;
+;
+
+# the kind of literal is part of the key (`3` the Nat and `3` the Int are different terms)
+let lit_key : Lit -> String
+    = @ ? Lit:LNat n   -> append "n" (show n)
+        ? Lit:LInt n   -> append "i" (show n)
+        ? Lit:LFloat x -> append "f" (show x)
+        ? Lit:LChar c  -> append "c" (show (ord c))
+    ;
+;
+
+let levels_key : List Level -> String
+    = @ lv -> Str:join "," (map Levels:show_level lv) ;
+;
+
+let branches_key : List (Int * Term) -> String
+    = @ bs -> Str:join " " (map (@ b -> Str:join "" [show (fst b), ":", key (rst b)] ;) bs) ;
+;

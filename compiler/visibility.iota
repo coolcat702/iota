@@ -37,17 +37,17 @@ type Diagnostic = Diagnostic (String * String * Span);
 
 export message
 let message : Diagnostic -> String
-    = @ ? Diagnostic:Diagnostic (m * _ * _) -> m;
+    = @ ? Diagnostic (m * _ * _) -> m;
 ;
 
 export help
 let help : Diagnostic -> String
-    = @ ? Diagnostic:Diagnostic (_ * h * _) -> h;
+    = @ ? Diagnostic (_ * h * _) -> h;
 ;
 
 export place
 let place : Diagnostic -> Span
-    = @ ? Diagnostic:Diagnostic (_ * _ * s) -> s;
+    = @ ? Diagnostic (_ * _ * s) -> s;
 ;
 
 type RefKind = KValue + KCtor + KMethod + KType + KClass;
@@ -311,7 +311,7 @@ let collect_item : HashSet String -> String -> HashMap String Mod -> TopLevel ->
 ;
 
 let collect_in : HashSet String -> String -> HashMap String Mod -> TopLevel -> HashMap String Mod
-    = @ ? _, m, tbl, TopLevel:Bind (Binding:Binding (name * _)) -> modify m (add_value name) tbl
+    = @ ? _, m, tbl, TopLevel:Bind (Binding (name * _)) -> modify m (add_value name) tbl
         ? known, m, tbl, TopLevel:TypeDef (name * _ * body * _) ->
             modify m (add_type_def (join_q name) (ctors_of body known (join_q name))) tbl
         ? _, m, tbl, TopLevel:ClassDef (name * _ * _ * bindings) ->
@@ -323,7 +323,7 @@ let collect_in : HashSet String -> String -> HashMap String Mod -> TopLevel -> H
 ;
 
 let binding_name : Binding -> String
-    = @ ? Binding:Binding (n * _) -> n;
+    = @ ? Binding (n * _) -> n;
 ;
 
 let add_type_def : String -> List String -> Mod -> Mod
@@ -635,7 +635,7 @@ let pattern : Env -> Span -> List String -> Pattern -> (List String * List Diagn
 ;
 
 let constraint_errors : Env -> Span -> Constraint -> List Diagnostic
-    = @ ? env, sp, Constraint:Constraint (_ * classes * _ * kind) ->
+    = @ ? env, sp, Constraint (_ * classes * _ * kind) ->
             append (concat_all (map (@c -> check_name env c class_kinds sp;) classes)) (kind_errors env sp kind)
     ;
 ;
@@ -652,7 +652,7 @@ let constraints : Env -> Span -> List Constraint -> List Diagnostic
 ;
 
 let binding : Env -> List String -> Binding -> List Diagnostic
-    = @ ? env, ls, Binding:Binding (name * sp * cs * typ * value * withs * _) ->
+    = @ ? env, ls, Binding (name * sp * cs * typ * value * withs * _) ->
             binding_in env sp (append (map binding_name withs) ls) ls cs typ value withs
     ;
 ;
@@ -739,7 +739,7 @@ let check_top : Env -> Span -> TopLevel -> List Diagnostic
 ;
 
 let class_method : Env -> Binding -> List Diagnostic
-    = @ ? env, Binding:Binding (_ * sp * cs * typ * _) -> append (constraints env sp cs) (walk env sp [] typ)
+    = @ ? env, Binding (_ * sp * cs * typ * _) -> append (constraints env sp cs) (walk env sp [] typ)
     ;
 ;
 
