@@ -1,8 +1,7 @@
 # an unbound name
-module Main is
-
+module Main |=
 let x
     : Int
     = foo 1
-end
+;
 

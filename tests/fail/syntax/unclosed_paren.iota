@@ -1,7 +1,6 @@
 # an unclosed parenthesis
-module Main is
-
+module Main |=
 let x
     : Int
     = add (1 2
-end
+;

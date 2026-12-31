@@ -19,11 +19,11 @@ let add4 : Int -> Int -> Int -> Int -> Int
 ;
 
 # generic in the applicative, so the telescope's types are local variables
-let pair_up (f : Applicative) a b : f a -> f b -> f (a * b)
+let pair_up : [f : Applicative] -> [a : Type] -> [b : Type] -> f a -> f b -> f (a * b)
     = @x, y -> lift (@a, b -> (a * b);) x y;
 ;
 
-let first_of (f : Applicative) a b : f (a * b) -> f a
+let first_of : [f : Applicative] -> [a : Type] -> [b : Type] -> f (a * b) -> f a
     = map fst
 ;
 

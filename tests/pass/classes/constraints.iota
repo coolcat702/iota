@@ -3,37 +3,34 @@
 # out: ab
 # out: 6
 # out: xyz
-module Main is
-
-class MyAddable a is
+module Main |=
+class MyAddable a |=
     let class_add
         : a -> a -> a
-    end
-end
+    ;
+;
 
-instance MyAddable Int is
+instance MyAddable Int |=
     let class_add
         : Int -> Int -> Int
         = add
-    end
-end
+    ;
+;
 
-instance MyAddable String is
+instance MyAddable String |=
     let class_add
         : String -> String -> String
         = concat
-    end
-end
+    ;
+;
 
-let my_add (a : MyAddable)
-    : a -> a -> a
+let my_add : [a : MyAddable] -> a -> a -> a
     = class_add
-end
+;
 
-let sum3 (a : MyAddable)
-    : a -> a -> a -> a
-    = fn x, y, z -> my_add x (my_add y z) end
-end
+let sum3 : [a : MyAddable] -> a -> a -> a -> a
+    = @ x, y, z -> my_add x (my_add y z) ;
+;
 
 let main
     : IO Unit
@@ -41,4 +38,4 @@ let main
     < println (my_add "a" "b") > then
     < println (sum3 1 2 3)     > then
     < println (sum3 "x" "y" "z")
-end
+;

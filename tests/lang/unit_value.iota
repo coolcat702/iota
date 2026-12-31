@@ -4,7 +4,11 @@
 module Main |=
 
 export Act
-type Act = Quit + Go Int;
+let Act : Type
+    = Quit + Go
+& Quit : Act
+& Go : Int -> Act
+;
 
 let step : Act -> IO Unit
     = @ ? Act:Quit -> println "quit" > then < return Unit:Unit

@@ -1,7 +1,6 @@
 # an unterminated string literal
-module Main is
-
+module Main |=
 let s
     : String
     = "abc
-end
+;

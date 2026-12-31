@@ -19,7 +19,7 @@ module Main |=
 import std/ffi.iota
 import bindings.iota
 
-let show_color : Color -> String
+let show_color : T:Color -> String
     = @ ? (r * g * b * a) -> concat (show r) (concat " " (concat (show g) (concat " " (concat (show b) (concat " " (show a))))));
 ;
 
@@ -46,7 +46,7 @@ let show2 : Int -> Int -> IO Unit
     = @ a, b -> pair (show a) (show b) ;
 ;
 
-let show_wide : Int64 -> IO Unit
+let show_wide : FFI:Int64 -> IO Unit
     = @ ? (hi * lo) -> show2 hi lo ;
 ;
 
@@ -98,7 +98,7 @@ let colors : IO Unit
         (T:make_color 10) ;) (T:color (1 * 2 * 3 * 4) 0)
 ;
 
-let show_vector : Vector2 -> IO Unit
+let show_vector : T:Vector2 -> IO Unit
     = @ ? (x * y) -> pair (show x) (show y) ;
 ;
 
@@ -106,7 +106,7 @@ let vectors : IO Unit
     = bind show_vector (T:vadd (1.5 * 2.0) (2.5 * 4.0))
 ;
 
-let show_camera : Float -> Camera -> IO Unit
+let show_camera : Float -> T:Camera -> IO Unit
     = @ ? total, ((a * b) * (c * d) * e * f) ->
         println (concat (show total) (concat " " (concat (show a) (concat " " (concat (show b)
             (concat " " (concat (show c) (concat " " (concat (show d) (concat " " (concat (show e)
@@ -117,7 +117,7 @@ let cameras : IO Unit
     = bind (@ c -> bind (@ total -> show_camera total c ;) (T:camera c) ;) T:make_camera
 ;
 
-let show_mixed : Mixed -> IO Unit
+let show_mixed : T:Mixed -> IO Unit
     = @ ? (d * flag * hi * lo) ->
         println (concat (show d) (concat " " (concat (show flag) (concat " " (concat (show hi)
             (concat " " (show lo))))))) ;

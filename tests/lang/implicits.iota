@@ -1,8 +1,16 @@
 module Main |=
 
 # a type defined with `let`; its parameters may be written in the signature
-let Vec (n : Nat) a : Type = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a;
-let Pairs : [n : Nat] -> [a : Type] -> Type = PNil : Pairs 0 a + PCons ((a * a) * Pairs n a) : Pairs (Nat:Succ n) a;
+let Vec : (n : Nat) -> (a : Type) -> Type
+    = Nil + Cons
+& Nil : Vec 0 a
+& Cons : (a * Vec n a) -> Vec (Nat:Succ n) a
+;
+let Pairs : (n : Nat) -> (a : Type) -> Type
+    = PNil + PCons
+& PNil : Pairs 0 a
+& PCons : ((a * a) * Pairs n a) -> Pairs (Nat:Succ n) a
+;
 
 # implicit binders: erased, solved by unification
 let pair : [a : Type] -> [b : Type] -> a -> b -> (a * b) = @ x, y -> x * y ;;
@@ -14,7 +22,7 @@ let append : [n : Nat] -> [m : Nat] -> [a : Type] -> Vec n a -> Vec m a -> Vec (
 
 # a relevant implicit: its value is passed at run time, here read off the type
 let natlen : [n : Nat] -> [a : Type] -> Vec n a -> Nat = @ v -> n ;;
-let rep a : (n : Nat) -> a -> Vec n a = @
+let rep : [a : Type] -> (n : Nat) -> a -> Vec n a = @
     ? Nat:Zero, x -> Vec:Nil
     ? Nat:Succ m, x -> Vec:Cons (x * rep m x)
 ;;

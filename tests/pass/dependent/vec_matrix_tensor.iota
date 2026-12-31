@@ -31,8 +31,8 @@ let m32 : Matrix 3 2 Int = transpose m23;
 let i3 : Matrix 3 3 Int = identity;
 let nested : Vec 2 (Vec 2 Int) = vec_replicate (vec_replicate 7);
 
-let t23 : Tensor (Shape:Dim (pair 2 (Shape:Dim (pair 3 Shape:Scalar)))) Int = ones;
-let z2 : Tensor (Shape:Dim (pair 2 Shape:Scalar)) Int = zeros;
+let t23 : Tensor [2, 3] Int = ones;
+let z2 : Tensor [2] Int = zeros;
 
 let main : IO Unit =
     println (vec_head v3)

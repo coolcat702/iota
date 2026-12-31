@@ -9,19 +9,18 @@
 # out: 0
 # out: Nil
 # out: Val 9
-module Main is
-
-import file std/hashmap.iota
+module Main |=
+import std/hashmap.iota
 
 let m
     : HashMap String Int
     = HashMap:from_list [("a" * 1), ("b" * 2)]
-end
+;
 
 let m2
     : HashMap String Int
     = HashMap:insert "c" 3 m
-end
+;
 
 let main
     : IO Unit
@@ -35,4 +34,4 @@ let main
     < println (HashMap:get_or 0 "q" m) > then
     < println (HashMap:get "a" (HashMap:remove "a" m)) > then
     < println (HashMap:get "a" (HashMap:insert "a" 9 m))
-end
+;

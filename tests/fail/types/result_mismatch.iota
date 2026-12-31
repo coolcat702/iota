@@ -1,8 +1,7 @@
 # the body does not have the declared type
-module Main is
-
+module Main |=
 let x
     : Int
     = "hello"
-end
+;
 

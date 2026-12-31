@@ -1,10 +1,9 @@
 # an instance of a class that does not exist
-module Main is
-
-instance Nope Int is
+module Main |=
+instance Nope Int |=
     let nope
         : Int -> Int
         = id
-    end
-end
+    ;
+;
 

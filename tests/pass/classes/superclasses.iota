@@ -17,23 +17,26 @@ instance Named Int |= let name : Int -> String = show;;
 instance Greeter Int |= let greet : Int -> String = @ n -> concat "hello " (name n) ;;;
 
 # only `Greeter a` is written, but `name` is available
-let intro (a : Greeter) : a -> String = @ x -> concat (name x) (greet x) ;;
+let intro : [a : Greeter] -> a -> String = @ x -> concat (name x) (greet x) ;;
 
 # a user-defined monad: each layer needs the one below it
-type Box a = Box a;
+let Box : (a : Type) -> Type
+    = Box
+& Box : a -> Box a
+;
 
 instance Functor Box |=
-    let map a b : (a -> b) -> Box a -> Box b = @ ? f, Box:Box x -> Box:Box (f x) ;;
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> Box a -> Box b = @ ? f, Box:Box x -> Box:Box (f x) ;;
 ;
 instance Applicative Box |=
-    let pure a : a -> Box a = Box:Box;
-    let apply a b : Box (a -> b) -> Box a -> Box b = @ ? Box:Box f, Box:Box x -> Box:Box (f x) ;;
+    let pure : [a : Type] -> a -> Box a = Box:Box;
+    let apply : [a : Type] -> [b : Type] -> Box (a -> b) -> Box a -> Box b = @ ? Box:Box f, Box:Box x -> Box:Box (f x) ;;
 ;
 instance Monad Box |=
-    let bind a b : (a -> Box b) -> Box a -> Box b = @ ? f, Box:Box x -> f x ;;
+    let bind : [a : Type] -> [b : Type] -> (a -> Box b) -> Box a -> Box b = @ ? f, Box:Box x -> f x ;;
 ;
 
-let unbox a : Box a -> a = @ ? Box:Box x -> x ;;
+let unbox : [a : Type] -> Box a -> a = @ ? Box:Box x -> x ;;
 
 let main : IO Unit =
     println (intro 7)

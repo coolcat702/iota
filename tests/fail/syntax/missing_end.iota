@@ -1,6 +1,5 @@
-# a binding without its `end`
-module Main is
-
+# a binding without its closing `;`
+module Main |=
 let x
     : Int
     = add 1 2
@@ -8,4 +7,4 @@ let x
 let y
     : Int
     = 3
-end
+;

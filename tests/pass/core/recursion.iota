@@ -4,32 +4,31 @@
 # out: 100000
 # out: True
 # out: True
-module Main is
-
+module Main |=
 let fact
     : Int -> Int
-    = fn n -> cond (lse n 1) 1 (mul n < fact < pred n) end
-end
+    = @ n -> cond (lse n 1) 1 (mul n < fact < pred n) ;
+;
 
 let gcd
     : Int -> Int -> Int
-    = fn a, b -> cond (eq b 0) a (gcd b < mod a b) end
-end
+    = @ a, b -> cond (eq b 0) a (gcd b < mod a b) ;
+;
 
 let count
     : Int -> Int -> Int
-    = fn n, acc -> cond (eq n 0) acc (count (pred n) (succ acc)) end
-end
+    = @ n, acc -> cond (eq n 0) acc (count (pred n) (succ acc)) ;
+;
 
 let is_even
     : Int -> Bool
-    = fn n -> cond (eq n 0) Bool:True (is_odd (pred n)) end
-end
+    = @ n -> cond (eq n 0) Bool:True (is_odd (pred n)) ;
+;
 
 let is_odd
     : Int -> Bool
-    = fn n -> cond (eq n 0) Bool:False (is_even (pred n)) end
-end
+    = @ n -> cond (eq n 0) Bool:False (is_even (pred n)) ;
+;
 
 let main
     : IO Unit
@@ -38,4 +37,4 @@ let main
     < println (count 100000 0) > then
     < println (is_even 10)     > then
     < println (is_odd 7)
-end
+;

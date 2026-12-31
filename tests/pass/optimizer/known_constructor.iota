@@ -2,24 +2,24 @@
 # out: 4
 # out: 0
 # out: 3
-module Main is
-
+module Main |=
 let bump
     : Maybe Int -> Int
-    = match
-        Maybe:Val x -> succ x end
-        Maybe:Nil -> 0 end
-    end
-end
+    = @ ?
+        Maybe:Val x -> succ x  ?
+
+        Maybe:Nil -> 0
+    ;
+;
 
 let fixed
     : Int
     = bump (Maybe:Val 3)
-end
+;
 
 let main
     : IO Unit
     = println fixed > then
     < println (bump Maybe:Nil) > then
     < println (bump (Maybe:Val (add 1 1)))
-end
+;

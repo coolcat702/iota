@@ -1,7 +1,6 @@
 # exit stops the program with the given status
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = exit 3
-end
+;

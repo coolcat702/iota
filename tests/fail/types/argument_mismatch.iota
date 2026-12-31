@@ -1,8 +1,7 @@
 # a String where an Int is expected
-module Main is
-
+module Main |=
 let x
     : Int
     = add 1 "a"
-end
+;
 

@@ -5,8 +5,7 @@
 # out: 4
 # out: same
 # out: 9
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = println (float_to_int (mul 2.5 4.0))              > then
@@ -15,4 +14,4 @@ let main
     < println (float_to_int (div 9.0 2.0))              > then
     < println (cond (eq 1.5 1.5) "same" "diff")         > then
     < println (float_to_int (sub 10.0 0.5))
-end
+;

@@ -1,7 +1,6 @@
-# fn needs an arrow
-module Main is
-
+# a lambda needs an arrow
+module Main |=
 let f
     : Int -> Int
-    = fn x mul x 2 end
-end
+    = @ x mul x 2 ;
+;

@@ -10,8 +10,7 @@
 # out: 6
 # out: 11
 # out: 6
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = println (fork add (mul 2) succ 3)    > then
@@ -25,4 +24,4 @@ let main
     < println (thrust 5 succ)              > then
     < println (fork2 add (mul 2) succ 3 4) > then
     < println (succ ~ add 2 3)
-end
+;

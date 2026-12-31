@@ -1,8 +1,7 @@
 # a name from a module that was never imported
-module Main is
-
+module Main |=
 let x
     : Int
     = Nope:thing 1
-end
+;
 

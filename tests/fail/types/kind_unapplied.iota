@@ -1,8 +1,7 @@
 # a type constructor used without its argument
-module Main is
-
+module Main |=
 let x
     : Maybe
     = Maybe:Nil
-end
+;
 

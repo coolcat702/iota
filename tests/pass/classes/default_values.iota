@@ -1,29 +1,28 @@
-# the Default class
+# Zero instances give default values
 # out: 0
 # out: |
 # out: []
 # out: Nil
-module Main is
-
+module Main |=
 let d_int
     : Int
-    = default
-end
+    = zero
+;
 
 let d_str
     : String
-    = default
-end
+    = zero
+;
 
 let d_list
     : List Int
-    = default
-end
+    = zero
+;
 
 let d_maybe
     : Maybe Int
-    = default
-end
+    = zero
+;
 
 let main
     : IO Unit
@@ -31,4 +30,4 @@ let main
     < println (concat d_str "|") > then
     < println d_list             > then
     < println d_maybe
-end
+;

@@ -3,19 +3,16 @@
 # out: ababc
 # out: (2, 1)
 # out: (3, x)
-module Main is
+module Main |=
+let twice : [a : Type] -> (a -> a) -> a -> a
+    = @ f, x -> f (f x) ;
+;
 
-let twice a
-    : (a -> a) -> a -> a
-    = fn f, x -> f (f x) end
-end
-
-let swap a b
-    : (a * b) -> (b * a)
-    = match
-        (x * y) -> (y * x) end
-    end
-end
+let swap : [a : Type] -> [b : Type] -> (a * b) -> (b * a)
+    = @ ?
+        (x * y) -> (y * x)
+    ;
+;
 
 let main
     : IO Unit
@@ -23,4 +20,4 @@ let main
     < println (twice (concat "ab") "c") > then
     < println (swap (1 * 2)) > then
     < println (swap ("x" * 3))
-end
+;

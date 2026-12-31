@@ -2,11 +2,10 @@
 # out: x
 # out: 9
 # out: 11
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = println "x"                                > then
     < return 3 > bind (join < println ~ mul) > then
-    < return 5 > bind (fn a -> bind (println ~ add a) < return 6 end)
-end
+    < return 5 > bind (@ a -> bind (println ~ add a) < return 6 ;)
+;

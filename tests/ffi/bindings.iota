@@ -3,23 +3,28 @@ module T |=
 import std/ffi.iota
 
 export Channel
-type Channel = Red + Green + Blue;
+let Channel : Type
+    = Red + Green + Blue
+& Red : Channel
+& Green : Channel
+& Blue : Channel
+;
 
 export Color
-type Color = UInt8 * UInt8 * UInt8 * UInt8;
+let Color : Type = FFI:UInt8 * FFI:UInt8 * FFI:UInt8 * FFI:UInt8;
 
 export Vector2
-type Vector2 = Float32 * Float32;
+let Vector2 : Type = FFI:Float32 * FFI:Float32;
 
 export Camera
-type Camera = Vector2 * Vector2 * Float32 * Float32;
+let Camera : Type = Vector2 * Vector2 * FFI:Float32 * FFI:Float32;
 
 export Mixed
-type Mixed = Float64 * Bool * Int64;
+let Mixed : Type = FFI:Float64 * Bool * FFI:Int64;
 
 export hello
 extern "ffitest" "t_hello"
-let hello : String -> Int32 -> IO Unit = _;
+let hello : String -> FFI:Int32 -> IO Unit = _;
 
 export add
 extern "ffitest" "t_add"
@@ -27,47 +32,47 @@ let add : Int -> Int -> IO Int = _;
 
 export i8
 extern "ffitest" "t_i8"
-let i8 : Int8 -> IO Int32 = _;
+let i8 : FFI:Int8 -> IO FFI:Int32 = _;
 
 export u8
 extern "ffitest" "t_u8"
-let u8 : UInt8 -> IO Int32 = _;
+let u8 : FFI:UInt8 -> IO FFI:Int32 = _;
 
 export i16
 extern "ffitest" "t_i16"
-let i16 : Int16 -> IO Int32 = _;
+let i16 : FFI:Int16 -> IO FFI:Int32 = _;
 
 export u16
 extern "ffitest" "t_u16"
-let u16 : UInt16 -> IO Int32 = _;
+let u16 : FFI:UInt16 -> IO FFI:Int32 = _;
 
 export ret_i8
 extern "ffitest" "t_ret_i8"
-let ret_i8 : IO Int8 = _;
+let ret_i8 : IO FFI:Int8 = _;
 
 export ret_u8
 extern "ffitest" "t_ret_u8"
-let ret_u8 : IO UInt8 = _;
+let ret_u8 : IO FFI:UInt8 = _;
 
 export ret_u32
 extern "ffitest" "t_ret_u32"
-let ret_u32 : IO UInt32 = _;
+let ret_u32 : IO FFI:UInt32 = _;
 
 export i64
 extern "ffitest" "t_i64"
-let i64 : Int64 -> IO Int64 = _;
+let i64 : FFI:Int64 -> IO FFI:Int64 = _;
 
 export u64
 extern "ffitest" "t_u64"
-let u64 : UInt64 -> IO UInt64 = _;
+let u64 : FFI:UInt64 -> IO FFI:UInt64 = _;
 
 export f32
 extern "ffitest" "t_f32"
-let f32 : Float32 -> IO Float32 = _;
+let f32 : FFI:Float32 -> IO FFI:Float32 = _;
 
 export f64
 extern "ffitest" "t_f64"
-let f64 : Float64 -> Float32 -> Int32 -> IO Float = _;
+let f64 : FFI:Float64 -> FFI:Float32 -> FFI:Int32 -> IO Float = _;
 
 export invert
 extern "ffitest" "t_not"
@@ -99,7 +104,7 @@ let color : Color -> Int -> IO Int = _;
 
 export make_color
 extern "ffitest" "t_make_color"
-let make_color : UInt8 -> IO Color = _;
+let make_color : FFI:UInt8 -> IO Color = _;
 
 export vadd
 extern "ffitest" "t_vadd"
@@ -107,7 +112,7 @@ let vadd : Vector2 -> Vector2 -> IO Vector2 = _;
 
 export camera
 extern "ffitest" "t_camera"
-let camera : Camera -> IO Float32 = _;
+let camera : Camera -> IO FFI:Float32 = _;
 
 export make_camera
 extern "ffitest" "t_make_camera"
@@ -128,7 +133,7 @@ let ticks : IO Int = _;
 # the same symbol bound twice, and a function from the C library
 export add_again
 extern "ffitest" "t_add"
-let add_again : UInt32 -> UInt32 -> IO UInt32 = _;
+let add_again : FFI:UInt32 -> FFI:UInt32 -> IO FFI:UInt32 = _;
 
 export abs
 extern "c" "abs"

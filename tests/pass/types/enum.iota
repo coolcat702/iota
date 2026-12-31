@@ -2,31 +2,39 @@
 # out: 3
 # out: 1
 # out: 3
-module Main is
-
-type Color = Red + Green + Blue end
+module Main |=
+let Color : Type
+    = Red + Green + Blue
+& Red : Color
+& Green : Color
+& Blue : Color
+;
 
 let code
     : Color -> Int
-    = match
-        Color:Red -> 1 end
-        Color:Green -> 2 end
-        Color:Blue -> 3 end
-    end
-end
+    = @ ?
+        Color:Red -> 1  ?
+
+        Color:Green -> 2  ?
+
+        Color:Blue -> 3
+    ;
+;
 
 let next
     : Color -> Color
-    = match
-        Color:Red -> Color:Green end
-        Color:Green -> Color:Blue end
-        Color:Blue -> Color:Red end
-    end
-end
+    = @ ?
+        Color:Red -> Color:Green  ?
+
+        Color:Green -> Color:Blue  ?
+
+        Color:Blue -> Color:Red
+    ;
+;
 
 let main
     : IO Unit
     = println (code Color:Blue)        > then
     < println (code (next Color:Blue)) > then
     < println (code (next (next Color:Red)))
-end
+;

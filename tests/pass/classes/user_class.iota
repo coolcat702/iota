@@ -3,38 +3,38 @@
 # out: yes
 # out: int 1;int 2;
 # out: yes;no;
-module Main is
-
-class Describe a is
+module Main |=
+class Describe a |=
     let describe
         : a -> String
-    end
-end
+    ;
+;
 
-instance Describe Int is
+instance Describe Int |=
     let describe
         : Int -> String
-        = fn n -> concat "int " (show n) end
-    end
-end
+        = @ n -> concat "int " (show n) ;
+    ;
+;
 
-instance Describe Bool is
+instance Describe Bool |=
     let describe
         : Bool -> String
-        = match
-            Bool:True -> "yes" end
-            Bool:False -> "no" end
-        end
-    end
-end
+        = @ ?
+            Bool:True -> "yes"  ?
 
-let describe_each (a : Describe)
-    : List a -> String
-    = match
-        [] -> "" end
-        List:Cons (x * xs) -> concat (describe x) (concat ";" (describe_each xs)) end
-    end
-end
+            Bool:False -> "no"
+        ;
+    ;
+;
+
+let describe_each : [a : Describe] -> List a -> String
+    = @ ?
+        [] -> ""  ?
+
+        List:Cons (x * xs) -> concat (describe x) (concat ";" (describe_each xs))
+    ;
+;
 
 let main
     : IO Unit
@@ -42,4 +42,4 @@ let main
     < println (describe Bool:True)   > then
     < println (describe_each [1, 2]) > then
     < println (describe_each [Bool:True, Bool:False])
-end
+;

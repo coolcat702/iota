@@ -1,11 +1,11 @@
 # the arms of a match return different types
-module Main is
-
+module Main |=
 let f
     : Bool -> Int
-    = match
-        Bool:True -> 1 end
-        Bool:False -> "no" end
-    end
-end
+    = @ ?
+        Bool:True -> 1  ?
+
+        Bool:False -> "no"
+    ;
+;
 

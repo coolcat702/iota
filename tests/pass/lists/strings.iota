@@ -7,8 +7,7 @@
 # out: 'x'
 # out: ab
 # out: False
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = println (concat "foo" "bar") > then
@@ -19,4 +18,4 @@ let main
     < println 'x' > then
     < println (take 2 "abcd") > then
     < println (eq "a" "b")
-end
+;

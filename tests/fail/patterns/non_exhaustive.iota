@@ -1,10 +1,9 @@
 # a missing constructor
-module Main is
-
+module Main |=
 let f
     : Maybe Int -> Int
-    = match
-        Maybe:Val x -> x end
-    end
-end
+    = @ ?
+        Maybe:Val x -> x
+    ;
+;
 

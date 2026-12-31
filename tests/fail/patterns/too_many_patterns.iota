@@ -1,10 +1,9 @@
 # more patterns than the function has arguments
-module Main is
-
+module Main |=
 let f
     : Int -> Int
-    = match
-        x, y -> x end
-    end
-end
+    = @ ?
+        x, y -> x
+    ;
+;
 

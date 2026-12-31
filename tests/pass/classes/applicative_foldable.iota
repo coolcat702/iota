@@ -26,11 +26,11 @@
 module Main |=
 
 # with only `Monad m` in scope, `map` (Functor) and `pure` (Applicative) are available too
-let both_ways (m : Monad) : m Int -> m Int -> m Int
+let both_ways : [m : Monad] -> m Int -> m Int -> m Int
     = @ x, y -> bind (@ a -> map (add a) y ;) x ;
 ;
 
-let twice_via_return (m : Monad) : Int -> m Int
+let twice_via_return : [m : Monad] -> Int -> m Int
     = @ n -> return (mul n 2) ;
 ;
 

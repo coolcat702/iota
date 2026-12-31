@@ -1,4 +1,3 @@
-module Utils is
-
-import file math.iota
+module Utils |=
+import math.iota
 export Math

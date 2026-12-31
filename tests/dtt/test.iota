@@ -1,47 +1,17 @@
 # Data type tests for built-in types: Nat, Bool, Unit, Void, Equal, Sum
-# Test constructors and basic operations
+module Main |=
 
-module Main is
+let zero : Nat = Nat:Zero;
+let succ : Nat = Nat:Succ zero;
+let bool_false : Bool = Bool:False;
+let bool_true : Bool = Bool:True;
+let unit_value : Unit = Unit:Unit;
+let sum_example : Sum Nat Bool = Sum:Left zero;
 
-let main : IO Unit = do
-  > # Test Nat type (Natural numbers)
-  < println "Nat tests:"        > then
-  < println "Zero:"             > then
-  < printn                  > then   # Zero constructor
-  < println "Succ:"            > then
-  < printn                  > then   # S(Zero)
-  < printn                  > then   # S(S(Zero)) = 2
-  < println "Three:"           > then
-  < printn                  > then   # S(S(S(Zero))) = 3
-  
-  
-  > # Test Bool type (Boolean values)
-  < println "\nBool tests:"    > then
-  < println "False:"           > then
-  < printb                  > then   # False constructor
-  < println "True:"            > then
-  < printb                   > then   # True constructor
-  
-  
-  > # Test Unit type (singleton type)
-  < println "\nUnit tests:"    > then
-  < println "Unit:"           > then
-  < printu                  > then   # tt constructor
-  
-  
-  > # Note: Void has no constructors, so we skip testing constructors for it
-  
-  
-  > # Test Equal type (equality proof)
-  < println "\nEqual tests:"   > then
-  >   # We'll test the structure of Equal with a simple case later
-  < "Equal requires a type parameter and a value"    > then
-  
-  
-  > # Test Sum type (sum/types A + B)
-  < println "\nSum tests:"     > then
-  >   # Create a sum type: A = Nat, B = Bool
-  >   let _sum_example = Sum Nat Bool  > then
-  < "Sum(Nat, Bool) created"  > then
-
-end
+let main : IO Unit
+    = println (concat "Nat: " (concat (show zero) (concat " " (show succ))))
+    > then (println (concat "Bool: " (concat (show bool_false) (concat " " (show bool_true)))))
+    > then (println (show unit_value))
+    > then (println "Equal: Equal requires a type parameter and a value")
+    > then (println "Sum(Nat, Bool) created")
+;

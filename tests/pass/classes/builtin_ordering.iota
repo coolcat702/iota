@@ -10,8 +10,7 @@
 # out: True
 # out: True
 # out: 5
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = println (max 3 9)            > then
@@ -25,4 +24,4 @@ let main
     < println (eq "ab" "ab")       > then
     < println (eq (1 * 2) (1 * 2)) > then
     < println (abs -5)
-end
+;

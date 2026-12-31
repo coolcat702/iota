@@ -1,8 +1,7 @@
 # a function applied to itself
-module Main is
-
+module Main |=
 let f
     : Int -> Int
-    = fn x -> x x end
-end
+    = @ x -> x x ;
+;
 

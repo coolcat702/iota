@@ -1,8 +1,7 @@
 # there is no Mulable instance for String
-module Main is
-
+module Main |=
 let x
     : String
     = mul "a" "b"
-end
+;
 

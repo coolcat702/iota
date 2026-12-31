@@ -5,8 +5,7 @@
 # out: [7, 7, 7]
 # out: [10, 11, 12]
 # out: 1000
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = println (range 1 5)        > then
@@ -15,4 +14,4 @@ let main
     < println (repeat 3 [7])     > then
     < println (take 3 (from 10)) > then
     < println (len (range 0 1000))
-end
+;

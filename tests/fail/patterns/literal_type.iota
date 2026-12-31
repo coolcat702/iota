@@ -1,11 +1,11 @@
 # a Char pattern against an Int
-module Main is
-
+module Main |=
 let f
     : Int -> Int
-    = match
-        'a' -> 1 end
-        _ -> 0 end
-    end
-end
+    = @ ?
+        'a' -> 1  ?
+
+        _ -> 0
+    ;
+;
 

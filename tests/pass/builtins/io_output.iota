@@ -1,8 +1,7 @@
 # putstr, putstrln, print and println
 # out: abc
 # out: 42end
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = putstr "a"   > then
@@ -10,4 +9,4 @@ let main
     < putstrln "c" > then
     < print 42     > then
     < println "end"
-end
+;

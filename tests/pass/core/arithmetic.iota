@@ -5,8 +5,7 @@
 # out: 3
 # out: 2
 # out: 12
-module Main is
-
+module Main |=
 let main
     : IO Unit
     = println (add 2 3)  > then
@@ -15,4 +14,4 @@ let main
     < println (div 17 5) > then
     < println (mod 17 5) > then
     < println (add (mul 2 3) (sub 10 4))
-end
+;

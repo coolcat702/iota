@@ -1,7 +1,6 @@
 # there are no value-level infix operators
-module Main is
-
+module Main |=
 let x
     : Int
     = 1 + 2
-end
+;

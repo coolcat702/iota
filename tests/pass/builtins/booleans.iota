@@ -8,12 +8,10 @@
 # out: both
 # out: True
 # out: False
-module Main is
-
-let diverge a
-    : Int -> a
-    = fn n -> diverge n end
-end
+module Main |=
+let diverge : [a : Type] -> Int -> a
+    = @ n -> diverge n ;
+;
 
 let main
     : IO Unit
@@ -26,4 +24,4 @@ let main
     < println (cond (and (ls 1 2) (gr 3 2)) "both" "no") > then
     < println (or Bool:True (diverge 0))                 > then
     < println (and Bool:False (diverge 0))
-end
+;

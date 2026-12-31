@@ -1,8 +1,7 @@
 # a match with no cases
-module Main is
-
+module Main |=
 let f
     : Int -> Int
-    = match
-    end
-end
+    = @ ?
+    ;
+;

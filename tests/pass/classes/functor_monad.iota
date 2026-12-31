@@ -7,47 +7,46 @@
 # out: Right 10
 # out: Left div by zero
 # out: [1, 10, 2, 20]
-module Main is
-
+module Main |=
 let half
     : Int -> Maybe Int
-    = fn n -> cond (eq 0 (mod n 2)) (Maybe:Val (div n 2)) Maybe:Nil end
-end
+    = @ n -> cond (eq 0 (mod n 2)) (Maybe:Val (div n 2)) Maybe:Nil ;
+;
 
 let safe_div
     : Int -> Int -> Either String Int
-    = fn a, b -> cond (eq b 0) (Either:Left "div by zero") (Either:Right (div a b)) end
-end
+    = @ a, b -> cond (eq b 0) (Either:Left "div by zero") (Either:Right (div a b)) ;
+;
 
 let m1
     : Maybe Int
     = return 20 > bind half > bind half
-end
+;
 
 let m2
     : Maybe Int
     = return 21 > bind half > bind half
-end
+;
 
 let m3
     : Maybe Int
     = return 22 > bind half > bind half
-end
+;
 
 let e1
     : Either String Int
     = return 100 > bind (flip safe_div 5) > bind (flip safe_div 2)
-end
+;
 
 let e2
     : Either String Int
     = return 100 > bind (flip safe_div 0) > bind (flip safe_div 2)
-end
+;
 
 let l1
     : List Int
-    = bind (fn x -> [x, mul x 10] end) [1, 2]
-end
+    = bind (@ x -> [x, mul x 10] ;) [1, 2]
+;
 
 let main
     : IO Unit
@@ -59,4 +58,4 @@ let main
     < println e1 > then
     < println e2 > then
     < println l1
-end
+;

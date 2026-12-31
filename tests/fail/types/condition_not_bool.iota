@@ -1,8 +1,7 @@
 # cond needs a Bool
-module Main is
-
+module Main |=
 let x
     : Int
     = cond 1 2 3
-end
+;
 

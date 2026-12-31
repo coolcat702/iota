@@ -3,17 +3,19 @@
 # out: 2
 # out: 1
 # out: 0
-module Main is
-
+module Main |=
 let rank
     : Bool -> Bool -> Int
-    = match
-        Bool:True, Bool:True -> 3 end
-        Bool:True, _ -> 2 end
-        _, Bool:True -> 1 end
-        _, _ -> 0 end
-    end
-end
+    = @ ?
+        Bool:True, Bool:True -> 3  ?
+
+        Bool:True, _ -> 2  ?
+
+        _, Bool:True -> 1  ?
+
+        _, _ -> 0
+    ;
+;
 
 let main
     : IO Unit
@@ -21,4 +23,4 @@ let main
     < println (rank Bool:True Bool:False) > then
     < println (rank Bool:False Bool:True) > then
     < println (rank Bool:False Bool:False)
-end
+;

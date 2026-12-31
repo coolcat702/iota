@@ -1,16 +1,15 @@
 # an instance method that does not match the class
-module Main is
-
-class Describe a is
+module Main |=
+class Describe a |=
     let describe
         : a -> String
-    end
-end
+    ;
+;
 
-instance Describe Int is
+instance Describe Int |=
     let describe
         : Int -> Int
         = id
-    end
-end
+    ;
+;
 

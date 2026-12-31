@@ -1,10 +1,10 @@
 # error: is an alias
 module Main |=
 
-let Twin a : Type = (a * a);
+let Twin : (a : Type) -> Type = @a -> (a * a); ;
 
 instance Functor Twin |=
-    let map a b : (a -> b) -> Twin a -> Twin b
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> Twin a -> Twin b
         = @? f, (x * y) -> (f x * f y);
     ;
 ;

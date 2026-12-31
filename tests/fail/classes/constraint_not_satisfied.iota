@@ -1,21 +1,20 @@
 # a constrained function used at a type without an instance
-module Main is
-
-class Describe a is
+module Main |=
+class Describe a |=
     let describe
         : a -> String
-    end
-end
+    ;
+;
 
-instance Describe Int is
+instance Describe Int |=
     let describe
         : Int -> String
         = show
-    end
-end
+    ;
+;
 
 let x
     : String
     = describe Bool:True
-end
+;
 

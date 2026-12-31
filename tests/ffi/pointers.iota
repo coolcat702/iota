@@ -15,12 +15,12 @@ module Main |=
 
 import std/ffi.iota
 
-extern type Counter;
+let Counter : Type = _;
 
-type Color = UInt8 * UInt8 * UInt8 * UInt8;
-type Vector2 = Float32 * Float32;
-type Sprite = Color * Vector2 * Ptr Int8 * Int64;
-type Slice = Ptr UInt8 * Int32;
+let Color : Type = FFI:UInt8 * FFI:UInt8 * FFI:UInt8 * FFI:UInt8;
+let Vector2 : Type = FFI:Float32 * FFI:Float32;
+let Sprite : Type = Color * Vector2 * Ptr FFI:Int8 * FFI:Int64;
+let Slice : Type = Ptr FFI:UInt8 * FFI:Int32;
 
 extern "ffitest" "t_counter_new"
 let counter_new : Int -> IO (Ptr Counter) = _;
@@ -35,13 +35,13 @@ let open : Int -> Ptr (Ptr Counter) -> IO Int = _;
 extern "ffitest" "t_nothing"
 let nothing : IO (Ptr Counter) = _;
 extern "ffitest" "t_sum"
-let sum_ints : Ptr Int32 -> Int32 -> IO Int32 = _;
+let sum_ints : Ptr FFI:Int32 -> FFI:Int32 -> IO FFI:Int32 = _;
 extern "ffitest" "t_fill_f32"
-let fill : Ptr Float32 -> Int32 -> IO Unit = _;
+let fill : Ptr FFI:Float32 -> FFI:Int32 -> IO Unit = _;
 extern "ffitest" "t_bytes"
-let set_bytes : Ptr UInt8 -> IO Unit = _;
+let set_bytes : Ptr FFI:UInt8 -> IO Unit = _;
 extern "ffitest" "t_move"
-let move : Ptr Sprite -> Float32 -> IO Unit = _;
+let move : Ptr Sprite -> FFI:Float32 -> IO Unit = _;
 extern "ffitest" "t_print_sprite"
 let print_sprite : Ptr Sprite -> IO Unit = _;
 extern "ffitest" "t_slice"
@@ -49,18 +49,18 @@ let slice : IO Slice = _;
 extern "ffitest" "t_slice_sum"
 let slice_sum : Slice -> IO Int = _;
 extern "ffitest" "t_keep"
-let keep : Ptr Int8 -> IO Unit = _;
+let keep : Ptr FFI:Int8 -> IO Unit = _;
 extern "ffitest" "t_kept_len"
 let kept_len : IO Int = _;
 
 extern "iota" "alloc"
-let alloc_int : Int -> IO (Ptr Int32) = _;
+let alloc_int : Int -> IO (Ptr FFI:Int32) = _;
 extern "iota" "load"
-let load_int : Ptr Int32 -> IO Int32 = _;
+let load_int : Ptr FFI:Int32 -> IO FFI:Int32 = _;
 extern "iota" "store"
-let store_int : Ptr Int32 -> Int32 -> IO Unit = _;
+let store_int : Ptr FFI:Int32 -> FFI:Int32 -> IO Unit = _;
 extern "iota" "offset"
-let int_at : Ptr Int32 -> Int -> IO (Ptr Int32) = _;
+let int_at : Ptr FFI:Int32 -> Int -> IO (Ptr FFI:Int32) = _;
 
 extern "iota" "alloc"
 let alloc_slot : Int -> IO (Ptr (Ptr Counter)) = _;
@@ -68,18 +68,18 @@ extern "iota" "load"
 let load_slot : Ptr (Ptr Counter) -> IO (Ptr Counter) = _;
 
 extern "iota" "alloc"
-let alloc_f32 : Int -> IO (Ptr Float32) = _;
+let alloc_f32 : Int -> IO (Ptr FFI:Float32) = _;
 extern "iota" "load"
-let load_f32 : Ptr Float32 -> IO Float32 = _;
+let load_f32 : Ptr FFI:Float32 -> IO FFI:Float32 = _;
 extern "iota" "offset"
-let f32_at : Ptr Float32 -> Int -> IO (Ptr Float32) = _;
+let f32_at : Ptr FFI:Float32 -> Int -> IO (Ptr FFI:Float32) = _;
 
 extern "iota" "alloc"
-let alloc_u8 : Int -> IO (Ptr UInt8) = _;
+let alloc_u8 : Int -> IO (Ptr FFI:UInt8) = _;
 extern "iota" "load"
-let load_u8 : Ptr UInt8 -> IO UInt8 = _;
+let load_u8 : Ptr FFI:UInt8 -> IO FFI:UInt8 = _;
 extern "iota" "offset"
-let u8_at : Ptr UInt8 -> Int -> IO (Ptr UInt8) = _;
+let u8_at : Ptr FFI:UInt8 -> Int -> IO (Ptr FFI:UInt8) = _;
 
 extern "iota" "alloc"
 let alloc_sprite : Int -> IO (Ptr Sprite) = _;
@@ -122,10 +122,10 @@ let out_params : IO Unit
 ;
 
 # arrays
-let put : Ptr Int32 -> Int -> Int -> IO Unit
+let put : Ptr FFI:Int32 -> Int -> Int -> IO Unit
     = @ xs, i, v -> bind (@ p -> store_int p v ;) (int_at xs i) ;
 ;
-let ints : Ptr Int32 -> IO Unit
+let ints : Ptr FFI:Int32 -> IO Unit
     = @ xs ->
         put xs 0 10 > then
         < put xs 1 20 > then
@@ -133,7 +133,7 @@ let ints : Ptr Int32 -> IO Unit
         < bind (@ s -> println s ;) (sum_ints xs 3) ;
 ;
 
-let floats : Ptr Float32 -> IO Unit
+let floats : Ptr FFI:Float32 -> IO Unit
     = @ xs ->
         fill xs 4 > then
         < bind (@ a ->
@@ -142,7 +142,7 @@ let floats : Ptr Float32 -> IO Unit
             (bind load_f32 (f32_at xs 1)) ;) (load_f32 xs) ;
 ;
 
-let bytes : Ptr UInt8 -> IO Unit
+let bytes : Ptr FFI:UInt8 -> IO Unit
     = @ b ->
         set_bytes b > then
         < bind (@ x ->
@@ -153,14 +153,14 @@ let bytes : Ptr UInt8 -> IO Unit
 let show_loaded : Sprite -> IO Unit
     = @ ? ((r * g * b * a) * (x * y) * label * hi * lo) -> line [show r, show x] ;
 ;
-let sprite_with : Ptr Int8 -> Ptr Sprite -> IO Unit
+let sprite_with : Ptr FFI:Int8 -> Ptr Sprite -> IO Unit
     = @ label, s ->
         store_sprite s ((10 * 20 * 30 * 40) * (1.5 * 2.0) * label * (1 * 705032704)) > then
         < move s 2.0 > then
         < print_sprite s > then
         < bind show_loaded (load_sprite s) ;
 ;
-let sprite : Ptr Int8 -> IO Unit
+let sprite : Ptr FFI:Int8 -> IO Unit
     = @ label -> FFI:using (alloc_sprite 1) (sprite_with label) ;
 ;
 
@@ -168,14 +168,14 @@ let show_slice : Slice -> IO Unit
     = @ ? (data * n) -> bind (@ s -> line [show n, show s] ;) (slice_sum (data * n)) ;
 ;
 
-let retained : Ptr Int8 -> IO Unit
+let retained : Ptr FFI:Int8 -> IO Unit
     = @ p ->
         keep p > then
         < bind (@ s ->
           bind (@ n -> line [s, show n] ;) kept_len ;) (FFI:from_cstring p) ;
 ;
 
-let compare : Ptr Int32 -> IO Unit
+let compare : Ptr FFI:Int32 -> IO Unit
     = @ p -> bind (@ q -> line [show (FFI:same p p), show (FFI:same p q)] ;) (int_at p 1) ;
 ;
 
