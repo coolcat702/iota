@@ -414,10 +414,11 @@ impl Elab {
 				Rc::new(Value::Type(l.succ())),
 			));
 		}
-		if self.ctor_pun.iter().any(|p| p == name) {
-			if let Some(entry) = self.pun_entry(name) {
-				return self.infer_global_entry(cx, entry);
-			}
+		if name.starts_with(':') {
+			return eerr(
+				span,
+				format!("cannot infer the constructor type for `{name}`; write `Type:Ctor`"),
+			);
 		}
 		let Some(entry) = self.lookup(name) else {
 			return Err(ElabError::new(format!("unbound name `{name}`")).at(span));
@@ -677,33 +678,102 @@ impl Elab {
 		(s, args)
 	}
 
-	/// An application. `Pair (2 * 2)` may mean the type `Pair` applied to a type or, when a
-	/// type `Pair` has a constructor `Pair`, the constructor applied to a value. It is read as
-	/// the type first, as it always was; if that fails, as the constructor.
 	fn elab_app(&mut self, cx: &Ctx, s: S, expected: Option<&V>) -> ER<(T, V)> {
-		let mark = self.mark();
-		let first = self.elab_app_once(cx, s, expected);
-		let Err(_) = &first else {
-			return first;
-		};
-		let (head, args) = self.collect_app(s);
-		let mut puns = Vec::new();
-		for part in std::iter::once(head).chain(args) {
-			if let Node::Name(n) = node(part) {
-				if self.local(cx, &n).is_none() && self.pun_entry(&n).is_some() {
-					puns.push(n);
+		self.elab_app_once(cx, s, expected)
+	}
+
+	/// Find the constructor `ctor` of the kernel data type `data`. The source constructor
+	/// entries carry the binder kinds needed for implicit argument insertion; they live in
+	/// `globals` under the source type name, which may differ from the kernel name by a module
+	/// prefix, so scan by kernel name and index.
+	pub(super) fn ctor_entry_in_data(
+		&self,
+		data: &crate::dtt::term::Name,
+		ctor: &str,
+	) -> Option<GEntry> {
+		let d = self.k.datas.get(data)?;
+		let idx = d.ctors.iter().position(|c| c.name.as_ref() == ctor)?;
+		let binders = self.globals.values().find_map(|e| match e {
+			GEntry::Ctor {
+				data: dd,
+				idx: ii,
+				binders,
+			} if dd == data && *ii == idx => Some(binders.clone()),
+			_ => None,
+		})?;
+		Some(GEntry::Ctor {
+			data: data.clone(),
+			idx,
+			binders,
+		})
+	}
+
+	/// The data type at the end of an expected type. A bare constructor value is expected at a
+	/// function type whose result is the data type; a constructor application is expected at
+	/// the data type directly. Strip Pi binders for the first case.
+	fn expected_data_head(
+		&mut self,
+		cx: &Ctx,
+		exp: &V,
+		span: Span,
+	) -> ER<crate::dtt::term::Name> {
+		let mut cur = self.whnf(exp)?;
+		for _ in 0..64 {
+			match &*cur {
+				Value::Data(n, _, _) => return Ok(n.clone()),
+				Value::Pi(_, _, cl) => {
+					cur = self.k.inst(cl, var(cx.depth()))?;
+					cur = self.whnf(&cur)?;
 				}
+				Value::Neutral(Head::Meta(_), _) => {
+					return eerr(
+						span,
+						"cannot infer the constructor type; write `Type:Ctor`",
+					);
+				}
+				_ => break,
 			}
 		}
-		if puns.is_empty() {
-			return first;
+		let shown = self.show_in(cx, &cur);
+		eerr(
+			span,
+			format!("expected a data type for `:Ctor`, found `{shown}`; write `Type:Ctor`"),
+		)
+	}
+
+	/// Resolve `:Ctor` against the expected type. Returns the constructor entry, its data
+	/// type, its index and whether it has an explicit field.
+	fn resolve_inferred_ctor(
+		&mut self,
+		cx: &Ctx,
+		name: &str,
+		exp: &V,
+		span: Span,
+	) -> ER<(GEntry, crate::dtt::term::Name, usize, bool)> {
+		let ctor = name.strip_prefix(':').unwrap_or(name);
+		if matches!(&*self.whnf(exp)?, Value::Neutral(Head::Meta(_), _)) {
+			return eerr(
+				span,
+				"cannot infer the constructor type; write `Type:Ctor`",
+			);
 		}
-		self.rollback(mark);
-		let kept = self.ctor_pun.len();
-		self.ctor_pun.extend(puns);
-		let second = self.elab_app_once(cx, s, expected);
-		self.ctor_pun.truncate(kept);
-		second
+		let dname = self.expected_data_head(cx, exp, span)?;
+		let Some(entry) = self.ctor_entry_in_data(&dname, ctor) else {
+			return eerr(
+				span,
+				format!("data type `{dname}` has no constructor `{ctor}`"),
+			);
+		};
+		let GEntry::Ctor { idx, binders, .. } = &entry else {
+			unreachable!()
+		};
+		let idx = *idx;
+		let has_field = self
+			.ctor_fields
+			.get(&(dname.clone(), idx))
+			.copied()
+			.unwrap_or(binders.last() == Some(&Binder::Explicit));
+		Ok((entry, dname, idx, has_field))
 	}
 
 	fn elab_app_once(&mut self, cx: &Ctx, s: S, expected: Option<&V>) -> ER<(T, V)> {
@@ -739,7 +809,28 @@ impl Elab {
 			}
 		}
 
-		let (mut ft, mut fty) = if named.is_empty() {
+		let inferred_head = match node(head) {
+			Node::Name(n) if n.starts_with(':') => Some(n),
+			Node::Lit(Literal::Constructor(q))
+				if q.0.len() == 1 && q.0[0].starts_with(':') => Some(q.0[0].clone()),
+			_ => None,
+		};
+		let (mut ft, mut fty) = if let Some(n) = inferred_head {
+			if !named.is_empty() {
+				return eerr(
+					span,
+					"`[name = ..]` implicit arguments cannot be passed to an inferred constructor",
+				);
+			}
+			let Some(exp) = expected else {
+				return eerr(
+					span,
+					format!("cannot infer the constructor type for `{n}`; write `Type:Ctor`"),
+				);
+			};
+			let (entry, _, _, _) = self.resolve_inferred_ctor(cx, &n, exp, span)?;
+			self.infer_global_entry(cx, entry)?
+		} else if named.is_empty() {
 			self.infer(cx, head)?
 		} else {
 			self.infer_head_named(cx, head, &named)?
@@ -884,6 +975,37 @@ impl Elab {
 
 	fn check_inner(&mut self, cx: &Ctx, s: S, exp: &V, span: Span) -> ER<T> {
 		match node(s) {
+			Node::Name(n) if n.starts_with(':') => {
+				let (entry, _dname, _idx, has_field) =
+					self.resolve_inferred_ctor(cx, &n, exp, span)?;
+				if has_field && matches!(&**exp, Value::Data(..)) {
+					let ctor = n.strip_prefix(':').unwrap_or(&n);
+					return eerr(
+						span,
+						format!("constructor `{ctor}` needs a field; write `{n} (...)`"),
+					);
+				}
+				let (t, ty) = self.infer_global_entry(cx, entry)?;
+				self.subsume(cx, &ty, exp, span)?;
+				return Ok(t);
+			}
+			Node::Lit(Literal::Constructor(q))
+				if q.0.len() == 1 && q.0[0].starts_with(':') =>
+			{
+				let n = q.0[0].clone();
+				let (entry, _dname, _idx, has_field) =
+					self.resolve_inferred_ctor(cx, &n, exp, span)?;
+				if has_field && matches!(&**exp, Value::Data(..)) {
+					let ctor = n.strip_prefix(':').unwrap_or(&n);
+					return eerr(
+						span,
+						format!("constructor `{ctor}` needs a field; write `{n} (...)`"),
+					);
+				}
+				let (t, ty) = self.infer_global_entry(cx, entry)?;
+				self.subsume(cx, &ty, exp, span)?;
+				return Ok(t);
+			}
 			Node::Fn(x, body) => {
 				if let Value::Pi(q, dom, cl) = &**exp {
 					let cx2 = cx.bind(&x.item, dom.clone(), *q);

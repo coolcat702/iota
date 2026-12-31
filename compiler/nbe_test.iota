@@ -90,11 +90,11 @@ import std/str.iota
 
 # ---- the tables ----
 
-let ctor : Name -> Int -> Int -> CtorDecl
+let ctor : Terms:Name -> Int -> Int -> CtorDecl
     = @ n, np, nf -> CtorDecl:CtorDecl (n * Terms:ty Levels:zero * np * nf) ;
 ;
 
-let data_decl : Name -> List CtorDecl -> DataDecl
+let data_decl : Terms:Name -> List CtorDecl -> DataDecl
     = @ n, cs -> DataDecl:DataDecl (n * 0 * Terms:ty Levels:zero * [] * cs * Levels:zero) ;
 ;
 
@@ -114,8 +114,8 @@ let nat : Term = Terms:data "Nat" [];
 let v0 : Term = Terms:var 0;
 let v1 : Term = Terms:var 1;
 let lit : Int -> Term = @ n -> Terms:nat n ;;
-let g : Name -> Term = @ n -> Terms:global n [] ;;
-let split : Name -> Int -> List (Int * Term) -> Term
+let g : Terms:Name -> Term = @ n -> Terms:global n [] ;;
+let split : Terms:Name -> Int -> List (Int * Term) -> Term
     = @ data, v, bs -> Term:TSplit (data * v * bs) ;
 ;
 let prim : Prim -> Term -> Term -> Term

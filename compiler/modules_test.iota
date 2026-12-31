@@ -10,11 +10,11 @@ module Main |=
 import modules.iota
 import std/str.iota
 
-let names : List (String * Program) -> String
+let names : List (String * Ast:Program) -> String
     = @files -> Str:join " " (map fst files);
 ;
 
-let show_result : Either (List String) (List (String * Program)) -> String
+let show_result : Either (List String) (List (String * Ast:Program)) -> String
     = @ ? Either:Right files -> concat "files: " (names files)
         ? Either:Left errs -> concat "errors: " (Str:join " | " errs)
     ;

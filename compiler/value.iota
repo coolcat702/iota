@@ -21,97 +21,116 @@ import term.iota
 # the values of the variables in scope (newest first), and the levels the level parameters of
 # the current definition stand for
 export Env
-type Env v = Env (List v * List Level);
+let Env : (v : Type) -> Type
+    = Env
+& Env : (List v * List Level) -> Env v
+;
 
 # an environment and a term that has one more variable free than the environment has
 export Closure
-type Closure v = Closure (Env v * Term);
+let Closure : (v : Type) -> Type
+    = Closure
+& Closure : (Env v * Term) -> Closure v
+;
 
 # a branch of a stuck case: the constructor, and the environment and body it was met with
 export StuckBranch
-type StuckBranch v = StuckBranch (Int * Env v * Term);
+let StuckBranch : (v : Type) -> Type
+    = StuckBranch
+& StuckBranch : (Int * Env v * Term) -> StuckBranch v
+;
 
 # a case analysis that is stuck on its scrutinee: the data type ("" for a sigma), the scrutinee
 # and the branches
 export StuckCase
-type StuckCase v = StuckCase (Name * v * List (StuckBranch v));
+let StuckCase : (v : Type) -> Type
+    = StuckCase
+& StuckCase : (Terms:Name * v * List (StuckBranch v)) -> StuckCase v
+;
 
 export Head
-type Head v
-    = HVar Int
-    + HGlobal (Name * List Level)
-    + HMeta Int
-    + HPrim Prim
-    # a pattern variable of a hint
-    + HPat Int
-    + HCase (StuckCase v)
+let Head : (v : Type) -> Type
+    = HVar + HGlobal + HMeta + HPrim + HPat + HCase
+& HVar : Int -> Head v
+& HGlobal : (Terms:Name * List Level) -> Head v
+& HMeta : Int -> Head v
+& HPrim : Prim -> Head v
+# a pattern variable of a hint
+& HPat : Int -> Head v
+& HCase : StuckCase v -> Head v
 ;
 
 export Elim
-type Elim v = ElApp v + ElFst + ElSnd;
+let Elim : (v : Type) -> Type
+    = ElApp + ElFst + ElSnd
+& ElApp : v -> Elim v
+& ElFst : Elim v
+& ElSnd : Elim v
+;
 
 export Value
-type Value
-    = VType Level
-    + VPi (Qty * Value * Closure Value)
-    + VSigma (Qty * Value * Closure Value)
-    + VLam (Qty * Closure Value)
-    + VPair (Value * Value)
-    + VLit Lit
-    # a (possibly partially applied) data type
-    + VData (Name * List Level * List Value)
-    # a (possibly partially applied) constructor: parameters, then fields
-    + VCon (Name * Int * List Level * List Value)
-    + VNeutral (Head Value * List (Elim Value))
+let Value : Type
+    = VType + VPi + VSigma + VLam + VPair + VLit + VData + VCon + VNeutral
+& VType : Level -> Value
+& VPi : (Qty * Value * Closure Value) -> Value
+& VSigma : (Qty * Value * Closure Value) -> Value
+& VLam : (Qty * Closure Value) -> Value
+& VPair : (Value * Value) -> Value
+& VLit : Lit -> Value
+# a (possibly partially applied) data type
+& VData : (Terms:Name * List Level * List Value) -> Value
+# a (possibly partially applied) constructor: parameters, then fields
+& VCon : (Terms:Name * Int * List Level * List Value) -> Value
+& VNeutral : (Head Value * List (Elim Value)) -> Value
 ;
 
 # ---- environments ----
 
 export env_new
-let env_new v : List Level -> Env v
+let env_new : [v : Type] -> List Level -> Env v
     = @ lvls -> Env:Env ([] * lvls) ;
 ;
 
 export env_push
-let env_push v : Env v -> v -> Env v
+let env_push : [v : Type] -> Env v -> v -> Env v
     = @ ? Env:Env (vals * lvls), x -> Env:Env (List:Cons (x * vals) * lvls) ;
 ;
 
 export env_vals
-let env_vals v : Env v -> List v
+let env_vals : [v : Type] -> Env v -> List v
     = @ ? Env:Env (vals * _) -> vals ;
 ;
 
 export env_lvls
-let env_lvls v : Env v -> List Level
+let env_lvls : [v : Type] -> Env v -> List Level
     = @ ? Env:Env (_ * lvls) -> lvls ;
 ;
 
 # how many variables the environment binds
 export env_len
-let env_len v : Env v -> Int
+let env_len : [v : Type] -> Env v -> Int
     = @ e -> len (env_vals e) ;
 ;
 
 # the value of the variable with de Bruijn index `i`
 export env_get
-let env_get v : Env v -> Int -> Maybe v
+let env_get : [v : Type] -> Env v -> Int -> Maybe v
     = @ e, i -> nth_of i (env_vals e) ;
 ;
 
-let nth_of a : Int -> List a -> Maybe a
+let nth_of : [a : Type] -> Int -> List a -> Maybe a
     = @ ? _, []                  -> Maybe:Nil
         ? i, List:Cons (x * xs)  -> cond (eq i 0) (Maybe:Val x) (nth_of (pred i) xs)
     ;
 ;
 
 export closure_env
-let closure_env v : Closure v -> Env v
+let closure_env : [v : Type] -> Closure v -> Env v
     = @ ? Closure:Closure (e * _) -> e ;
 ;
 
 export closure_body
-let closure_body v : Closure v -> Term
+let closure_body : [v : Type] -> Closure v -> Term
     = @ ? Closure:Closure (_ * b) -> b ;
 ;
 

@@ -71,7 +71,7 @@ let meter_depth_of : Meter -> Int
     = @ m -> Kern:meter_depth m ;
 ;
 
-let name_is : Name -> List Value -> Bool
+let name_is : Terms:Name -> List Value -> Bool
     = @ n, args -> eq n "f" ;
 ;
 

@@ -1,13 +1,19 @@
 module A |=
 export T
-type T = X Int + Y;
-type V = P + Q;
+let T : Type
+    = X + Y
+& X : Int -> T
+& Y : T
+;
+let V : Type
+    = P + Q
+& P : V
+& Q : V
+;
 ;
 
 module Main |=
-let f : T -> Int = @ ? T:X n -> n ? T:Y -> 0 ? V:P -> 2 ? A:T:X m -> m ;
-;
-let g : V -> Int = @ ? V:Q -> 1 ;
-;
+let f : T -> Int = @ ? T:X n -> n ? T:Y -> 0 ? V:P -> 2 ? A:T:X m -> m ; ;
+let g : V -> Int = @ ? V:Q -> 1 ; ;
 let main : Int = 0;
 ;

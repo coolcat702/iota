@@ -149,8 +149,6 @@ enum Token {
 	In,
 	#[token(";")]
 	Semi,
-	#[token("type")]
-	TypeKw,
 	#[token("class")]
 	Class,
 	#[token("instance")]
@@ -240,7 +238,6 @@ impl fmt::Display for Token {
 			Token::Let => write!(f, "Keyword 'let'"),
 			Token::In => write!(f, "Keyword 'in'"),
 			Token::Semi => write!(f, "Symbol ';'"),
-			Token::TypeKw => write!(f, "Keyword 'type'"),
 			Token::Class => write!(f, "Keyword 'class'"),
 			Token::Instance => write!(f, "Keyword 'instance'"),
 			Token::Module => write!(f, "Keyword 'module'"),
@@ -408,6 +405,17 @@ pub struct Binding {
 	pub foreign: Option<ForeignLink>,
 }
 
+/// One `let` or `&` member before we know whether it belongs to a normal group or a data
+/// declaration. `has_eq` is false only for a constructor signature `& C : T`.
+struct RawMember {
+	name: Spanned<String>,
+	constraints: Vec<Spanned<Constraint>>,
+	typ: Option<Spanned<Type>>,
+	value: Option<Spanned<Expr>>,
+	has_eq: bool,
+	span: Span,
+}
+
 /// Where a foreign declaration is implemented.
 #[derive(Serialize, Debug, Clone)]
 pub struct ForeignLink {
@@ -516,6 +524,7 @@ pub enum Type {
 	/// A constructor with an explicit result type: `IntLit Int : Expr Int`.
 	Annot(Box<Spanned<Type>>, Box<Spanned<Type>>),
 	/// The clauses of a type-level function: `@ ? p1, p2 -> rhs ? ... ;`.
+	#[allow(dead_code)]
 	Match(Vec<(Vec<Spanned<Type>>, Spanned<Type>)>),
 	/// A term in type position: a lambda, `@ ?`, a char/string/float literal, a list.
 	/// Types are terms.
@@ -919,19 +928,9 @@ impl Parser {
 					span: Span::new(self.source_id, start.start, item.span.end),
 				})
 			}
-			// `let Vec (n : Nat) a : Type = ...`: a type is a definition like any other, named
-			// with a capital
-			Some(Token::Let) if self.let_defines_type() => self.parse_type_def(registry),
-			Some(Token::Let) => {
-				let binding = self.parse_binding(registry, false, false)?;
-				Some(Spanned {
-					item: TopLevel::Binding(binding.item),
-					span: Span::new(self.source_id, start.start, binding.span.end),
-				})
-			}
+			Some(Token::Let) => self.parse_let_group(registry),
 			// `extern` is only special here, where an identifier is otherwise an error
 			Some(Token::Ident(word)) if word == "extern" => self.parse_extern(registry),
-			Some(Token::TypeKw) => self.parse_type_def(registry),
 			Some(Token::Class) => self.parse_class_def(registry).map(
 				|Spanned {
 				     item: (name, generics, supers, bindings),
@@ -967,13 +966,10 @@ impl Parser {
 		}
 	}
 
-	/// `extern "library" "symbol" let name : Type = _;` or `extern type Name;`
+	/// `extern "library" "symbol" let name : Type = _;`
 	fn parse_extern(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<TopLevel>> {
 		let start = self.span_at_pos();
 		self.skip();
-		if self.next_is(&Token::TypeKw) {
-			return self.parse_opaque_type(registry, start);
-		}
 		let mut string = |p: &mut Self, what: &str| match p.peek().cloned() {
 			Some(Spanned {
 				item: Token::StringLit(s),
@@ -1010,28 +1006,6 @@ impl Parser {
 		})
 	}
 
-	fn parse_opaque_type(
-		&mut self,
-		registry: &mut SourceRegistry,
-		start: Span,
-	) -> Option<Spanned<TopLevel>> {
-		self.eat(registry, &Token::TypeKw)?;
-		let name = self.parse_qualified(registry)?;
-		let end = self.eat(registry, &Token::Semi)?.end;
-		let body = Spanned {
-			item: Type::Unit,
-			span: name.span,
-		};
-		let header = TypeHeader {
-			opaque: true,
-			..TypeHeader::default()
-		};
-		Some(Spanned {
-			item: TopLevel::TypeDef(name, Vec::new(), body, header),
-			span: Span::new(self.source_id, start.start, end),
-		})
-	}
-
 	fn parse_module(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<TopLevel>> {
 		let start = self.peek().unwrap().span;
 		self.eat(registry, &Token::Module)?;
@@ -1054,6 +1028,367 @@ impl Parser {
 		})
 	}
 
+	/// A top-level `let` group. A bodyless `& Ctor : type` member makes it a data
+	/// declaration and lowers it to the existing `TypeDef` AST; otherwise it is a normal
+	/// binding with `&` helper clauses.
+	fn parse_let_group(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<TopLevel>> {
+		let start = self.peek()?.span;
+		let head = self.parse_raw_member(registry, true, false)?;
+		let mut members = Vec::new();
+		while self.next_is(&Token::Amp) {
+			members.push(self.parse_raw_member(registry, false, true)?);
+		}
+		let semi = self.eat(registry, &Token::Semi)?;
+		let span = Span::new(self.source_id, start.start, semi.end);
+
+		if members.iter().any(|m| !m.has_eq) {
+			return self.build_data_decl(registry, head, members, span);
+		}
+
+		let typ = head.typ.unwrap_or_else(|| Spanned {
+			item: Type::Hole,
+			span: head.name.span,
+		});
+		let mut with_clauses = Vec::new();
+		for m in members {
+			let mt = m.typ.unwrap_or_else(|| Spanned {
+				item: Type::Hole,
+				span: m.name.span,
+			});
+			with_clauses.push(Spanned {
+				item: Binding {
+					name: m.name,
+					constraints: m.constraints,
+					typ: mt,
+					value: m.value,
+					with_clauses: Vec::new(),
+					foreign: None,
+				},
+				span: m.span,
+			});
+		}
+		Some(Spanned {
+			item: TopLevel::Binding(Binding {
+				name: head.name,
+				constraints: head.constraints,
+				typ,
+				value: head.value,
+				with_clauses,
+				foreign: None,
+			}),
+			span,
+		})
+	}
+
+	fn parse_raw_member(
+		&mut self,
+		registry: &mut SourceRegistry,
+		is_head: bool,
+		is_with: bool,
+	) -> Option<RawMember> {
+		let start = self.peek()?.span;
+		if is_with {
+			self.eat(registry, &Token::Amp)?;
+		} else {
+			self.eat(registry, &Token::Let)?;
+		}
+		let name = self.parse_ident(registry)?;
+		let mut constraints = Vec::new();
+		let typ = if self.next_is(&Token::Colon) {
+			self.eat(registry, &Token::Colon)?;
+			Some(self.parse_signature(registry, &mut constraints)?)
+		} else {
+			None
+		};
+		let (value, has_eq) = if is_head {
+			self.eat(registry, &Token::Eq)?;
+			(self.parse_raw_value(registry)?, true)
+		} else if self.next_is(&Token::Eq) {
+			self.eat(registry, &Token::Eq)?;
+			(self.parse_raw_value(registry)?, true)
+		} else {
+			(None, false)
+		};
+		let end = self.peek().map(|t| t.span).unwrap_or(start).end;
+		Some(RawMember {
+			name,
+			constraints,
+			typ,
+			value,
+			has_eq,
+			span: Span::new(self.source_id, start.start, end),
+		})
+	}
+
+	fn parse_raw_value(&mut self, registry: &mut SourceRegistry) -> Option<Option<Spanned<Expr>>> {
+		if self.next_is(&Token::At) && !self.nth_is(1, &Token::Question) {
+			return Some(Some(self.parse_lambda(registry)?));
+		}
+		if self.next_is(&Token::Underscore)
+			&& matches!(
+				self.peek_at(1).map(|t| &t.item),
+				Some(Token::Semi | Token::Amp)
+			)
+		{
+			self.skip();
+			return Some(None);
+		}
+		Some(Some(self.parse_expr(registry)?))
+	}
+
+	fn build_data_decl(
+		&mut self,
+		registry: &mut SourceRegistry,
+		head: RawMember,
+		members: Vec<RawMember>,
+		span: Span,
+	) -> Option<Spanned<TopLevel>> {
+		let typ = match head.typ {
+			Some(t) => t,
+			None => {
+				self.error(registry, "a data declaration needs a type: `let D : Type = ...`", head.name.span);
+				return None;
+			}
+		};
+		if !head.constraints.is_empty() {
+			self.error(
+				registry,
+				"data parameters are explicit; write `(a : Type) -> Type` in the data type",
+				typ.span,
+			);
+			return None;
+		}
+		let params = match self.data_type_params(&typ) {
+			Ok(p) => p,
+			Err((msg, sp)) => {
+				self.error(registry, &msg, sp);
+				return None;
+			}
+		};
+		let body = match head.value {
+			Some(v) => v,
+			None => {
+				self.error(registry, "a data declaration needs a constructor sum", head.name.span);
+				return None;
+			}
+		};
+		let names = match self.ctor_names(&body) {
+			Some(ns) if !ns.is_empty() => ns,
+			_ => {
+				self.error(
+					registry,
+					"a data declaration body must be a sum of bare constructor names",
+					body.span,
+				);
+				return None;
+			}
+		};
+
+		for (i, (name, sp)) in names.iter().enumerate() {
+			if names[..i].iter().any(|(n, _)| n == name) {
+				self.error(
+					registry,
+					&format!("constructor `{name}` appears twice in the body"),
+					*sp,
+				);
+				return None;
+			}
+		}
+		for m in &members {
+			if m.has_eq {
+				self.error(
+					registry,
+					"a data declaration cannot mix constructors and helpers",
+					m.span,
+				);
+				return None;
+			}
+			if m.constraints.len() > 0 {
+				self.error(
+					registry,
+					"a constructor type cannot start with implicit binders",
+					m.span,
+				);
+				return None;
+			}
+			if m.typ.is_none() {
+				self.error(
+					registry,
+					"a constructor signature needs a type: `& C : ...`",
+					m.name.span,
+				);
+				return None;
+			}
+		}
+		for (i, m) in members.iter().enumerate() {
+			if members[..i].iter().any(|x| x.name.item == m.name.item) {
+				self.error(
+					registry,
+					&format!("constructor `{}` has more than one `&` signature", m.name.item),
+					m.name.span,
+				);
+				return None;
+			}
+		}
+
+		let mut arms: Vec<Spanned<Type>> = Vec::new();
+		for (name, sp) in &names {
+			let member = match members.iter().find(|m| m.name.item == *name) {
+				Some(m) => m,
+				None => {
+					self.error(
+						registry,
+						&format!("constructor `{name}` has no `&` signature"),
+						*sp,
+					);
+					return None;
+				}
+			};
+			let ct = member.typ.as_ref()?;
+			let arm = match self.data_ctor_arm(name, member.name.span, ct) {
+				Ok(a) => a,
+				Err((msg, s)) => {
+					self.error(registry, &msg, s);
+					return None;
+				}
+			};
+			arms.push(arm);
+		}
+		for m in &members {
+			if !names.iter().any(|(n, _)| *n == m.name.item) {
+				self.error(
+					registry,
+					&format!("`&` binding `{}` is not in the constructor sum", m.name.item),
+					m.name.span,
+				);
+				return None;
+			}
+		}
+
+		let mut body_t = arms.remove(0);
+		for arm in arms {
+			let sp = Span::new(self.source_id, body_t.span.start, arm.span.end);
+			body_t = Spanned {
+				item: Type::Sum(Box::new(body_t), Box::new(arm)),
+				span: sp,
+			};
+		}
+		let mut param_names = Vec::new();
+		let mut param_kinds = Vec::new();
+		let mut param_quants = Vec::new();
+		for (pname, psp, kind, q) in params {
+			param_names.push(Spanned { item: pname, span: psp });
+			param_kinds.push(Some(kind));
+			param_quants.push(q);
+		}
+		let header = TypeHeader {
+			param_kinds,
+			param_quantities: param_quants,
+			result_kind: Some(KindAst::Type),
+			opaque: false,
+		};
+		Some(Spanned {
+			item: TopLevel::TypeDef(qualified_string(head.name), param_names, body_t, header),
+			span,
+		})
+	}
+
+	fn data_type_params(
+		&self,
+		t: &Spanned<Type>,
+	) -> Result<Vec<(String, Span, KindAst, Quantity)>, (String, Span)> {
+		let mut out = Vec::new();
+		let mut cur = t;
+		while let Type::Pi(q, name, dom, rest) = &cur.item {
+			if *q == Quantity::One {
+				return Err(("linear binders are not supported yet".into(), cur.span));
+			}
+			out.push((name.clone(), dom.span, self.type_to_kind(dom), *q));
+			cur = rest;
+		}
+		if !matches!(&cur.item, Type::Var(n) if n == "Type") {
+			return Err((
+				"the result kind of a data type must be `Type`, with explicit `(x : K) ->` parameters".into(),
+				cur.span,
+			));
+		}
+		Ok(out)
+	}
+
+	fn type_to_plain_kind(&self, t: &Spanned<Type>) -> Option<KindAst> {
+		match &t.item {
+			Type::Var(n) if n == "Type" => Some(KindAst::Type),
+			Type::Var(n) if !n.contains(':') => Some(KindAst::Data(n.clone())),
+			Type::Fn(a, b) => Some(KindAst::Arrow(
+				Box::new(self.type_to_plain_kind(a)?),
+				Box::new(self.type_to_plain_kind(b)?),
+			)),
+			_ => None,
+		}
+	}
+
+	fn type_to_kind(&self, t: &Spanned<Type>) -> KindAst {
+		self.type_to_plain_kind(t)
+			.unwrap_or_else(|| KindAst::Term(TypeAnn(Box::new(t.clone()))))
+	}
+
+	fn ctor_names(&self, e: &Spanned<Expr>) -> Option<Vec<(String, Span)>> {
+		match &e.item {
+			Expr::Qualified(q) if q.0.len() == 1 && !q.0[0].contains(':') => {
+				Some(vec![(q.0[0].clone(), e.span)])
+			}
+			Expr::Type(t) => self.ctor_names_in_type(t),
+			_ => None,
+		}
+	}
+
+	fn ctor_names_in_type(&self, t: &Spanned<Type>) -> Option<Vec<(String, Span)>> {
+		match &t.item {
+			Type::Var(n) if !n.contains(':') => Some(vec![(n.clone(), t.span)]),
+			Type::Sum(a, b) => {
+				let mut v = self.ctor_names_in_type(a)?;
+				v.extend(self.ctor_names_in_type(b)?);
+				Some(v)
+			}
+			_ => None,
+		}
+	}
+
+	fn data_ctor_arm(
+		&self,
+		name: &str,
+		name_span: Span,
+		ct: &Spanned<Type>,
+	) -> Result<Spanned<Type>, (String, Span)> {
+		let (field, result): (Option<Spanned<Type>>, Spanned<Type>) = match &ct.item {
+			Type::Fn(f, r) => {
+				if matches!(r.item, Type::Fn(..)) {
+					return Err((
+						"a constructor has one field: write a product, or put a function field in parentheses".into(),
+						ct.span,
+					));
+				}
+				(Some((**f).clone()), (**r).clone())
+			}
+			_ => (None, ct.clone()),
+		};
+		let ctor = Spanned {
+			item: Type::Var(name.to_string()),
+			span: name_span,
+		};
+		let inner = match field {
+			Some(f) => Spanned {
+				span: ct.span,
+				item: Type::App(Box::new(ctor), Box::new(f)),
+			},
+			None => ctor,
+		};
+		Ok(Spanned {
+			item: Type::Annot(Box::new(inner), Box::new(result)),
+			span: ct.span,
+		})
+	}
+
 	fn parse_binding(
 		&mut self,
 		registry: &mut SourceRegistry,
@@ -1070,23 +1405,8 @@ impl Parser {
 		let name = self.parse_ident(registry)?;
 
 		let mut constraints = Vec::new();
-		while self
-			.peek()
-			.map(|t| matches!(&t.item, Token::Ident(_) | Token::LParen))
-			.unwrap_or(false)
-			&& !self
-				.peek()
-				.map(|t| &t.item == &Token::Colon)
-				.unwrap_or(false)
-		{
-			let constraint = self.parse_type_param(registry)?;
-			constraints.push(constraint);
-		}
-
 		let typ = if self.next_is(&Token::Colon) {
 			self.eat(registry, &Token::Colon)?;
-			// `: [n : Nat] -> [a : Type] -> ...` binds the same implicit parameters as
-			// `let f (n : Nat) (a : Type) : ...`
 			self.parse_signature(registry, &mut constraints)?
 		} else if !in_class_context && self.next_is(&Token::Eq) {
 			// no annotation: the type is inferred from the body
@@ -1297,43 +1617,17 @@ impl Parser {
 		}
 	}
 
-	// does the token stream after a binder's `:` look like a kind that is not just a class
-	// name? (`Type`, `K -> K`, `( ... )`). A lone `Nat` / `Eqable` stays a class_names entry.
-	/// At `let`: is this `let Name params : Type = ...`, the definition of a type? A capital
-	/// is not enough (the prelude has `let I a : a -> a`): the signature must end in `Type`.
-	fn let_defines_type(&self) -> bool {
-		let tok = |i: usize| self.peek_at(i).map(|t| &t.item);
-		if !matches!(tok(1), Some(Token::Ident(n)) if n.starts_with(|c: char| c.is_uppercase())) {
-			return false;
-		}
-		let mut i = 2;
-		let mut depth = 0usize;
-		loop {
-			match tok(i) {
-				Some(Token::LParen | Token::LBracket) => depth += 1,
-				Some(Token::RParen | Token::RBracket) => depth = depth.saturating_sub(1),
-				Some(Token::Colon) if depth == 0 => break,
-				Some(Token::Eq | Token::Semi) | None => return false,
-				_ => {}
-			}
-			i += 1;
-		}
-		i += 1;
-		while matches!(tok(i), Some(Token::LBracket)) {
-			while !matches!(tok(i), Some(Token::RBracket) | None) {
-				i += 1;
-			}
-			i += 1;
-			if matches!(tok(i), Some(Token::Arrow)) {
-				i += 1;
-			}
-		}
-		matches!(tok(i), Some(Token::Ident(n)) if n == "Type")
-	}
-
 	/// At a binder's annotation: is it `C` or `C, D, ...` followed by the closing `)`, names
 	/// that are classes or a promoted data type? `Type` is a kind, not a class.
 	fn class_list_ahead(&self) -> bool {
+		self.class_list_before(&Token::RParen)
+	}
+
+	fn class_list_bracket_ahead(&self) -> bool {
+		self.class_list_before(&Token::RBracket)
+	}
+
+	fn class_list_before(&self, close: &Token) -> bool {
 		let mut i = 0;
 		loop {
 			match self.peek_at(i).map(|t| &t.item) {
@@ -1345,7 +1639,7 @@ impl Parser {
 				return false;
 			}
 			match self.peek_at(i + 1).map(|t| &t.item) {
-				Some(Token::RParen) => return true,
+				Some(t) if t == close => return true,
 				Some(Token::Comma) => i += 2,
 				_ => return false,
 			}
@@ -1404,15 +1698,24 @@ impl Parser {
 		let quantity = self.parse_quantity_prefix();
 		let var = self.parse_ident(registry)?;
 		self.eat(registry, &Token::Colon)?;
-		let kind = self.parse_kind(registry)?;
+		let (class_names, kind) = if self.class_list_bracket_ahead() {
+			let mut names = vec![self.parse_ident(registry)?];
+			while self.next_is(&Token::Comma) {
+				self.eat(registry, &Token::Comma)?;
+				names.push(self.parse_ident(registry)?);
+			}
+			(names, None)
+		} else {
+			(Vec::new(), Some(self.parse_kind(registry)?))
+		};
 		self.eat(registry, &Token::RBracket)?;
 		self.eat(registry, &Token::Arrow)?;
 		Some(Spanned {
 			item: Constraint {
 				type_var: var,
-				class_names: Vec::new(),
+				class_names,
 				quantity,
-				kind: Some(kind),
+				kind,
 			},
 			span: Span::new(self.source_id, begin, self.pos),
 		})
@@ -1457,22 +1760,26 @@ impl Parser {
 		self.debug_print("parse app");
 		let mut expr = self.parse_atom(registry)?;
 
-		while matches!(
-			self.peek().map(|t| &t.item),
-			Some(
-				Token::Ident(_)
-					| Token::IntLit(_)
-					| Token::WideLit
-					| Token::FloatLit(_)
-					| Token::StringLit(_)
-					| Token::CharLit(_)
-					| Token::Nil
-					| Token::LBracket
-					| Token::LParen
-					| Token::At
-					| Token::Underscore
-			)
-		) {
+		loop {
+			let starts_arg = matches!(
+				self.peek().map(|t| &t.item),
+				Some(
+					Token::Ident(_)
+						| Token::IntLit(_)
+						| Token::WideLit
+						| Token::FloatLit(_)
+						| Token::StringLit(_)
+						| Token::CharLit(_)
+						| Token::Nil
+						| Token::LBracket
+						| Token::LParen
+						| Token::At
+						| Token::Underscore
+				)
+			) || (self.next_is(&Token::Colon) && self.prefix_ctor_ahead());
+			if !starts_arg {
+				break;
+			}
 			let func = Box::new(expr.clone());
 			let arg = if self.named_arg_ahead() {
 				self.parse_named_arg(registry)?
@@ -1752,6 +2059,13 @@ impl Parser {
 
 		match &tok.item {
 			Token::Ident(_) => self.parse_ident_atom(registry),
+			Token::Colon if self.prefix_ctor_ahead() => {
+				let name = self.parse_prefix_ctor_name(registry)?;
+				Some(Spanned {
+					span: name.span,
+					item: Expr::Qualified(Qualified(vec![name.item])),
+				})
+			}
 
 			Token::IntLit(_) | Token::WideLit | Token::FloatLit(_) | Token::CharLit(_) => {
 				let Spanned { item: lit, span } = self.parse_literal()?;
@@ -1847,6 +2161,36 @@ impl Parser {
 			_ => return None,
 		};
 		Some(Spanned { item: lit, span })
+	}
+
+	/// At the start of an atom: `:Ctor`, with no space between `:` and the name.
+	fn prefix_ctor_ahead(&self) -> bool {
+		let Some(colon) = self.peek() else { return false };
+		if colon.item != Token::Colon {
+			return false;
+		}
+		matches!(self.peek_at(1), Some(Spanned { item: Token::Ident(_), span })
+			if span.start == colon.span.end)
+	}
+
+	fn parse_prefix_ctor_name(
+		&mut self,
+		registry: &mut SourceRegistry,
+	) -> Option<Spanned<String>> {
+		let colon = self.eat(registry, &Token::Colon)?;
+		let tok = self.peek()?.clone();
+		let Spanned {
+			item: Token::Ident(name),
+			span,
+		} = tok
+		else {
+			return None;
+		};
+		self.skip();
+		Some(Spanned {
+			item: format!(":{name}"),
+			span: Span::new(self.source_id, colon.start, span.end),
+		})
 	}
 
 	fn parse_qualified(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Qualified>> {
@@ -2069,40 +2413,16 @@ impl Parser {
 
 	fn parse_pattern_atom(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Pattern>> {
 		self.debug_print("parse pattern atom");
+		if self.prefix_ctor_ahead() {
+			let name = self.parse_prefix_ctor_name(registry)?;
+			return self.finish_ctor_pattern(registry, Qualified(vec![name.item]), name.span);
+		}
 		if self.nth_is(1, &Token::Colon) {
 			let Spanned {
 				item: ctor_name,
 				span,
 			} = self.parse_qualified(registry)?;
-
-			let arg = match self.peek() {
-				Some(Spanned {
-					item:
-						Token::Arrow
-						| Token::Comma
-						| Token::Semi
-						| Token::RParen
-						| Token::Star
-						| Token::Plus
-						| Token::Dollar,
-					span: _,
-				}) => None,
-				_ => Some(self.parse_pattern_atom(registry)?),
-			};
-
-			return Some(Spanned {
-				item: match arg {
-					Some(p) => Pattern::Constructor(
-						Spanned {
-							item: ctor_name,
-							span,
-						},
-						Box::new(p),
-					),
-					None => Pattern::Literal(Literal::Constructor(ctor_name)),
-				},
-				span,
-			});
+			return self.finish_ctor_pattern(registry, ctor_name, span);
 		}
 
 		let tok = self.peek()?.clone();
@@ -2114,28 +2434,6 @@ impl Parser {
 				item: Pattern::Hole,
 				span,
 			}),
-			// `Pair (x * y)`: a capitalised name with an argument is a constructor, by the name
-			// it has on its own (a constructor of the same name as its type, or a bare one)
-			Token::Ident(name)
-				if name.chars().next().is_some_and(char::is_uppercase)
-					&& matches!(
-						self.peek().map(|t| &t.item),
-						Some(Token::LParen | Token::Ident(_) | Token::Underscore)
-					) =>
-			{
-				let arg = self.parse_pattern_atom(registry)?;
-				let end = arg.span.end;
-				Some(Spanned {
-					item: Pattern::Constructor(
-						Spanned {
-							item: Qualified(vec![name]),
-							span,
-						},
-						Box::new(arg),
-					),
-					span: Span::new(self.source_id, span.start, end),
-				})
-			}
 			Token::Ident(name) => Some(Spanned {
 				item: Pattern::Variable(name),
 				span,
@@ -2235,6 +2533,41 @@ impl Parser {
 		}
 	}
 
+	fn finish_ctor_pattern(
+		&mut self,
+		registry: &mut SourceRegistry,
+		ctor_name: Qualified,
+		span: Span,
+	) -> Option<Spanned<Pattern>> {
+		let arg = match self.peek() {
+			Some(Spanned {
+				item:
+					Token::Arrow
+					| Token::Comma
+					| Token::Semi
+					| Token::RParen
+					| Token::Star
+					| Token::Plus
+					| Token::Dollar,
+				span: _,
+			}) => None,
+			_ => Some(self.parse_pattern_atom(registry)?),
+		};
+		Some(Spanned {
+			item: match arg {
+				Some(p) => Pattern::Constructor(
+					Spanned {
+						item: ctor_name,
+						span,
+					},
+					Box::new(p),
+				),
+				None => Pattern::Literal(Literal::Constructor(ctor_name)),
+			},
+			span,
+		})
+	}
+
 	fn parse_lambda(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Expr>> {
 		self.debug_print("parse lambda");
 		self.eat(registry, &Token::At)?;
@@ -2322,19 +2655,9 @@ impl Parser {
 		})
 	}
 
-	// sum ::= product (':' result)? ('+' sum)*     `a + b + c` is `a + (b + c)`
+	// sum ::= product ('+' sum)*     `a + b + c` is `a + (b + c)`
 	fn parse_type_sum(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
-		let mut typ = self.parse_type_prod(registry)?;
-
-		// GADT constructor result: `IntLit Int : Expr Int`
-		if self.next_is(&Token::Colon) {
-			self.eat(registry, &Token::Colon)?;
-			let result = self.parse_type_prod_item(registry)?;
-			typ = Spanned {
-				span: Span::new(self.source_id, typ.span.start, result.span.end),
-				item: Type::Annot(Box::new(typ), Box::new(result)),
-			};
-		}
+		let typ = self.parse_type_prod(registry)?;
 		self.parse_type_sum_rest(registry, typ)
 	}
 
@@ -2469,6 +2792,7 @@ impl Parser {
 					| Token::Nil
 			)
 		) || self.unsigned_literal_ahead()
+			|| (self.next_is(&Token::Colon) && self.prefix_ctor_ahead())
 	}
 
 	fn parse_type_app(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
@@ -2499,6 +2823,13 @@ impl Parser {
 		let span = tok.span;
 
 		match tok.item {
+			Token::Colon if self.prefix_ctor_ahead() => {
+				let name = self.parse_prefix_ctor_name(registry)?;
+				Some(Spanned {
+					span: name.span,
+					item: Type::Var(name.item),
+				})
+			}
 			Token::Ident(mut name) => {
 				self.skip();
 				let mut span = span;
@@ -2588,89 +2919,6 @@ impl Parser {
 				None
 			}
 		}
-	}
-
-	// `match  p1, p2 -> rhs end  ...  end` after the `=` of a type function
-	fn parse_type_match(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<Type>> {
-		let start = self.eat(registry, &Token::At)?.start;
-		let mut clauses = Vec::new();
-		if !self.next_is(&Token::Question) {
-			return None;
-		}
-		while self.next_is(&Token::Question) {
-			self.skip();
-			let mut pats = vec![self.parse_type_app(registry)?];
-			while self.next_is(&Token::Comma) {
-				self.skip();
-				pats.push(self.parse_type_app(registry)?);
-			}
-			self.eat(registry, &Token::Arrow)?;
-			let rhs = self.parse_type(registry)?;
-			clauses.push((pats, rhs));
-		}
-		let end = self.eat(registry, &Token::Semi)?.end;
-		Some(Spanned {
-			item: Type::Match(clauses),
-			span: Span::new(self.source_id, start, end),
-		})
-	}
-
-	fn kind_of_binder(c: &Constraint) -> Option<KindAst> {
-		match (&c.kind, c.class_names.as_slice()) {
-			(Some(k), _) => Some(k.clone()),
-			// `(n : Nat)`: a promoted data type, or a class if the checker finds one by that name
-			(None, [one]) => Some(KindAst::Data(one.item.clone())),
-			_ => None,
-		}
-	}
-
-	fn parse_type_def(&mut self, registry: &mut SourceRegistry) -> Option<Spanned<TopLevel>> {
-		self.debug_print("parse type def");
-		let start = if self.next_is(&Token::Let) {
-			self.eat(registry, &Token::Let)?.start
-		} else {
-			self.eat(registry, &Token::TypeKw)?.start
-		};
-		let name = self.parse_qualified(registry)?;
-
-		let mut params = Vec::new();
-		let mut header = TypeHeader::default();
-		while !self.next_is(&Token::Eq) && !self.next_is(&Token::Colon) {
-			if self.next_is(&Token::LParen) {
-				let c = self.parse_type_param(registry)?;
-				header.param_kinds.push(Self::kind_of_binder(&c.item));
-				header.param_quantities.push(c.item.quantity);
-				params.push(c.item.type_var);
-			} else {
-				params.push(self.parse_ident(registry)?);
-				header.param_kinds.push(None);
-				header.param_quantities.push(Quantity::Omega);
-			}
-		}
-		if self.next_is(&Token::Colon) {
-			self.eat(registry, &Token::Colon)?;
-			// `: [n : Nat] -> [a : Type] -> Type`: the parameters again, in the signature
-			while self.next_is(&Token::LBracket) {
-				let c = self.parse_implicit_binder(registry)?;
-				header.param_kinds.push(Self::kind_of_binder(&c.item));
-				header.param_quantities.push(Quantity::Omega);
-				params.push(c.item.type_var);
-			}
-			header.result_kind = Some(self.parse_kind(registry)?);
-		}
-		self.eat(registry, &Token::Eq)?;
-		let typ = if self.next_is(&Token::At) && self.nth_is(1, &Token::Question) {
-			self.parse_type_match(registry)?
-		} else {
-			self.parse_type(registry)?
-		};
-		self.eat(registry, &Token::Semi)?;
-
-		let end = self.peek().map(|t| t.span.end).unwrap_or(start);
-		Some(Spanned {
-			item: TopLevel::TypeDef(name, params, typ, header),
-			span: Span::new(self.source_id, start, end),
-		})
 	}
 
 	/// `class Name p |= ... ;`, or with superclasses `class Name (p : Super, Other) |= ... ;`
@@ -2943,11 +3191,30 @@ mod unified_grammar {
 	}
 
 	#[test]
-	fn gadt_constructors_still_parse() {
-		let t = ty("Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a");
-		let Type::Sum(l, r) = t else { panic!() };
+	fn data_declaration_lowers_to_type_def() {
+		let p = parse_src(
+			"module T |=\nlet Vec : (n : Nat) -> (a : Type) -> Type\n    = Nil + Cons\n& Nil : Vec 0 a\n& Cons : (a * Vec n a) -> Vec (:Succ n) a\n;\n",
+		);
+		let TopLevel::Module(_, body) = &p.0[0].item else { panic!() };
+		let TopLevel::TypeDef(_, ps, t, h) = &body[0].item else {
+			panic!("not a type def: {:?}", body[0].item)
+		};
+		assert_eq!(ps.iter().map(|p| p.item.as_str()).collect::<Vec<_>>(), ["n", "a"]);
+		assert_eq!(h.param_kinds.len(), 2);
+		let Type::Sum(l, r) = &t.item else { panic!() };
 		assert!(matches!(l.item, Type::Annot(..)));
 		assert!(matches!(r.item, Type::Annot(..)));
+	}
+
+	#[test]
+	fn inferred_constructor_syntax_uses_a_colon_prefix() {
+		assert!(matches!(val(":Nil"), Expr::Qualified(q) if q.0 == [":Nil"]));
+		let Type::App(f, _) = ty(":Succ n") else { panic!() };
+		assert!(var(&f.item, ":Succ"));
+		let p = parse_src(
+			"module T |=\nlet f : Maybe Int -> Int = @ ? :Nil -> 0 ? :Val x -> x ; ;\n",
+		);
+		assert!(matches!(p.0[0].item, TopLevel::Module(..)));
 	}
 
 	// ---- types are terms ----
@@ -3053,12 +3320,13 @@ mod unified_grammar {
 	}
 
 	#[test]
-	fn extern_type_is_opaque() {
-		let p = parse_src("module T |=\nextern type File;\n");
+	fn opaque_type_is_a_binding() {
+		let p = parse_src("module T |=\nlet File : Type = _;\n");
 		let TopLevel::Module(_, body) = &p.0[0].item else {
 			panic!("no module")
 		};
-		assert!(matches!(&body[0].item, TopLevel::TypeDef(_, _, _, h) if h.opaque));
+		assert!(matches!(&body[0].item, TopLevel::Binding(b) if b.value.is_none()));
+		assert!(!parses("module T |=\nextern type File;\n"));
 	}
 
 	#[test]
@@ -3071,10 +3339,8 @@ mod unified_grammar {
 			.collect();
 		assert_eq!(names, ["a", "n"]);
 		assert_eq!(b.constraints[0].item.kind, Some(KindAst::Type));
-		assert_eq!(
-			b.constraints[1].item.kind,
-			Some(KindAst::Data("Nat".into()))
-		);
+		assert!(b.constraints[1].item.kind.is_none());
+		assert_eq!(b.constraints[1].item.class_names[0].item, "Nat");
 		// `[a : Type]` is erased by the elaborator whatever is written; `0` erases the other kinds
 		assert_eq!(b.constraints[1].item.quantity, Quantity::Zero);
 		let relevant = binding("let f : [n : Nat] -> Nat = @ x -> n ;;");
@@ -3095,39 +3361,35 @@ mod unified_grammar {
 	}
 
 	#[test]
-	fn let_defines_a_type_like_type_does() {
+	fn data_and_type_aliases_are_distinct() {
 		let defs = |src: &str| match &parse_src(src).0[0].item {
 			TopLevel::Module(_, body) => body.clone(),
 			_ => panic!("a module"),
 		};
-		let shape = |src: &str| match &defs(src)[0].item {
-			TopLevel::TypeDef(n, ps, _, h) => (
-				n.item.0.join(":"),
-				ps.iter().map(|p| p.item.clone()).collect::<Vec<_>>(),
-				h.param_kinds.clone(),
-				h.result_kind.clone(),
-			),
-			other => panic!("a type definition, got {other:?}"),
+		let data = "module T |=\nlet List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\n";
+		let TopLevel::TypeDef(n, ps, _, h) = &defs(data)[0].item else {
+			panic!("a data type definition")
 		};
-		let old = shape("module T |=\ntype Vec (n : Nat) a : Type = Nil : Vec 0 a;\n");
-		assert_eq!(
-			old,
-			shape("module T |=\nlet Vec (n : Nat) a : Type = Nil : Vec 0 a;\n")
-		);
-		assert_eq!(
-			old.0.clone(),
-			shape("module T |=\nlet Vec : [n : Nat] -> [a : Type] -> Type = Nil : Vec 0 a;\n").0
-		);
-		// a capital alone does not make a type: the prelude has `let I a : a -> a`
-		assert!(matches!(
-			&defs("module T |=\nlet I a : a -> a = @ x -> x ;;\n")[0].item,
-			TopLevel::Binding(_)
-		));
-		// `Name : [`, a signature, is not a qualified name
-		assert!(matches!(
-			&defs("module T |=\nlet C : Type = R + G;\n")[0].item,
-			TopLevel::TypeDef(..)
-		));
+		assert_eq!(n.item.0.join(":"), "List");
+		assert_eq!(ps[0].item, "a");
+		assert_eq!(h.result_kind, Some(KindAst::Type));
+		// aliases, type functions and opaque types are normal bindings now
+		for src in [
+			"module T |=\nlet String : Type = List Char;\n",
+			"module T |=\nlet Tuple : (n : Nat) -> (a : Type) -> Type = @ ? Nat:Zero, _ -> Unit ? Nat:Succ k, a -> a * Tuple k a ; ;\n",
+			"module T |=\nlet C : Type = R + G;\n",
+		] {
+			assert!(matches!(&defs(src)[0].item, TopLevel::Binding(_)), "{src}");
+		}
+		// old syntax is gone
+		assert!(!parses("module T |=\ntype Vec (n : Nat) a : Type = Nil : Vec 0 a;\n"));
+		assert!(!parses("module T |=\nlet I a : a -> a = @ x -> x ;;\n"));
+		// matching constructor names, one-field rule, no mixing
+		assert!(!parses("module T |=\nlet D : Type = A + B & A : D;\n"));
+		assert!(!parses("module T |=\nlet D : Type = A & A : D & B : D;\n"));
+		assert!(!parses("module T |=\nlet D : Type = A + A & A : D;\n"));
+		assert!(!parses("module T |=\nlet D : Type = A & A : Int -> Int -> D;\n"));
+		assert!(!parses("module T |=\nlet D : Type = A & A : D & B : D = B;\n"));
 	}
 
 	#[test]
@@ -3167,9 +3429,9 @@ mod unified_grammar {
 
 	// ---- binder annotations and named implicit arguments ----
 
-	/// the annotation of the first header binder of `let f <binder> ... = _;`
+	/// the annotation of the first implicit binder of `let f : [<binder>] -> Int = _;`
 	fn first_binder(header: &str) -> Constraint {
-		binding(&format!("let f {header} : Int = _;")).constraints[0]
+		binding(&format!("let f : [{header}] -> Int = _;")).constraints[0]
 			.item
 			.clone()
 	}
@@ -3177,29 +3439,26 @@ mod unified_grammar {
 	#[test]
 	fn a_binder_annotation_may_be_any_type() {
 		// a class, a promoted data type and a kind are what they were
-		let c = first_binder("(m : Monad)");
+		let c = first_binder("m : Monad");
 		assert!(c.kind.is_none() && c.class_names.len() == 1);
-		let c = first_binder("(a : Eq, Ord)");
+		let c = first_binder("a : Eq, Ord");
 		assert!(c.kind.is_none() && c.class_names.len() == 2);
-		assert_eq!(
-			first_binder("(a : Type)").kind,
-			Some(KindAst::Type),
-		);
+		assert_eq!(first_binder("a : Type").kind, Some(KindAst::Type));
 		assert!(matches!(
-			first_binder("(f : Type -> Type)").kind,
+			first_binder("f : Type -> Type").kind,
 			Some(KindAst::Arrow(..))
 		));
 		assert!(matches!(
-			first_binder("(f : (Type -> Type) -> Type)").kind,
+			first_binder("f : (Type -> Type) -> Type").kind,
 			Some(KindAst::Arrow(..))
 		));
 		// anything with an application in it is a type of its own
 		for src in [
-			"(l : List Int)",
-			"(xs : Vec n a)",
-			"(p : (Int * Int))",
-			"(g : Int -> List Int)",
-			"(h : List (List Int) -> Nat)",
+			"l : List Int",
+			"xs : Vec n a",
+			"p : (Int * Int)",
+			"g : Int -> List Int",
+			"h : List (List Int) -> Nat",
 		] {
 			let c = first_binder(src);
 			assert!(
@@ -3211,7 +3470,8 @@ mod unified_grammar {
 		assert!(parses(
 			"module T |=\nlet f : [xs : List Int] -> Int = _;\n;\n"
 		));
-		assert!(!parses("module T |=\nlet f (l : List Int : Int = _;\n;\n"));
+		// old header parameters are rejected
+		assert!(!parses("module T |=\nlet f (l : List Int) : Int = _;\n;\n"));
 	}
 
 	#[test]

@@ -699,8 +699,17 @@ impl Elab {
 					},
 				)
 			} else if let Some(first) = data_kind {
-				let (t, v) = self.data_kind(&first.item, first.span)?;
-				(t, v, qty_of(c.quantity))
+				// `[x : a]` in a signature: a local type variable is not a global data type
+				if self.lookup(&first.item).is_none()
+					&& let Some(pos) = cx.names.iter().rposition(|n| n == &first.item)
+				{
+					let t = Rc::new(Term::Var(cx.depth() - 1 - pos));
+					let v = cx.env.vals[pos].clone();
+					(t, v, Qty::Zero)
+				} else {
+					let (t, v) = self.data_kind(&first.item, first.span)?;
+					(t, v, qty_of(c.quantity))
+				}
 			} else {
 				// an unannotated type parameter, or one with class constraints: erased, with an
 				// inferred kind
@@ -1603,8 +1612,7 @@ impl Elab {
 				(kname.clone(), i),
 				binders[i].last() == Some(&Binder::Explicit),
 			);
-			self.globals.insert(format!("{tname}:{cname}"), e.clone());
-			self.globals.entry(cname.to_string()).or_insert(e);
+			self.globals.insert(format!("{tname}:{cname}"), e);
 		}
 		Ok(())
 	}

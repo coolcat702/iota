@@ -8,7 +8,7 @@ module Main |=
 import parser.iota
 import std/str.iota
 
-let show_result : Either ParseError Program -> String
+let show_result : Either Parser:ParseError Ast:Program -> String
     = @ ? Either:Left (m * p) -> concat "error: " (concat m (concat " @ " (show p)))
         ? Either:Right items  -> Ast:render_program items
     ;

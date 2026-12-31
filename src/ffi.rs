@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::diag::Diagnostic;
-use crate::parser::{Binding, Program, Span, Spanned, TopLevel, Type};
+use crate::parser::{Binding, KindAst, Program, Span, Spanned, TopLevel, Type, expr_to_type};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CTy {
@@ -136,16 +136,17 @@ impl Foreign {
 	}
 }
 
-struct TypeDecl<'a> {
+#[derive(Clone)]
+struct TypeDecl {
 	params: usize,
-	body: &'a Type,
+	body: Type,
 	opaque: bool,
 }
 
-/// The `type Ptr a = Address (Int * Int)` and `type FunPtr a = Entry (Int * Int)` of
+/// The `Ptr a = Address (Int * Int)` and `FunPtr a = Entry (Int * Int)` of
 /// `std/ffi.iota`.
 fn is_address_decl(d: &TypeDecl, ctor: &str) -> bool {
-	let Type::App(c, p) = d.body else {
+	let Type::App(c, p) = &d.body else {
 		return false;
 	};
 	d.params == 1
@@ -154,8 +155,8 @@ fn is_address_decl(d: &TypeDecl, ctor: &str) -> bool {
 			if matches!(a.item, Type::Int) && matches!(b.item, Type::Int))
 }
 
-struct Resolver<'a> {
-	types: HashMap<String, TypeDecl<'a>>,
+struct Resolver {
+	types: HashMap<String, TypeDecl>,
 }
 
 /// The names in `std/ffi.iota`: aliases that mean nothing special to the type checker but pick
@@ -187,6 +188,19 @@ fn builtin(name: &str, body: &Type) -> Option<CTy> {
 	}
 }
 
+/// New data declarations wrap each constructor in `Annot(ctor, result)`; the C layout only
+/// needs the constructor itself (`Ctor` or `Ctor Field`).
+fn normalize_data_body(t: &Spanned<Type>) -> Spanned<Type> {
+	match &t.item {
+		Type::Sum(a, b) => Spanned {
+			item: Type::Sum(Box::new(normalize_data_body(a)), Box::new(normalize_data_body(b))),
+			span: t.span,
+		},
+		Type::Annot(inner, _) => normalize_data_body(inner),
+		_ => t.clone(),
+	}
+}
+
 /// The constructor names of `A + B + C`, if no constructor takes an argument.
 fn nullary_ctors(t: &Type, out: &mut Vec<String>) -> bool {
 	match t {
@@ -199,18 +213,64 @@ fn nullary_ctors(t: &Type, out: &mut Vec<String>) -> bool {
 	}
 }
 
-impl<'a> Resolver<'a> {
-	fn collect_types(&mut self, items: &'a [Spanned<TopLevel>]) {
+impl Resolver {
+	fn insert_type(&mut self, module: &str, name: &str, decl: TypeDecl) {
+		let short = name.rsplit(':').next().unwrap_or(name).to_string();
+		self.types.insert(short, decl.clone());
+		if !module.is_empty() {
+			self.types.insert(format!("{module}:{name}"), decl);
+		}
+	}
+
+	fn collect_types(&mut self, items: &[Spanned<TopLevel>], module: &str) {
 		for it in items {
 			match &it.item {
-				TopLevel::Module(_, body) => self.collect_types(body),
+				TopLevel::Module(name, body) => {
+					let m = if module.is_empty() {
+						name.item.clone()
+					} else {
+						format!("{module}:{}", name.item)
+					};
+					self.collect_types(body, &m);
+				}
 				TopLevel::TypeDef(name, params, body, header) => {
-					self.types.insert(
-						name.item.0.join(":"),
+					let n = name.item.0.join(":");
+					self.insert_type(
+						module,
+						&n,
 						TypeDecl {
 							params: params.len(),
-							body: &body.item,
+							body: normalize_data_body(body).item,
 							opaque: header.opaque,
+						},
+					);
+				}
+				// A type alias is an ordinary `let` value of type `Type`.
+				TopLevel::Binding(b)
+					if b.foreign.is_none()
+						&& b.value.is_some()
+						&& b.with_clauses.is_empty() =>
+				{
+					let mut params = 0usize;
+					let mut t = &b.typ.item;
+					while let Type::Pi(_, _, _, rest) = t {
+						params += 1;
+						t = &rest.item;
+					}
+					if !matches!(t, Type::Var(n) if n == "Type") {
+						continue;
+					}
+					let body = expr_to_type(b.value.as_ref().unwrap().clone()).item;
+					if matches!(body, Type::Hole | Type::Term(_)) {
+						continue;
+					}
+					self.insert_type(
+						module,
+						&b.name.item,
+						TypeDecl {
+							params,
+							body,
+							opaque: false,
 						},
 					);
 				}
@@ -220,18 +280,18 @@ impl<'a> Resolver<'a> {
 	}
 
 	/// Follow zero-parameter type aliases that are not themselves FFI types.
-	fn expand(&self, mut t: &'a Type) -> &'a Type {
+	fn expand<'b>(&'b self, mut t: &'b Type) -> &'b Type {
 		for _ in 0..MAX_DEPTH {
 			let Type::Var(n) = t else { break };
 			match self.types.get(n) {
 				Some(d)
 					if d.params == 0
 						&& !d.opaque
-						&& !matches!(d.body, Type::Sum(..))
-						&& builtin(n, d.body).is_none()
-						&& n != "String" =>
+						&& !matches!(&d.body, Type::Sum(..))
+						&& builtin(n.rsplit(':').next().unwrap_or(n), &d.body).is_none()
+						&& n.rsplit(':').next().unwrap_or(n) != "String" =>
 				{
-					t = d.body
+						t = &d.body
 				}
 				_ => break,
 			}
@@ -240,7 +300,7 @@ impl<'a> Resolver<'a> {
 	}
 
 	/// The C type of an argument, a result or a struct field.
-	fn value(&self, t: &'a Type, depth: usize) -> Result<CTy, String> {
+	fn value(&self, t: &Type, depth: usize) -> Result<CTy, String> {
 		if depth > MAX_DEPTH {
 			return Err("this type is recursive, so it has no C layout".into());
 		}
@@ -330,10 +390,11 @@ impl<'a> Resolver<'a> {
 				if d.params != 0 {
 					return Err(format!("the parameterized type `{n}` has no C equivalent"));
 				}
-				if let Some(c) = builtin(n, d.body) {
+				let short = n.rsplit(':').next().unwrap_or(n);
+				if let Some(c) = builtin(short, &d.body) {
 					return Ok(c);
 				}
-				if n == "String" {
+				if short == "String" {
 					return Ok(CTy::Str);
 				}
 				if d.opaque {
@@ -342,13 +403,13 @@ impl<'a> Resolver<'a> {
 					));
 				}
 				let mut ctors = Vec::new();
-				if !matches!(d.body, Type::Sum(..)) || !nullary_ctors(d.body, &mut ctors) {
+				if !matches!(&d.body, Type::Sum(..)) || !nullary_ctors(&d.body, &mut ctors) {
 					return Err(format!(
 						"`{n}` has no C equivalent: only types whose constructors take no arguments can be passed (as an integer)"
 					));
 				}
 				CTy::Enum {
-					is_bool: n == "Bool" && ctors == ["False", "True"],
+					is_bool: short == "Bool" && ctors == ["False", "True"],
 					ctors,
 					tags: Vec::new(),
 				}
@@ -357,7 +418,7 @@ impl<'a> Resolver<'a> {
 		})
 	}
 
-	fn field(&self, t: &'a Type, depth: usize) -> Result<CTy, String> {
+	fn field(&self, t: &Type, depth: usize) -> Result<CTy, String> {
 		match self.value(t, depth + 1)? {
 			CTy::Str | CTy::Unit | CTy::Callback(_) => {
 				Err("a struct field cannot be a `String`, `Unit` or a function".into())
@@ -367,7 +428,7 @@ impl<'a> Resolver<'a> {
 	}
 
 	/// The constructors of a type for the variadic tail `List a`: every one carries one C value.
-	fn variadic_alts(&self, t: &'a Type) -> Result<Vec<VaAlt>, String> {
+	fn variadic_alts(&self, t: &Type) -> Result<Vec<VaAlt>, String> {
 		let Type::Var(n) = t else {
 			return Err(variadic_hint());
 		};
@@ -375,7 +436,7 @@ impl<'a> Resolver<'a> {
 			return Err(variadic_hint());
 		};
 		let mut alts = Vec::new();
-		let mut stack = vec![d.body];
+		let mut stack: Vec<&Type> = vec![&d.body];
 		// `A + B + C` nests to the right, but be liberal
 		let mut flat = Vec::new();
 		while let Some(t) = stack.pop() {
@@ -422,7 +483,7 @@ impl<'a> Resolver<'a> {
 	}
 
 	/// `p0 -> p1 -> ... -> IO r`
-	fn signature(&self, t: &'a Type) -> Result<(Vec<CTy>, CTy), String> {
+	fn signature(&self, t: &Type) -> Result<(Vec<CTy>, CTy), String> {
 		let mut t = self.expand(t);
 		let mut params = Vec::new();
 		while let Type::Fn(a, b) = t {
@@ -509,7 +570,7 @@ pub fn collect(program: &Program) -> Result<Vec<Foreign>, Vec<Diagnostic>> {
 	let mut r = Resolver {
 		types: HashMap::new(),
 	};
-	r.collect_types(&program.0);
+	r.collect_types(&program.0, "");
 	let mut decls = Vec::new();
 	foreign_bindings(&program.0, "", &mut decls);
 
@@ -539,12 +600,12 @@ pub fn collect(program: &Program) -> Result<Vec<Foreign>, Vec<Diagnostic>> {
 				link.lib.span,
 			);
 		}
-		if b.constraints
-			.iter()
-			.any(|c| !c.item.class_names.is_empty() || c.item.kind.is_some())
-		{
+		if b.constraints.iter().any(|c| {
+			!c.item.class_names.is_empty()
+				|| matches!(&c.item.kind, Some(k) if !matches!(k, KindAst::Type))
+		}) {
 			error(
-				"type parameters cannot have classes or kinds, and may only appear as `Ptr a`"
+				"type parameters can only have kind `Type`, and may only appear as `Ptr a`"
 					.into(),
 				span,
 			);

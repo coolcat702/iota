@@ -28,7 +28,10 @@ import std/str.iota
 # ---- the local context ----
 
 export CheckCtx
-type CheckCtx = CheckCtx (Env Value * List Value * List Name * List Qty);
+let CheckCtx : Type
+    = CheckCtx
+& CheckCtx : (Env Value * List Value * List Terms:Name * List Qty) -> CheckCtx
+;
 
 export ctx_env
 let ctx_env : CheckCtx -> Env Value
@@ -41,7 +44,7 @@ let ctx_types : CheckCtx -> List Value
 ;
 
 export ctx_names
-let ctx_names : CheckCtx -> List Name
+let ctx_names : CheckCtx -> List Terms:Name
     = @ ? CheckCtx:CheckCtx (_ * _ * ns * _) -> ns ;
 ;
 
@@ -61,7 +64,7 @@ let ctx_depth : CheckCtx -> Int
 ;
 
 export ctx_bind
-let ctx_bind : CheckCtx -> Name -> Value -> Qty -> CheckCtx
+let ctx_bind : CheckCtx -> Terms:Name -> Value -> Qty -> CheckCtx
     = @ ctx, name, ty, q ->
         let v = Values:var (ctx_depth ctx) in
         CheckCtx:CheckCtx (Values:env_push (ctx_env ctx) v
@@ -71,7 +74,7 @@ let ctx_bind : CheckCtx -> Name -> Value -> Qty -> CheckCtx
 ;
 
 export ctx_define
-let ctx_define : CheckCtx -> Name -> Value -> Value -> CheckCtx
+let ctx_define : CheckCtx -> Terms:Name -> Value -> Value -> CheckCtx
     = @ ctx, name, ty, val ->
         CheckCtx:CheckCtx (Values:env_push (ctx_env ctx) val
             * List:Cons (ty * ctx_types ctx)
@@ -79,7 +82,7 @@ let ctx_define : CheckCtx -> Name -> Value -> Value -> CheckCtx
             * List:Cons (Qty:QMany * ctx_qtys ctx)) ;
 ;
 
-let list_at a : Int -> List a -> Maybe a
+let list_at : [a : Type] ->  Int -> List a -> Maybe a
     = @ ? _, []                 -> Maybe:Nil
         ? 0, List:Cons (x * _)  -> Maybe:Val x
         ? i, List:Cons (_ * xs) -> list_at (pred i) xs ;
@@ -119,17 +122,17 @@ let unif_ok : Unif -> Bool
         ? _ -> Bool:False ;
 ;
 
-let take_n a : Int -> List a -> List a
+let take_n : [a : Type] ->  Int -> List a -> List a
     = @ ? 0, _ -> []
         ? _, [] -> []
         ? n, List:Cons (x * xs) -> List:Cons (x * take_n (pred n) xs) ;
 ;
 
-let append_one a : List a -> a -> List a
+let append_one : [a : Type] ->  List a -> a -> List a
     = @ xs, x -> append xs [x] ;
 ;
 
-let any_n a : (a -> N Bool) -> List a -> N Bool
+let any_n : [a : Type] ->  (a -> N Bool) -> List a -> N Bool
     = @ ? _, [] -> pure Bool:False
         ? f, List:Cons (x * xs) ->
             f x > bind (@ b -> cond b (pure Bool:True) (any_n f xs) ;) ;
@@ -153,7 +156,7 @@ let find_body : Int -> List (Int * Term) -> Maybe Term
 
 # ---- primitive types ----
 
-let prim_eq_ty : Name -> Term
+let prim_eq_ty : Terms:Name -> Term
     = @ t -> Terms:pi "_" (Terms:global t [])
         (Terms:pi "_" (Terms:global t []) (Terms:data "Bool" [])) ;
 ;
@@ -210,7 +213,7 @@ let uses_var : Term -> Int -> N Bool
         ? Term:TMeta _, _ -> pure Bool:True ;
 ;
 
-let uses_branch : Name -> Int -> (Int * Term) -> N Bool
+let uses_branch : Terms:Name -> Int -> (Int * Term) -> N Bool
     = @ data, i, br ->
         Nbe:field_count data (fst br) > bind (@ nf -> uses_var (rst br) (add i nf) ;) ;
 ;
@@ -241,7 +244,7 @@ let fst_k : Value -> K Value
     = @ v -> Conv:lift_n (Nbe:val_fst v) ;
 ;
 
-let mk_con_k : Name -> Int -> List Level -> List Value -> K Value
+let mk_con_k : Terms:Name -> Int -> List Level -> List Value -> K Value
     = @ n, i, lv, args -> Conv:lift_n (Nbe:mk_con n i lv args) ;
 ;
 
@@ -254,12 +257,12 @@ let show_term_in : CheckCtx -> Term -> String
     = @ ctx, t -> Terms:show_with t (ctx_names ctx) ;
 ;
 
-let prefix_result a : String -> Either String a -> K a
+let prefix_result : [a : Type] ->  String -> Either String a -> K a
     = @ ? _, Either:Right x -> pure x
         ? p, Either:Left e -> Conv:k_fail (append p e) ;
 ;
 
-let with_prefix a : String -> K a -> K a
+let with_prefix : [a : Type] ->  String -> K a -> K a
     = @ p, act -> Conv:k_catch act > bind (@ r -> prefix_result p r;) ;
 ;
 
@@ -362,7 +365,7 @@ let open_fields : CheckCtx -> Value -> Int -> List Value -> K (CheckCtx * List V
 
 # ---- hints ----
 
-let use_hints a : CheckCtx -> List Term -> K a -> K a
+let use_hints : [a : Type] ->  CheckCtx -> List Term -> K a -> K a
     = @ ctx, hints, action ->
         Conv:k_get > bind (@ st ->
             let mark = len (Conv:k_hints st) in
@@ -460,7 +463,7 @@ let check_motive_lams : CheckCtx -> DataDecl -> List Level -> List Value -> Term
 
 # ---- inference ----
 
-let infer_global_def : CheckCtx -> Name -> List Level -> GlobalDef -> K Value
+let infer_global_def : CheckCtx -> Terms:Name -> List Level -> GlobalDef -> K Value
     = @ ctx, n, lv, d ->
         cond (eq (global_nlevels d) (len lv))
             (eval_with_levels (subst_ls ctx lv) (Data:global_ty d))
@@ -628,7 +631,7 @@ let check : CheckCtx -> Term -> Value -> K Unit
 
 # ---- case with a motive ----
 
-let check_case_branch : CheckCtx -> DataDecl -> Name -> Int -> Name -> List Level -> List Value -> List (Int * Term) -> Value -> K Unit
+let check_case_branch : CheckCtx -> DataDecl -> Terms:Name -> Int -> Terms:Name -> List Level -> List Value -> List (Int * Term) -> Value -> K Unit
     = @ ctx, d, n, ci, cname, lv, params, branches, motive_v ->
         open_ctor ctx d ci lv params > bind (@ oc ->
             let cx = fst oc in
@@ -645,7 +648,7 @@ let check_case_branch : CheckCtx -> DataDecl -> Name -> Int -> Name -> List Leve
                         ? Maybe:Nil -> Conv:k_fail "missing case branch" ;););););) ;
 ;
 
-let check_case_ctors : CheckCtx -> DataDecl -> Name -> List Level -> List Value -> List (Int * Term) -> Value -> Int -> List CtorDecl -> K Unit
+let check_case_ctors : CheckCtx -> DataDecl -> Terms:Name -> List Level -> List Value -> List (Int * Term) -> Value -> Int -> List CtorDecl -> K Unit
     = @ ? ctx, d, n, lv, params, branches, motive_v, ci, [] -> pure unit
         ? ctx, d, n, lv, params, branches, motive_v, ci, List:Cons (c * cs) ->
             let cname = Data:ctor_name c in
@@ -658,7 +661,7 @@ let check_case_ctors : CheckCtx -> DataDecl -> Name -> List Level -> List Value 
             > then (check_case_ctors ctx d n lv params branches motive_v (add ci 1) cs) ;
 ;
 
-let validate_case_branches : Name -> List CtorDecl -> List (Int * Term) -> K Unit
+let validate_case_branches : Terms:Name -> List CtorDecl -> List (Int * Term) -> K Unit
     = @ ? n, ctors, [] -> pure unit
         ? n, ctors, List:Cons (br * rest) ->
             let ci = fst br in
@@ -669,7 +672,7 @@ let validate_case_branches : Name -> List CtorDecl -> List (Int * Term) -> K Uni
 ;
 
 export infer_case
-let infer_case : CheckCtx -> Name -> Term -> Term -> List (Int * Term) -> K Value
+let infer_case : CheckCtx -> Terms:Name -> Term -> Term -> List (Int * Term) -> K Value
     = @ ctx, data, scrut, motive, branches ->
         infer ctx scrut > bind (@ sty0 ->
         force_k sty0 > bind (@ sty ->
@@ -683,7 +686,7 @@ let infer_case : CheckCtx -> Name -> Term -> Term -> List (Int * Term) -> K Valu
                     "`: it is not a data type")) ;) ;) ;) ;) ;
 ;
 
-let case_data : CheckCtx -> Name -> Term -> Name -> List Level -> List Value -> Value -> Term -> List (Int * Term) -> K Value
+let case_data : CheckCtx -> Terms:Name -> Term -> Terms:Name -> List Level -> List Value -> Value -> Term -> List (Int * Term) -> K Value
     = @ ctx, data, scrut, n, lv, args, sty, motive, branches ->
         Conv:k_get > bind (@ st ->
             pure (Names:get n (Kern:ctx_datas (Conv:k_ctx st))) > bind (@ ? Maybe:Nil ->
@@ -761,7 +764,7 @@ let check_motive_plain : CheckCtx -> DataDecl -> List Level -> Value -> Value ->
 
 # ---- split checking ----
 
-let split_branch_result : CheckCtx -> Name -> Value -> Unif -> Maybe Term -> K Unit
+let split_branch_result : CheckCtx -> Terms:Name -> Value -> Unif -> Maybe Term -> K Unit
     = @ cx, cname, expected, u, body_opt ->
         pure u > bind (@ ? Unif:UnifOk ->
                 pure body_opt > bind (@ ? Maybe:Val body ->
@@ -781,7 +784,7 @@ let split_branch_result : CheckCtx -> Name -> Value -> Unif -> Maybe Term -> K U
 ;
 
 
-let check_split_ctors : CheckCtx -> DataDecl -> Name -> List Level -> List Value -> List Value -> Value -> List (Int * Term) -> Value -> Int -> List CtorDecl -> K Unit
+let check_split_ctors : CheckCtx -> DataDecl -> Terms:Name -> List Level -> List Value -> List Value -> Value -> List (Int * Term) -> Value -> Int -> List CtorDecl -> K Unit
     = @ ctx, d, n, lv, params, idx, xval, branches, expected, ci, ctors ->
         pure ctors > bind (@ ? [] -> pure unit
             ? List:Cons (c * cs) ->
@@ -812,7 +815,7 @@ let check_split_ctors : CheckCtx -> DataDecl -> Name -> List Level -> List Value
         ;
 ;
 
-let validate_split_branches : Name -> List CtorDecl -> List (Int * Term) -> K Unit
+let validate_split_branches : Terms:Name -> List CtorDecl -> List (Int * Term) -> K Unit
     = @ ? n, ctors, [] -> pure unit
         ? n, ctors, List:Cons (br * rest) ->
             let ci = fst br in
@@ -822,7 +825,7 @@ let validate_split_branches : Name -> List CtorDecl -> List (Int * Term) -> K Un
                 (validate_split_branches n ctors rest) ;
 ;
 
-let split_body : CheckCtx -> Name -> Int -> Value -> List (Int * Term) -> Value -> Value -> K Unit
+let split_body : CheckCtx -> Terms:Name -> Int -> Value -> List (Int * Term) -> Value -> Value -> K Unit
     = @ ctx, data, level, xval, branches, expected, xty ->
         pure xty > bind (@ ? Value:VSigma (q * dom * c) ->
                 cond (eq data "")
@@ -861,7 +864,7 @@ let split_body : CheckCtx -> Name -> Int -> Value -> List (Int * Term) -> Value 
 ;
 
 export check_split
-let check_split : CheckCtx -> Name -> Int -> List (Int * Term) -> Value -> K Unit
+let check_split : CheckCtx -> Terms:Name -> Int -> List (Int * Term) -> Value -> K Unit
     = @ ctx, data, x, branches, expected ->
         let depth = ctx_depth ctx in
         let level = sub (sub depth x) 1 in
@@ -884,7 +887,7 @@ let check_split : CheckCtx -> Name -> Int -> List (Int * Term) -> Value -> K Uni
 # ---- solving levels ----
 
 export solve_levels
-let solve_levels : K (Either String Sol)
+let solve_levels : K (Either String Levels:Sol)
     = Conv:k_get > bind (@ st ->
         let cs = Conv:k_constraints st in
         Conv:k_truncate_constraints 0 > then (pure (Levels:solve cs));) ;

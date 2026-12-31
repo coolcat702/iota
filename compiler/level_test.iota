@@ -53,7 +53,7 @@ let insert_entry : (Int * Level) -> List (Int * Level) -> List (Int * Level)
     ;
 ;
 
-let entries : Sol -> List (Int * Level)
+let entries : Levels:Sol -> List (Int * Level)
     = @ sol -> foldr insert_entry [] (IntMap:to_list sol) ;
 ;
 
@@ -62,7 +62,7 @@ let show_entry : (Int * Level) -> String
 ;
 
 # the solutions in the order of their variables, or `error`
-let show_sol : Either String Sol -> String
+let show_sol : Either String Levels:Sol -> String
     = @ ? Either:Left _    -> "error"
         ? Either:Right sol -> cond (is_empty (entries sol)) "(none)" (Str:join "; " (map show_entry (entries sol)))
     ;

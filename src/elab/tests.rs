@@ -38,7 +38,21 @@ fn ok(src: &str) -> Elab {
 }
 
 fn fails(src: &str, needle: &str) {
-	let e = elab(src);
+	let mut reg = SourceRegistry::new();
+	let id = reg.add("test.iota", src.to_string());
+	let prog = match parse(&mut reg, id, false) {
+		Ok(p) => p,
+		Err(ds) => {
+			let all: Vec<String> = ds.iter().map(|d| d.message.clone()).collect();
+			assert!(
+				all.iter().any(|m| m.contains(needle)),
+				"expected {needle:?} in parse errors {all:#?}"
+			);
+			return;
+		}
+	};
+	let mut e = Elab::new();
+	e.elab_program(&prog);
 	assert!(
 		!e.errors.is_empty(),
 		"expected an error containing {needle:?}, but everything elaborated"
@@ -69,7 +83,7 @@ fn has(e: &Elab, name: &str) -> bool {
 fn identity_with_an_implicit_type_parameter() {
 	run(|| {
 		let e = ok("module Main |=\n\
-			let id a\n    : a -> a\n    = @ x -> x ;\n;\n\
+			let id : [a : Type] -> a -> a\n    = @ x -> x ;\n;\n\
 			let n\n    : Nat\n    = id 3\n;\n\
 			let b\n    : Bool\n    = id Bool:True\n;\n");
 		// `a` is a universe-polymorphic implicit parameter: one level parameter
@@ -103,8 +117,8 @@ fn number_literals_are_int_unless_a_nat_is_expected() {
 fn higher_order_pattern_unification() {
 	run(|| {
 		ok("module Main |=\n\
-			let app a b\n    : (a -> b) -> a -> b\n    = @ f, x -> f x ;\n;\n\
-			let compose a b c\n    : (b -> c) -> (a -> b) -> a -> c\n    = @ f, g, x -> f (g x) ;\n;\n\
+			let app : [a : Type] -> [b : Type] -> (a -> b) -> a -> b\n    = @ f, x -> f x ;\n;\n\
+			let compose : [a : Type] -> [b : Type] -> [c : Type] -> (b -> c) -> (a -> b) -> a -> c\n    = @ f, g, x -> f (g x) ;\n;\n\
 			let r\n    : Nat\n    = app Nat:Succ 1\n;\n\
 			let s\n    : Nat\n    = compose Nat:Succ Nat:Succ 1\n;\n");
 	});
@@ -115,8 +129,8 @@ fn first_order_approximation_against_a_rigid_head() {
 	run(|| {
 		// wrap 1 : ?f ?a  against  List Nat: ?f := List, ?a := Nat
 		ok("module Main |=\n\
-			type List a = Nil + Cons (a * List a)\n;\n\
-			let wrap f a\n    : a -> f a\n    = _\n;\n\
+			let List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\n\
+			let wrap : [f : Type -> Type] -> [a : Type] -> a -> f a\n    = _\n;\n\
 			let w\n    : List Nat\n    = wrap 1\n;\n");
 	});
 }
@@ -125,7 +139,7 @@ fn first_order_approximation_against_a_rigid_head() {
 fn universe_polymorphism_and_levels() {
 	run(|| {
 		let e = ok("module Main |=\n\
-			let id a\n    : a -> a\n    = @ x -> x ;\n;\n\
+			let id : [a : Type] -> a -> a\n    = @ x -> x ;\n;\n\
 			let u0\n    : Type 0\n    = id Nat\n;\n\
 			let u1\n    : Type 1\n    = id (Type 0)\n;\n\
 			let t1\n    : Type 1\n    = Type 0\n;\n");
@@ -148,7 +162,7 @@ fn universe_polymorphism_and_levels() {
 fn type_n_literal_and_bare_type() {
 	run(|| {
 		let e = ok("module Main |=\n\
-			let f a\n    : a -> Type 0\n    = @ x -> Nat ;\n;\n\
+			let f : [a : Type] -> a -> Type 0\n    = @ x -> Nat ;\n;\n\
 			let g\n    : Type 2\n    = Type 1\n;\n");
 		assert_eq!(nlevels(&e, "Main:f"), 1);
 	});
@@ -158,9 +172,9 @@ fn type_n_literal_and_bare_type() {
 fn ring_laws_need_no_proof() {
 	run(|| {
 		let e = ok("module Main |=\n\
-			let add_comm a b\n    : Equal Nat (Nat:add a b) (Nat:add b a)\n    = Equal:Refl\n;\n\
-			let mul_comm a b\n    : Equal Nat (Nat:mul a b) (Nat:mul b a)\n    = Equal:Refl\n;\n\
-			let distrib a b c\n    : Equal Nat (Nat:mul a (Nat:add b c)) (Nat:add (Nat:mul a b) (Nat:mul a c))\n    = Equal:Refl\n;\n\
+			let add_comm : [a : Nat] -> [b : Nat] -> Equal Nat (Nat:add a b) (Nat:add b a)\n    = Equal:Refl\n;\n\
+			let mul_comm : [a : Nat] -> [b : Nat] -> Equal Nat (Nat:mul a b) (Nat:mul b a)\n    = Equal:Refl\n;\n\
+			let distrib : [a : Nat] -> [b : Nat] -> [c : Nat] -> Equal Nat (Nat:mul a (Nat:add b c)) (Nat:add (Nat:mul a b) (Nat:mul a c))\n    = Equal:Refl\n;\n\
 			let one_plus_one\n    : Equal Nat (Nat:add 1 1) 2\n    = Equal:Refl\n;\n");
 		assert!(has(&e, "Main:add_comm") && has(&e, "Main:distrib"));
 		// a, b, c were inferred to be Nats from their use; they are erased implicit binders
@@ -168,14 +182,14 @@ fn ring_laws_need_no_proof() {
 		assert!(ty.contains("Nat"), "{ty}");
 		// but a false equation is rejected
 		fails(
-			"module Main |=\nlet bad a b\n    : Equal Nat (Nat:add a b) (Nat:mul a b)\n    = Equal:Refl\n;\n",
+			"module Main |=\nlet bad : [a : Nat] -> [b : Nat] -> Equal Nat (Nat:add a b) (Nat:mul a b)\n    = Equal:Refl\n;\n",
 			"type mismatch",
 		);
 	});
 }
 
 const VEC: &str =
-	"type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a\n;\n";
+	"let Vec : (n : Nat) -> (a : Type) -> Type\n    = Nil + Cons\n& Nil : Vec 0 a\n& Cons : (a * Vec n a) -> Vec (Nat:Succ n) a\n;\n";
 
 #[test]
 fn indexed_family_with_implicit_index() {
@@ -221,8 +235,8 @@ fn dependent_function_types() {
 fn data_types_with_parameters_and_recursion() {
 	run(|| {
 		let e = ok("module Main |=\n\
-			type List a = Nil + Cons (a * List a)\n;\n\
-			type Maybe a = Val a + None\n;\n\
+			let List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\n\
+			let Maybe : (a : Type) -> Type\n    = Val + None\n& Val : a -> Maybe a\n& None : Maybe a\n;\n\
 			let xs\n    : List Nat\n    = List:Cons (1 * List:Cons (2 * List:Nil))\n;\n\
 			let m\n    : Maybe Bool\n    = Maybe:Val Bool:True\n;\n\
 			let n\n    : Maybe Bool\n    = Maybe:None\n;\n");
@@ -232,7 +246,7 @@ fn data_types_with_parameters_and_recursion() {
 		assert_eq!(e.k.datas["Main:Maybe"].ctors.len(), 2);
 		// a list of the wrong element type
 		fails(
-			"module Main |=\ntype List a = Nil + Cons (a * List a)\n;\n\
+			"module Main |=\nlet List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\n\
 			let bad\n    : List Bool\n    = List:Cons (1 * List:Nil)\n;\n",
 			"type mismatch",
 		);
@@ -243,8 +257,8 @@ fn data_types_with_parameters_and_recursion() {
 fn aliases_and_type_level_names() {
 	run(|| {
 		let e = ok("module Main |=\n\
-			type Pair a b = a * b\n;\n\
-			type Name = Nat\n;\n\
+			let Pair : (a : Type) -> (b : Type) -> Type = @a, b -> a * b; ;\n\
+			let Name : Type = Nat;\n\
 			let p\n    : Pair Nat Bool\n    = 1 * Bool:True\n;\n\
 			let n\n    : Name\n    = 4\n;\n\
 			let t\n    : Type 0\n    = Nat * Bool\n;\n");
@@ -262,7 +276,7 @@ fn aliases_and_type_level_names() {
 fn recursion_is_monomorphic_and_resolves_to_the_global() {
 	run(|| {
 		let e = ok("module Main |=\n\
-			let forever a\n    : a\n    = forever\n;\n\
+			let forever : [a : Type] -> a\n    = forever\n;\n\
 			let spin\n    : Nat\n    = spin\n;\n");
 		let d = &e.k.globals["Main:forever"];
 		assert_eq!(d.nlevels, 1);
@@ -283,14 +297,14 @@ fn items_are_order_independent() {
 			let later\n    : Nat\n    = early\n;\n\
 			let early\n    : Nat\n    = 7\n;\n\
 			let uses_type\n    : Box Nat\n    = Box:MkBox 3\n;\n\
-			type Box a = MkBox a\n;\n");
+			let Box : (a : Type) -> Type\n    = MkBox\n& MkBox : a -> Box a\n;\n");
 	});
 }
 
 #[test]
 fn externs_become_axioms() {
 	run(|| {
-		let e = ok("module Main |=\nlet ext a\n    : a -> Nat\n    = _\n;\n\
+		let e = ok("module Main |=\nlet ext : [a : Type] -> a -> Nat\n    = _\n;\n\
 			let use_it\n    : Nat\n    = ext Bool:True\n;\n");
 		assert!(e.k.globals["Main:ext"].body.is_none());
 		assert_eq!(nlevels(&e, "Main:ext"), 1);
@@ -329,11 +343,11 @@ fn elaboration_errors() {
 		);
 		// a constructor result of the wrong family
 		fails(
-			"module Main |=\ntype T a = A : T a + B : Nat\n;\n",
+			"module Main |=\nlet T : (a : Type) -> Type\n    = A + B\n& A : T a\n& B : Nat\n;\n",
 			"must be `T`",
 		);
 		// two constructors with several fields
-		fails("module Main |=\ntype T = A Nat Nat\n;\n", "one field");
+		fails("module Main |=\nlet T : Type\n    = A\n& A : Nat -> Nat -> T\n;\n", "one field");
 	});
 }
 
@@ -341,7 +355,7 @@ fn elaboration_errors() {
 fn the_kernel_has_the_last_word() {
 	run(|| {
 		// every accepted definition is in the kernel with its elaborated, closed term
-		let e = ok("module Main |=\nlet k a b\n    : a -> b -> a\n    = @ x, y -> x ;\n;\n");
+		let e = ok("module Main |=\nlet k : [a : Type] -> [b : Type] -> a -> b -> a\n    = @ x, y -> x ;\n;\n");
 		let d = &e.k.globals["Main:k"];
 		assert_eq!(d.arity, 4);
 	});
@@ -627,7 +641,7 @@ fn a_failed_item_leaves_nothing_behind() {
 			"module Main |=\n\
 			let good\n    : Nat\n    = 1\n;\n\
 			let bad\n    : Nat\n    = Bool:True\n;\n\
-			type Broken = A Nat Nat\n;\n\
+			let Broken : Type\n    = A\n& A : Nat\n;\n\
 			let after\n    : Nat\n    = good\n;\n",
 		);
 		assert_eq!(
@@ -725,8 +739,8 @@ mod matching {
 	use super::*;
 
 	const VEC: &str =
-		"type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a\n;\n";
-	const LIST: &str = "type List a = Nil + Cons (a * List a)\n;\n";
+		"let Vec : (n : Nat) -> (a : Type) -> Type\n    = Nil + Cons\n& Nil : Vec 0 a\n& Cons : (a * Vec n a) -> Vec (Nat:Succ n) a\n;\n";
+	const LIST: &str = "let List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\n";
 
 	fn m(body: &str) -> String {
 		format!("module Main |=\n{body}")
@@ -737,7 +751,7 @@ mod matching {
 		run(|| {
 			let e = ok(&m(&format!(
 				"{VEC}\
-				let append a n k\n    : Vec n a -> Vec k a -> Vec (Nat:add n k) a\n    = @\n        ? Vec:Nil, ys -> ys\n        ? Vec:Cons (x * xs), ys -> Vec:Cons (x * append xs ys)\n    ;\n;\n\
+				let append : [a : Type] -> [n : Nat] -> [k : Nat] -> Vec n a -> Vec k a -> Vec (Nat:add n k) a\n    = @\n        ? Vec:Nil, ys -> ys\n        ? Vec:Cons (x * xs), ys -> Vec:Cons (x * append xs ys)\n    ;\n;\n\
 				let two\n    : Vec 2 Nat\n    = append (Vec:Cons (1 * Vec:Nil)) (Vec:Cons (2 * Vec:Nil))\n;\n"
 			)));
 			// the kernel re-checked the Split tree
@@ -753,13 +767,13 @@ mod matching {
 			// the result type mentions `n`: in the Nil branch it is Vec 0 a, in Cons Vec (S k) a
 			ok(&m(&format!(
 				"{VEC}\
-				let id_vec a n\n    : Vec n a -> Vec n a\n    = @\n        ? Vec:Nil -> Vec:Nil\n        ? Vec:Cons (x * xs) -> Vec:Cons (x * id_vec xs)\n    ;\n;\n"
+				let id_vec : [a : Type] -> [n : Nat] -> Vec n a -> Vec n a\n    = @\n        ? Vec:Nil -> Vec:Nil\n        ? Vec:Cons (x * xs) -> Vec:Cons (x * id_vec xs)\n    ;\n;\n"
 			)));
 			// a wrong branch is rejected by the refined goal
 			fails(
 				&m(&format!(
 					"{VEC}\
-					let bad a n\n    : Vec n a -> Vec n a\n    = @\n        ? Vec:Nil -> Vec:Nil\n        ? Vec:Cons (x * xs) -> xs\n    ;\n;\n"
+					let bad : [a : Type] -> [n : Nat] -> Vec n a -> Vec n a\n    = @\n        ? Vec:Nil -> Vec:Nil\n        ? Vec:Cons (x * xs) -> xs\n    ;\n;\n"
 				)),
 				"type mismatch",
 			);
@@ -772,18 +786,18 @@ mod matching {
 			// Nil cannot have length S n: it may be left out ...
 			ok(&m(&format!(
 				"{VEC}\
-				let head a n\n    : Vec (Nat:Succ n) a -> a\n    = @\n        ? Vec:Cons (x * _) -> x\n    ;\n;\n"
+				let head : [a : Type] -> [n : Nat] -> Vec (Nat:Succ n) a -> a\n    = @\n        ? Vec:Cons (x * _) -> x\n    ;\n;\n"
 			)));
 			// ... or written with `_`
 			ok(&m(&format!(
 				"{VEC}\
-				let head a n\n    : Vec (Nat:Succ n) a -> a\n    = @\n        ? Vec:Cons (x * _) -> x\n        ? Vec:Nil -> _\n    ;\n;\n"
+				let head : [a : Type] -> [n : Nat] -> Vec (Nat:Succ n) a -> a\n    = @\n        ? Vec:Cons (x * _) -> x\n        ? Vec:Nil -> _\n    ;\n;\n"
 			)));
 			// `_` for a possible case is an error
 			fails(
 				&m(&format!(
 					"{VEC}\
-					let bad a n\n    : Vec n a -> Nat\n    = @\n        ? Vec:Nil -> 0\n        ? Vec:Cons (x * _) -> _\n    ;\n;\n"
+					let bad : [a : Type] -> [n : Nat] -> Vec n a -> Nat\n    = @\n        ? Vec:Nil -> 0\n        ? Vec:Cons (x * _) -> _\n    ;\n;\n"
 				)),
 				"possible",
 			);
@@ -791,7 +805,7 @@ mod matching {
 			fails(
 				&m(&format!(
 					"{VEC}\
-					let bad a n\n    : Vec (Nat:Succ n) a -> Nat\n    = @\n        ? Vec:Cons (x * _) -> 1\n        ? Vec:Nil -> 0\n    ;\n;\n"
+					let bad : [a : Type] -> [n : Nat] -> Vec (Nat:Succ n) a -> Nat\n    = @\n        ? Vec:Cons (x * _) -> 1\n        ? Vec:Nil -> 0\n    ;\n;\n"
 				)),
 				"must be `_`",
 			);
@@ -799,7 +813,7 @@ mod matching {
 			fails(
 				&m(&format!(
 					"{VEC}\
-					let bad a n\n    : Vec n a -> Nat\n    = @\n        ? Vec:Nil -> 0\n    ;\n;\n"
+					let bad : [a : Type] -> [n : Nat] -> Vec n a -> Nat\n    = @\n        ? Vec:Nil -> 0\n    ;\n;\n"
 				)),
 				"not covered",
 			);
@@ -810,10 +824,10 @@ mod matching {
 	fn proofs_by_matching() {
 		run(|| {
 			ok(&m(
-				"let sym a x y\n    : Equal a x y -> Equal a y x\n    = @\n        ? Equal:Refl -> Equal:Refl\n    ;\n;\n\
-				let trans a x y z\n    : Equal a x y -> Equal a y z -> Equal a x z\n    = @\n        ? Equal:Refl, q -> q\n    ;\n;\n\
+				"let sym : [a : Type] -> [x : a] -> [y : a] -> Equal a x y -> Equal a y x\n    = @\n        ? Equal:Refl -> Equal:Refl\n    ;\n;\n\
+				let trans : [a : Type] -> [x : a] -> [y : a] -> [z : a] -> Equal a x y -> Equal a y z -> Equal a x z\n    = @\n        ? Equal:Refl, q -> q\n    ;\n;\n\
 				let absurd\n    : Equal Nat 0 1 -> Void\n    = @\n        ? Equal:Refl -> _\n    ;\n;\n\
-				let no_cycle n\n    : Equal Nat n (Nat:Succ n) -> Void\n    = @\n        ? Equal:Refl -> _\n    ;\n;\n",
+				let no_cycle : [n : Nat] -> Equal Nat n (Nat:Succ n) -> Void\n    = @\n        ? Equal:Refl -> _\n    ;\n;\n",
 			));
 			// a proof of something possible is not an absurdity
 			fails(
@@ -830,7 +844,7 @@ mod matching {
 		run(|| {
 			fails(
 				&m("let f\n    : Nat -> Nat\n    = _\n;\n\
-				let bad n\n    : Equal Nat (f n) 0 -> Nat\n    = @\n        ? Equal:Refl -> 1\n    ;\n;\n"),
+				let bad : [n : Nat] -> Equal Nat (f n) 0 -> Nat\n    = @\n        ? Equal:Refl -> 1\n    ;\n;\n"),
 				"Generalize the index",
 			);
 		});
@@ -843,8 +857,8 @@ mod matching {
 				"{LIST}\
 				let pred\n    : Nat -> Nat\n    = @\n        ? 0 -> 0\n        ? Nat:Succ n -> n\n    ;\n;\n\
 				let three\n    : Nat -> Bool\n    = @\n        ? 3 -> Bool:True\n        ? _ -> Bool:False\n    ;\n;\n\
-				let second a\n    : List a -> List a\n    = @\n        ? List:Cons (_ * List:Cons (x * _)) -> List:Cons (x * List:Nil)\n        ? _ -> List:Nil\n    ;\n;\n\
-				let len a\n    : List a -> Nat\n    = @\n        ? List:Nil -> 0\n        ? List:Cons (_ * xs) -> Nat:Succ (len xs)\n    ;\n;\n"
+				let second : [a : Type] -> List a -> List a\n    = @\n        ? List:Cons (_ * List:Cons (x * _)) -> List:Cons (x * List:Nil)\n        ? _ -> List:Nil\n    ;\n;\n\
+				let len : [a : Type] -> List a -> Nat\n    = @\n        ? List:Nil -> 0\n        ? List:Cons (_ * xs) -> Nat:Succ (len xs)\n    ;\n;\n"
 			)));
 			assert!(has(&e, "Main:pred") && has(&e, "Main:second") && has(&e, "Main:len"));
 		});
@@ -854,14 +868,14 @@ mod matching {
 	fn pair_and_sum_patterns() {
 		run(|| {
 			ok(&m(
-				"let swap a b\n    : (a * b) -> (b * a)\n    = @\n        ? (x * y) -> y * x\n    ;\n;\n\
+				"let swap : [a : Type] -> [b : Type] -> (a * b) -> (b * a)\n    = @\n        ? (x * y) -> y * x\n    ;\n;\n\
 				let either\n    : (Nat + Bool) -> Nat\n    = @\n        ? (n +) -> n\n        ? (+ b) -> 0\n    ;\n;\n\
 				let nested\n    : ((Nat * Bool) * Nat) -> Nat\n    = @\n        ? ((n * _) * m) -> Nat:add n m\n    ;\n;\n",
 			));
 			// the right-hand sides really use the right variables
 			fails(
 				&m(
-					"let wrong a b\n    : (a * b) -> a\n    = @\n        ? (x * y) -> y\n    ;\n;\n",
+					"let wrong : [a : Type] -> [b : Type] -> (a * b) -> a\n    = @\n        ? (x * y) -> y\n    ;\n;\n",
 				),
 				"type mismatch",
 			);
@@ -893,7 +907,7 @@ mod matching {
 		run(|| {
 			// the README's Tuple: a type-level function by matching, recursive
 			let e = ok(&m(
-				"type Tuple (n : Nat) a = @\n    ? Nat:Zero, _ -> Unit\n    ? Nat:Succ k, a -> a * Tuple k a\n; ;\n\
+				"let Tuple : (n : Nat) -> (a : Type) -> Type = @\n    ? Nat:Zero, _ -> Unit\n    ? Nat:Succ k, a -> a * Tuple k a\n; ;\n\
 				let t0\n    : Tuple 0 Int\n    = Unit:Unit\n;\n\
 				let t2\n    : Tuple 2 Int\n    = 1 * (2 * Unit:Unit)\n;\n",
 			));
@@ -901,7 +915,7 @@ mod matching {
 			// the length is part of the type
 			fails(
 				&m(
-					"type Tuple (n : Nat) a = @\n    ? Nat:Zero, _ -> Unit\n    ? Nat:Succ k, a -> a * Tuple k a\n; ;\n\
+					"let Tuple : (n : Nat) -> (a : Type) -> Type = @\n    ? Nat:Zero, _ -> Unit\n    ? Nat:Succ k, a -> a * Tuple k a\n; ;\n\
 				let bad\n    : Tuple 2 Int\n    = 1 * Unit:Unit\n;\n",
 				),
 				"type mismatch",
@@ -923,11 +937,11 @@ mod matching {
 	fn compiled_matches_compute() {
 		run(|| {
 			let mut e = ok(&m(&format!(
-				"{LIST}				let len a\n    : List a -> Nat\n    = @\n        ? List:Nil -> 0\n        ? List:Cons (_ * xs) -> Nat:Succ (len xs)\n    ;\n;\n\
-				let cat a\n    : List a -> List a -> List a\n    = @\n        ? List:Nil, ys -> ys\n        ? List:Cons (x * xs), ys -> List:Cons (x * cat xs ys)\n    ;\n;\n\
+				"{LIST}				let len : [a : Type] -> List a -> Nat\n    = @\n        ? List:Nil -> 0\n        ? List:Cons (_ * xs) -> Nat:Succ (len xs)\n    ;\n;\n\
+				let cat : [a : Type] -> List a -> List a -> List a\n    = @\n        ? List:Nil, ys -> ys\n        ? List:Cons (x * xs), ys -> List:Cons (x * cat xs ys)\n    ;\n;\n\
 				let pred\n    : Nat -> Nat\n    = @\n        ? 0 -> 0\n        ? Nat:Succ n -> n\n    ;\n;\n\
 				let is_a\n    : Char -> Bool\n    = @\n        ? 'a' -> Bool:True\n        ? _ -> Bool:False\n    ;\n;\n\
-				let swap a b\n    : (a * b) -> (b * a)\n    = @\n        ? (x * y) -> y * x\n    ;\n;\n\
+				let swap : [a : Type] -> [b : Type] -> (a * b) -> (b * a)\n    = @\n        ? (x * y) -> y * x\n    ;\n;\n\
 				let three\n    : Nat\n    = len (cat (List:Cons (1 * List:Cons (2 * List:Nil))) (List:Cons (3 * List:Nil)))\n;\n\
 				let p5\n    : Nat\n    = pred 5\n;\n\
 				let ya\n    : Bool\n    = is_a 'a'\n;\n\
@@ -1031,11 +1045,11 @@ mod classes {
 	use crate::elab::{Binder, GEntry};
 
 	const PRE: &str = "module Main |=\n\
-		type List a = Nil + Cons (a * List a)\n;\n\
-		type Maybe a = Val a + None\n;\n\
+		let List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\n\
+		let Maybe : (a : Type) -> Type\n    = Val + None\n& Val : a -> Maybe a\n& None : Maybe a\n;\n\
 		class Sized a |=\n    let size\n        : a -> Nat\n    ;\n;\n\
 		instance Sized Bool |=\n    let size\n        : Bool -> Nat\n        = @\n            ? Bool:True -> 1\n            ? Bool:False -> 0\n        ;\n    ;\n;\n\
-		instance Sized (List a) |=\n    let size (a : Sized)\n        : List a -> Nat\n        = @\n            ? List:Nil -> 0\n            ? List:Cons (x * xs) -> Nat:add (size x) (size xs)\n        ;\n    ;\n;\n";
+		instance Sized (List a) |=\n    let size : [a : Sized] -> List a -> Nat\n        = @\n            ? List:Nil -> 0\n            ? List:Cons (x * xs) -> Nat:add (size x) (size xs)\n        ;\n    ;\n;\n";
 
 	fn with(rest: &str) -> String {
 		format!("{PRE}{rest}")
@@ -1136,7 +1150,7 @@ mod classes {
 			// an extern method of an instance with a context is rejected
 			fails(
 				&with(
-					"instance Sized (Maybe a) |=\n    let size (a : Sized)\n        : Maybe a -> Nat\n        = _\n    ;\n;\n",
+					"instance Sized (Maybe a) |=\n    let size : [a : Sized] -> Maybe a -> Nat\n        = _\n    ;\n;\n",
 				),
 				"extern method",
 			);
@@ -1147,9 +1161,9 @@ mod classes {
 	fn higher_kinded_classes() {
 		run(|| {
 			let mut e = ok(&with(
-				"class Mappable f |=\n    let fmap a b\n        : (a -> b) -> f a -> f b\n    ;\n;\n\
-				instance Mappable List |=\n    let fmap a b\n        : (a -> b) -> List a -> List b\n        = @\n            ? g, List:Nil -> List:Nil\n            ? g, List:Cons (x * xs) -> List:Cons (g x * fmap g xs)\n        ;\n    ;\n;\n\
-				instance Mappable Maybe |=\n    let fmap a b\n        : (a -> b) -> Maybe a -> Maybe b\n        = @\n            ? g, Maybe:Val x -> Maybe:Val (g x)\n            ? g, Maybe:None -> Maybe:None\n        ;\n    ;\n;\n\
+				"class Mappable f |=\n    let fmap : [a : Type] -> [b : Type] -> (a -> b) -> f a -> f b\n    ;\n;\n\
+				instance Mappable List |=\n    let fmap : [a : Type] -> [b : Type] -> (a -> b) -> List a -> List b\n        = @\n            ? g, List:Nil -> List:Nil\n            ? g, List:Cons (x * xs) -> List:Cons (g x * fmap g xs)\n        ;\n    ;\n;\n\
+				instance Mappable Maybe |=\n    let fmap : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b\n        = @\n            ? g, Maybe:Val x -> Maybe:Val (g x)\n            ? g, Maybe:None -> Maybe:None\n        ;\n    ;\n;\n\
 				let l\n    : List Nat\n    = fmap Nat:Succ (List:Cons (1 * List:Cons (2 * List:Nil)))\n;\n\
 				let m\n    : Maybe Bool\n    = fmap (@ n -> Bool:True ;) (Maybe:Val 3)\n;\n\
 				let count\n    : Nat\n    = size (fmap (@ n -> Bool:True ;) (List:Cons (5 * List:Nil)))\n;\n",
@@ -1180,8 +1194,8 @@ mod classes {
 	fn constraints_on_a_definitions_own_variables_are_inferred() {
 		run(|| {
 			let e = ok(&with(
-				"let double_size a\n    : a -> Nat\n    = @ x -> Nat:add (size x) (size x) ;\n;\n\
-				let stated (a : Sized)\n    : a -> Nat\n    = @ x -> size x ;\n;\n\
+				"let double_size : [a : Type] -> a -> Nat\n    = @ x -> Nat:add (size x) (size x) ;\n;\n\
+				let stated : [a : Sized] -> a -> Nat\n    = @ x -> size x ;\n;\n\
 				let use_it\n    : Nat\n    = double_size Bool:True\n;\n",
 			));
 			// double_size has a dictionary binder that its header did not state
@@ -1201,7 +1215,7 @@ mod classes {
 			let e2 = ok(&with(
 				"class Weighted a |=\n    let weight\n        : a -> Nat\n    ;\n;\n\
 				instance Weighted Bool |=\n    let weight\n        : Bool -> Nat\n        = @\n            ? Bool:True -> 5\n            ? Bool:False -> 0\n        ;\n    ;\n;\n\
-				let both a\n    : a -> Nat\n    = @ x -> Nat:add (size x) (weight x) ;\n;\n\
+				let both : [a : Type] -> a -> Nat\n    = @ x -> Nat:add (size x) (weight x) ;\n;\n\
 				let r\n    : Nat\n    = both Bool:True\n;\n",
 			));
 			match &e2.globals["Main:both"] {
@@ -1220,7 +1234,7 @@ mod classes {
 			ok(&with(
 				"class Weighted a |=\n    let weight\n        : a -> Nat\n    ;\n;\n\
 				instance Weighted Bool |=\n    let weight\n        : Bool -> Nat\n        = @\n            ? Bool:True -> 5\n            ? Bool:False -> 0\n        ;\n    ;\n;\n\
-				let both (a : Sized, Weighted)\n    : a -> Nat\n    = @ x -> Nat:add (size x) (weight x) ;\n;\n\
+				let both : [a : Sized, Weighted] -> a -> Nat\n    = @ x -> Nat:add (size x) (weight x) ;\n;\n\
 				let r\n    : Nat\n    = both Bool:True\n;\n",
 			));
 		});
@@ -1233,8 +1247,8 @@ mod classes {
 			// through the dictionary: it must stay a folded call, or comparing and printing it
 			// expands forever
 			ok(&with(
-				"let same a\n    : (xs : List a) -> Equal Nat (size xs) (size xs)\n    = @ xs -> Equal:Refl ;\n;\n\
-				let again a\n    : (xs : List a) -> Equal Nat (size xs) (size xs)\n    = same\n;\n",
+				"let same : [a : Type] -> (xs : List a) -> Equal Nat (size xs) (size xs)\n    = @ xs -> Equal:Refl ;\n;\n\
+				let again : [a : Type] -> (xs : List a) -> Equal Nat (size xs) (size xs)\n    = same\n;\n",
 			));
 		});
 	}
@@ -1243,7 +1257,7 @@ mod classes {
 	fn a_dictionary_wanted_inside_a_match_branch() {
 		run(|| {
 			ok(&with(
-				"let total a\n    : List a -> Nat\n    = @\n        ? List:Nil -> 0\n        ? List:Cons (x * xs) -> Nat:add (size x) (total xs)\n    ;\n;\n\
+				"let total : [a : Type] -> List a -> Nat\n    = @\n        ? List:Nil -> 0\n        ? List:Cons (x * xs) -> Nat:add (size x) (total xs)\n    ;\n;\n\
 				let t\n    : Nat\n    = total (List:Cons (Bool:True * List:Nil))\n;\n",
 			));
 		});
@@ -1253,8 +1267,8 @@ mod classes {
 	fn class_methods_with_binders_of_their_own() {
 		run(|| {
 			ok(&with(
-				"class Container f |=\n    let empty a\n        : f a\n    ;\n    let insert a\n        : a -> f a -> f a\n    ;\n;\n\
-				instance Container List |=\n    let empty a\n        : List a\n        = List:Nil\n    ;\n    let insert a\n        : a -> List a -> List a\n        = @ x, xs -> List:Cons (x * xs) ;\n    ;\n;\n\
+				"class Container f |=\n    let empty : [a : Type] -> f a\n    ;\n    let insert : [a : Type] -> a -> f a -> f a\n    ;\n;\n\
+				instance Container List |=\n    let empty : [a : Type] -> List a\n        = List:Nil\n    ;\n    let insert : [a : Type] -> a -> List a -> List a\n        = @ x, xs -> List:Cons (x * xs) ;\n    ;\n;\n\
 				let l\n    : List Bool\n    = insert Bool:True empty\n;\n",
 			));
 		});
@@ -1327,7 +1341,7 @@ fn an_extern_instance_with_an_alias_result() {
 		// the alias `String = List Char` mentions a universe parameter; equal levels must
 		// resolve transitively
 		ok(
-			"module Main |=\ntype List a = Nil + Cons (a * List a)\n;\ntype String = List Char\n;\n\
+			"module Main |=\nlet List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\nlet String : Type = List Char;\n\
 			class Showable a |=\n    let show\n        : a -> String\n    ;\n;\n\
 			instance Showable Int |=\n    let show\n        : Int -> String\n        = _\n    ;\n;\n\
 			instance Showable Float |=\n    let show\n        : Float -> String\n        = _\n    ;\n;\n",
@@ -1339,9 +1353,9 @@ mod with_clauses {
 	use super::*;
 
 	const PRE: &str = "module Main |=\n\
-		type List a = Nil + Cons (a * List a)\n;\n\
-		type Maybe a = Val a + None\n;\n\
-		let comp a b c\n    : (b -> c) -> (a -> b) -> a -> c\n    = @ f, g, x -> f (g x) ;\n;\n\
+		let List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\n\
+		let Maybe : (a : Type) -> Type\n    = Val + None\n& Val : a -> Maybe a\n& None : Maybe a\n;\n\
+		let comp : [a : Type] -> [b : Type] -> [c : Type] -> (b -> c) -> (a -> b) -> a -> c\n    = @ f, g, x -> f (g x) ;\n;\n\
 		class Sized a |=\n    let size\n        : a -> Nat\n    ;\n;\n\
 		instance Sized Bool |=\n    let size\n        : Bool -> Nat\n        = @\n            ? Bool:True -> 1\n            ? Bool:False -> 0\n        ;\n    ;\n;\n";
 
@@ -1384,8 +1398,8 @@ mod with_clauses {
 		run(|| {
 			// std/search's `idx` and `go`: the helper has a type parameter of its own
 			let mut e = ok(&with(
-				"let idx a\n    : List a -> Nat -> Maybe a\n    = @ xs, n -> go xs n ;\n\
-				& go b\n    : List b -> Nat -> Maybe b\n    = @\n        ? List:Nil, _ -> Maybe:None\n        ? List:Cons (x * _), 0 -> Maybe:Val x\n        ? List:Cons (_ * xs), Nat:Succ n -> go xs n\n    ;\n;\n\
+				"let idx : [a : Type] -> List a -> Nat -> Maybe a\n    = @ xs, n -> go xs n ;\n\
+				& go : [b : Type] -> List b -> Nat -> Maybe b\n    = @\n        ? List:Nil, _ -> Maybe:None\n        ? List:Cons (x * _), 0 -> Maybe:Val x\n        ? List:Cons (_ * xs), Nat:Succ n -> go xs n\n    ;\n;\n\
 				let found\n    : Maybe Nat\n    = idx (List:Cons (5 * List:Cons (6 * List:Nil))) 1\n;\n\
 				let missing\n    : Maybe Nat\n    = idx (List:Cons (5 * List:Nil)) 4\n;\n",
 			));
@@ -1449,17 +1463,17 @@ mod with_clauses {
 			// the helper needs `Sized` of its own variable: inferred for it
 			let mut e = ok(&with(
 				"let total\n    : Nat\n    = go Bool:True\n\
-				& go a\n    : a -> Nat\n    = @ x -> Nat:add (size x) (size x) ;\n;\n",
+				& go : [a : Type] -> a -> Nat\n    = @ x -> Nat:add (size x) (size x) ;\n;\n",
 			));
 			assert_eq!(value(&mut e, "Main:total"), "2");
 			// and for the parent, whose retry must re-elaborate its helpers without
 			// finding them already defined
 			let mut e = ok(&with(
-				"let twice a\n    : a -> Nat\n    = @ x -> add_self (size x) ;\n\
+				"let twice : [a : Type] -> a -> Nat\n    = @ x -> add_self (size x) ;\n\
 				& add_self\n    : Nat -> Nat\n    = Nat:add 1\n\
-				& unused b\n    : b -> Nat\n    = @ y -> size y ;\n;\n\
+				& unused : [b : Type] -> b -> Nat\n    = @ y -> size y ;\n;\n\
 				let r\n    : Nat\n    = twice_it Bool:True\n;\n\
-				let twice_it a\n    : a -> Nat\n    = @ x -> size x ;\n;\n",
+				let twice_it : [a : Type] -> a -> Nat\n    = @ x -> size x ;\n;\n",
 			));
 			assert_eq!(value(&mut e, "Main:r"), "1");
 			// the parent needed `Sized a`, inferred by a second elaboration; its helpers were
@@ -1641,11 +1655,9 @@ let s
 		run(|| {
 			// `pong` needs `Sized b` (it is not written), and so does `ping`
 			let e = ok(&with(
-				r#"let ping a
-    : a -> Nat -> Nat
+				r#"let ping : [a : Type] -> a -> Nat -> Nat
     = @ x, n -> pong x (Nat:add n (size x)) ;
-& pong b
-    : b -> Nat -> Nat
+& pong : [b : Type] -> b -> Nat -> Nat
     = @ y, n -> ping y n ;
 ;
 "#,
@@ -1900,17 +1912,17 @@ mod unknown_scrutinee {
 	fn m(body: &str) -> String {
 		format!("module Main |=\n{body}")
 	}
-	const LIST: &str = "type List a = Nil + Cons (a * List a)\n;\n";
+	const LIST: &str = "let List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\n";
 	// `@ ?` is itself a function; passed to `apply` its argument type is a metavariable
 	// when the clauses are compiled (arguments are elaborated left to right)
 	const APPLY: &str =
-		"let apply a b\n    : (a -> b) -> a -> b\n    = @ f -> @ x -> f x ;\n  ;\n;\n";
+		"let apply : [a : Type] -> [b : Type] -> (a -> b) -> a -> b\n    = @ f -> @ x -> f x ;\n  ;\n;\n";
 
 	#[test]
 	fn match_argument_type_is_inferred_from_the_first_constructor() {
 		run(|| {
 			ok(&m(&format!(
-				"{LIST}{APPLY}let is_nil a\n    : List a -> Bool\n    = @ xs -> apply (@\n        ? List:Nil -> Bool:True\n        ? List:Cons (_ * _) -> Bool:False\n      ;) xs ;\n;\n"
+				"{LIST}{APPLY}let is_nil : [a : Type] -> List a -> Bool\n    = @ xs -> apply (@\n        ? List:Nil -> Bool:True\n        ? List:Cons (_ * _) -> Bool:False\n      ;) xs ;\n;\n"
 			)));
 		});
 	}
@@ -1919,7 +1931,7 @@ mod unknown_scrutinee {
 	fn pair_pattern_infers_a_product() {
 		run(|| {
 			ok(&m(&format!(
-				"{APPLY}let fst_of a b\n    : (a * b) -> a\n    = @ p -> apply (@\n        ? (x * _) -> x\n      ;) p ;\n;\n"
+				"{APPLY}let fst_of : [a : Type] -> [b : Type] -> (a * b) -> a\n    = @ p -> apply (@\n        ? (x * _) -> x\n      ;) p ;\n;\n"
 			)));
 		});
 	}
@@ -1928,7 +1940,7 @@ mod unknown_scrutinee {
 	fn recursive_call_through_an_inferred_match() {
 		run(|| {
 			ok(&m(&format!(
-				"{LIST}{APPLY}let len a\n    : List a -> Nat\n    = @ xs -> apply (@\n        ? List:Nil -> 0\n        ? List:Cons (_ * t) -> Nat:Succ (len t)\n      ;) xs ;\n;\n"
+				"{LIST}{APPLY}let len : [a : Type] -> List a -> Nat\n    = @ xs -> apply (@\n        ? List:Nil -> 0\n        ? List:Cons (_ * t) -> Nat:Succ (len t)\n      ;) xs ;\n;\n"
 			)));
 		});
 	}
@@ -1938,7 +1950,7 @@ mod unknown_scrutinee {
 		run(|| {
 			fails(
 				&m(&format!(
-					"{LIST}{APPLY}let bad a\n    : List a -> Nat\n    = @ xs -> apply (@\n        ? List:Nil -> 0\n        ? Bool:True -> 1\n      ;) xs ;\n;\n"
+					"{LIST}{APPLY}let bad : [a : Type] -> List a -> Nat\n    = @ xs -> apply (@\n        ? List:Nil -> 0\n        ? Bool:True -> 1\n      ;) xs ;\n;\n"
 				)),
 				"builds",
 			);
@@ -2017,7 +2029,7 @@ mod quantities {
 	fn an_erased_parameter_in_a_type_is_fine() {
 		run(|| {
 			ok(&m(
-				"type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a\n;\nlet only a n\n    : Vec n a -> Nat\n    = @ v -> 0 ;\n;\n",
+				"let Vec : (n : Nat) -> (a : Type) -> Type\n    = Nil + Cons\n& Nil : Vec 0 a\n& Cons : (a * Vec n a) -> Vec (Nat:Succ n) a\n;\nlet only : [a : Type] -> [n : Nat] -> Vec n a -> Nat\n    = @ v -> 0 ;\n;\n",
 			));
 		});
 	}
@@ -2044,9 +2056,9 @@ mod and_patterns {
 	use super::*;
 
 	const VEC: &str =
-		"type Vec (n : Nat) a = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a\n;\n";
+		"let Vec : (n : Nat) -> (a : Type) -> Type\n    = Nil + Cons\n& Nil : Vec 0 a\n& Cons : (a * Vec n a) -> Vec (Nat:Succ n) a\n;\n";
 
-	const OPT: &str = "type Opt a = Val a + Nil\n;\n";
+	const OPT: &str = "let Opt : (a : Type) -> Type\n    = Val + Nil\n& Val : a -> Opt a\n& Nil : Opt a\n;\n";
 
 	fn m(body: &str) -> String {
 		format!("module Main |=\n{body}")
@@ -2091,12 +2103,12 @@ mod and_patterns {
 			// `Cons (h * _) $ Cons (_ * Cons (_ * _))` only matches lists of length >= 2,
 			// so a later arm for the remaining non-empty lists is still reachable
 			ok(&m(
-				"type List a = Nil + Cons (a * List a)\n;\nlet f\n    : List Nat -> Nat\n    = @ ? List:Nil -> 0\n        ? List:Cons (h * _) $ List:Cons (_ * List:Cons (_ * _)) -> h\n        ? List:Cons (_ * _) -> 1\n    ;\n;\n",
+				"let List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\nlet f\n    : List Nat -> Nat\n    = @ ? List:Nil -> 0\n        ? List:Cons (h * _) $ List:Cons (_ * List:Cons (_ * _)) -> h\n        ? List:Cons (_ * _) -> 1\n    ;\n;\n",
 			));
 			// ... while `Cons (h * _) $ Cons (_ * rest)` matches every non-empty list
 			fails(
 				&m(
-					"type List a = Nil + Cons (a * List a)\n;\nlet f\n    : List Nat -> Nat\n    = @ ? List:Nil -> 0\n        ? List:Cons (h * _) $ List:Cons (_ * rest) -> h\n        ? List:Cons (_ * _) -> 1\n    ;\n;\n",
+					"let List : (a : Type) -> Type\n    = Nil + Cons\n& Nil : List a\n& Cons : (a * List a) -> List a\n;\nlet f\n    : List Nat -> Nat\n    = @ ? List:Nil -> 0\n        ? List:Cons (h * _) $ List:Cons (_ * rest) -> h\n        ? List:Cons (_ * _) -> 1\n    ;\n;\n",
 				),
 				"can never match",
 			);
@@ -2144,10 +2156,10 @@ mod and_patterns {
 		run(|| {
 			// `v` is the very vector that was split, so it still has type `Vec (S n) a`
 			ok(&m(&format!(
-				"{VEC}let same a n\n    : Vec (Nat:Succ n) a -> Vec (Nat:Succ n) a\n    = @ ? v $ Vec:Cons (x * _) -> v ;\n;\n"
+				"{VEC}let same : [a : Type] -> [n : Nat] -> Vec (Nat:Succ n) a -> Vec (Nat:Succ n) a\n    = @ ? v $ Vec:Cons (x * _) -> v ;\n;\n"
 			)));
 			ok(&m(&format!(
-				"{VEC}let hd a n\n    : Vec (Nat:Succ n) a -> a\n    = @ ? v $ Vec:Cons (x * _) -> x ;\n;\n"
+				"{VEC}let hd : [a : Type] -> [n : Nat] -> Vec (Nat:Succ n) a -> a\n    = @ ? v $ Vec:Cons (x * _) -> x ;\n;\n"
 			)));
 		});
 	}
@@ -2212,11 +2224,11 @@ let bad : [a : Type] -> [b : Type] -> (n : Nat) -> (m : Nat) -> Fn n a b -> Fn m
 }
 
 const ARGS_PRELUDE: &str = "module Main |=\n\
-type Args = Args:Nil + Args:Cons (Type * Args)\n;\n\
+let Args : Type\n    = ArgsNil + ArgsCons\n& ArgsNil : Args\n& ArgsCons : (Type * Args) -> Args\n;\n\
 let Fn : Args -> Type -> Type\n\
     = @\n\
-        ? Args:Nil,             b -> b\n\
-        ? Args:Cons (a * rest), b -> a -> Fn rest b\n\
+        ? Args:ArgsNil,             b -> b\n\
+        ? Args:ArgsCons (a * rest), b -> a -> Fn rest b\n\
     ;\n\
 ;\n";
 
@@ -2225,8 +2237,8 @@ let compn : [as : Args] -> [b : Type] -> [c : Type] -> (b -> c) -> Fn as b -> Fn
     = @ f, g -> go as f g ;\n\
 & go : [b : Type] -> [c : Type] -> (as : Args) -> (b -> c) -> Fn as b -> Fn as c\n\
     = @\n\
-        ? Args:Nil,             f, g -> f g\n\
-        ? Args:Cons (a * rest), f, g -> @ x -> go rest f (g x) ;\n\
+        ? Args:ArgsNil,             f, g -> f g\n\
+        ? Args:ArgsCons (a * rest), f, g -> @ x -> go rest f (g x) ;\n\
     ;\n\
 ;\n";
 
@@ -2286,25 +2298,25 @@ let bad : Nat -> Nat -> Nat = compn (Nat:mul 2) apply;\n"
 }
 
 const NAMED_COMPN: &str = "\
-let compn (as : Args) b c : (b -> c) -> Fn as b -> Fn as c\n\
+let compn : [as : Args] -> [b : Type] -> [c : Type] -> (b -> c) -> Fn as b -> Fn as c\n\
     = @ f, g -> go as f g ;\n\
-& go b c : (as : Args) -> (b -> c) -> Fn as b -> Fn as c\n\
+& go : [b : Type] -> [c : Type] -> (as : Args) -> (b -> c) -> Fn as b -> Fn as c\n\
     = @\n\
-        ? Args:Nil,             f, g -> f g\n\
-        ? Args:Cons (a * rest), f, g -> @ x -> go rest f (g x) ;\n\
+        ? Args:ArgsNil,             f, g -> f g\n\
+        ? Args:ArgsCons (a * rest), f, g -> @ x -> go rest f (g x) ;\n\
     ;\n\
 ;\n";
 
 #[test]
 fn implicit_arguments_can_be_passed_by_name() {
 	run(|| {
-		let two = "Args:Cons (Nat * Args:Cons (Nat * Args:Nil))";
+		let two = "Args:ArgsCons (Nat * Args:ArgsCons (Nat * Args:ArgsNil))";
 		ok(&format!(
 			"{ARGS_PRELUDE}{NAMED_COMPN}\
 let a : Nat -> Nat -> Nat = compn [as = {two}] (Nat:mul 2) Nat:add;\n\
 let b : Equal Nat (compn [as = {two}] (Nat:mul 2) Nat:add 1 2) 6 = Equal:Refl;\n\
 let c : Equal Nat (compn [b = Nat] [as = {two}] [c = Nat] (Nat:mul 2) Nat:add 1 2) 6 = Equal:Refl;\n\
-let d : Equal Nat (compn [as = Args:Nil] (Nat:mul 2) 5) 10 = Equal:Refl;\n"
+let d : Equal Nat (compn [as = Args:ArgsNil] (Nat:mul 2) 5) 10 = Equal:Refl;\n"
 		));
 		// a name that is not an implicit parameter of the function says which ones are
 		fails(
@@ -2322,7 +2334,7 @@ let d : Equal Nat (compn [as = Args:Nil] (Nat:mul 2) 5) 10 = Equal:Refl;\n"
 		// the same parameter twice
 		fails(
 			&format!(
-				"{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat = compn [as = Args:Nil] [as = Args:Nil] (Nat:mul 2) 5;\n"
+				"{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat = compn [as = Args:ArgsNil] [as = Args:ArgsNil] (Nat:mul 2) 5;\n"
 			),
 			"given twice",
 		);
@@ -2334,7 +2346,7 @@ let d : Equal Nat (compn [as = Args:Nil] (Nat:mul 2) 5) 10 = Equal:Refl;\n"
 		// a wrong arity named by hand is still caught against the arguments
 		fails(
 			&format!(
-				"{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat -> Nat = compn [as = Args:Nil] (Nat:mul 2) Nat:add;\n"
+				"{ARGS_PRELUDE}{NAMED_COMPN}let x : Nat -> Nat = compn [as = Args:ArgsNil] (Nat:mul 2) Nat:add;\n"
 			),
 			"",
 		);
@@ -2350,7 +2362,7 @@ let d : Equal Nat (compn [as = Args:Nil] (Nat:mul 2) 5) 10 = Equal:Refl;\n"
 fn a_list_is_not_mistaken_for_a_named_argument() {
 	run(|| {
 		ok(&format!(
-			"{ARGS_PRELUDE}{NAMED_COMPN}let l : Args = Args:Cons (Nat * Args:Nil);\n\
+			"{ARGS_PRELUDE}{NAMED_COMPN}let l : Args = Args:ArgsCons (Nat * Args:ArgsNil);\n\
 let m : Equal Nat (compn (Nat:mul 2) (Nat:add 1) 1) 4 = Equal:Refl;\n"
 		));
 	});

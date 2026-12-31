@@ -13,25 +13,61 @@ module Lexer |=
 import std/str.iota
 
 export Token
-type Token
-    = Ident String + Let + In + Semi + TypeKw + Class + Instance + Module + Import + Export
-    + Question + Amp + Dollar + At + Models + Colon + Eq + Arrow + Star + Plus + Tilde + Comma
-    + Underscore + StringLit String + IntLit String + WideLit String + FloatLit String
-    + CharLit Char + Nil + LAngle + RAngle + LBracket + RBracket + LParen + RParen
+let Token : Type
+    = Ident + Let + In + Semi + Class + Instance + Module + Import + Export + Question + Amp + Dollar + At + Models + Colon + Eq + Arrow + Star + Plus + Tilde + Comma + Underscore + StringLit + IntLit + WideLit + FloatLit + CharLit + Nil + LAngle + RAngle + LBracket + RBracket + LParen + RParen
+& Ident : String -> Token
+& Let : Token
+& In : Token
+& Semi : Token
+& Class : Token
+& Instance : Token
+& Module : Token
+& Import : Token
+& Export : Token
+& Question : Token
+& Amp : Token
+& Dollar : Token
+& At : Token
+& Models : Token
+& Colon : Token
+& Eq : Token
+& Arrow : Token
+& Star : Token
+& Plus : Token
+& Tilde : Token
+& Comma : Token
+& Underscore : Token
+& StringLit : String -> Token
+& IntLit : String -> Token
+& WideLit : String -> Token
+& FloatLit : String -> Token
+& CharLit : Char -> Token
+& Nil : Token
+& LAngle : Token
+& RAngle : Token
+& LBracket : Token
+& RBracket : Token
+& LParen : Token
+& RParen : Token
 ;
+
 
 # [start, end)
 export Span
-type Span = Int * Int;
+let Span : Type = Int * Int;
+
 
 export Spanned
-type Spanned = Token * Span;
+let Spanned : Type = Token * Span;
+
 
 export LexError
-type LexError = String * Int;
+let LexError : Type = String * Int;
+
 
 export Lexed
-type Lexed = Either LexError (List Spanned);
+let Lexed : Type = Either LexError (List Spanned);
+
 
 export lex
 let lex : String -> Lexed
@@ -142,7 +178,6 @@ let keyword : String -> Token
     = keyword_in [
         ("let" * Token:Let),
         ("in" * Token:In),
-        ("type" * Token:TypeKw),
         ("class" * Token:Class),
         ("instance" * Token:Instance),
         ("module" * Token:Module),
@@ -526,7 +561,6 @@ let render : Token -> String
         ? Token:Let         -> "Let"
         ? Token:In          -> "In"
         ? Token:Semi        -> "Semi"
-        ? Token:TypeKw      -> "TypeKw"
         ? Token:Class       -> "Class"
         ? Token:Instance    -> "Instance"
         ? Token:Module      -> "Module"

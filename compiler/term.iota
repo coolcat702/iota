@@ -18,46 +18,68 @@ import level.iota
 import std/str.iota
 
 export Name
-type Name = String;
+let Name : Type = String;
 
 # Quantity of a binder: 0 (erased), 1 (linear) or many.
 export Qty
-type Qty = QZero + QOne + QMany;
+let Qty : Type
+    = QZero + QOne + QMany
+& QZero : Qty
+& QOne : Qty
+& QMany : Qty
+;
 
 export Lit
-type Lit = LNat Int + LInt Int + LFloat Float + LChar Char;
+let Lit : Type
+    = LNat + LInt + LFloat + LChar
+& LNat : Int -> Lit
+& LInt : Int -> Lit
+& LFloat : Float -> Lit
+& LChar : Char -> Lit
+;
 
 # Built-in primitive operations on literals. Each takes two arguments.
 export Prim
-type Prim = NatAdd + NatMul + NatSub + NatDiv + NatMod + IntEq + FloatEq + CharEq;
+let Prim : Type
+    = NatAdd + NatMul + NatSub + NatDiv + NatMod + IntEq + FloatEq + CharEq
+& NatAdd : Prim
+& NatMul : Prim
+& NatSub : Prim
+& NatDiv : Prim
+& NatMod : Prim
+& IntEq : Prim
+& FloatEq : Prim
+& CharEq : Prim
+;
 
 # In `Case` and `Split`, a branch is the index of the constructor in its data type (0 for a
 # sigma split) and a body under one binder per constructor field (two for a sigma).
 export Term
-type Term
-    = TVar Int
-    + TGlobal (Name * List Level)
-    + TType Level
-    + TPi (Qty * Name * Term * Term)
-    + TLam (Qty * Name * Term)
-    + TApp (Term * Term)
-    + TSigma (Qty * Name * Term * Term)
-    + TPair (Term * Term)
-    + TFst Term
-    + TSnd Term
-    + TLit Lit
-    + TData (Name * List Level)
-    + TCon (Name * Int * List Level)
-    + TPrim Prim
-    # `data` (it is "" for a sigma), the scrutinee, the motive and the branches
-    + TCase (Name * Term * Term * List (Int * Term))
-    # case analysis on a variable, against the expected type (no motive)
-    + TSplit (Name * Int * List (Int * Term))
-    + TLet (Name * Term * Term * Term)
-    # `e using h1, h2, ..`: hints are equations used as rewrite rules while checking `e`
-    + TUsing (Term * List Term)
-    + TMeta Int
-    + TStuck Name
+let Term : Type
+    = TVar + TGlobal + TType + TPi + TLam + TApp + TSigma + TPair + TFst + TSnd + TLit + TData + TCon + TPrim + TCase + TSplit + TLet + TUsing + TMeta + TStuck
+& TVar : Int -> Term
+& TGlobal : (Name * List Level) -> Term
+& TType : Level -> Term
+& TPi : (Qty * Name * Term * Term) -> Term
+& TLam : (Qty * Name * Term) -> Term
+& TApp : (Term * Term) -> Term
+& TSigma : (Qty * Name * Term * Term) -> Term
+& TPair : (Term * Term) -> Term
+& TFst : Term -> Term
+& TSnd : Term -> Term
+& TLit : Lit -> Term
+& TData : (Name * List Level) -> Term
+& TCon : (Name * Int * List Level) -> Term
+& TPrim : Prim -> Term
+# `data` (it is "" for a sigma), the scrutinee, the motive and the branches
+& TCase : (Name * Term * Term * List (Int * Term)) -> Term
+# case analysis on a variable, against the expected type (no motive)
+& TSplit : (Name * Int * List (Int * Term)) -> Term
+& TLet : (Name * Term * Term * Term) -> Term
+# `e using h1, h2, ..`: hints are equations used as rewrite rules while checking `e`
+& TUsing : (Term * List Term) -> Term
+& TMeta : Int -> Term
+& TStuck : Name -> Term
 ;
 
 # ---- building terms ----

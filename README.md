@@ -289,22 +289,63 @@ a -> b: Function from 'a' to 'b'
 (a + b): algebraic sum type including one of a or b (also constructed with 'left' or 'right')
 (a * b): algebraic product type including a and b (also constructed with 'pair a b', deconstructed with 'fst' or 'rst')
 
+```
+
 Other types are defined in the prelude. These include:
-type List a = Nil + Cons (a * List a);
-type String = List Char;
-type Maybe a = Val a + Nil;
-type Either a b = Left a + Right b;
-type Bool = False + True;
-type Nat = Zero + Succ Nat;
+
+```iota
+let List : (a : Type) -> Type
+    = Nil + Cons
+& Nil : List a
+& Cons : (a * List a) -> List a
+;
+
+let String : Type = List Char;
+
+let Maybe : (a : Type) -> Type
+    = Val + Nil
+& Val : a -> Maybe a
+& Nil : Maybe a
+;
+
+let Either : (a : Type) -> (b : Type) -> Type
+    = Left + Right
+& Left : a -> Either a b
+& Right : b -> Either a b
+;
+
+let Bool : Type = False + True
+& False : Bool
+& True : Bool;
+
+let Nat : Type = Zero + Succ
+& Zero : Nat
+& Succ : Nat -> Nat;
 ```
 
 ## Algebraic Types
 
-Use `*` and `+` to define algebraic types.
+List the constructors with `+` in the body, then give each constructor its signature with
+`&`. The `&` bindings are scoped members of the type, so they are written after the type in
+the declaration and used as `Type:Ctor` or `:Ctor` at a use site.
 
 ```iota
-type List a = Nil + Cons (a * List a);
+let List : (a : Type) -> Type
+    = Nil + Cons
+& Nil : List a
+& Cons : (a * List a) -> List a
+;
 ```
+
+A constructor has zero or one field. A field that carries several values is a product
+`(a * b)`. The order of the names in the body sets the constructor order. Each `&` name
+must match one name in the body.
+
+At a use site, write a constructor as `Type:Ctor` or `:Ctor`. `:Ctor` has no space after the
+colon and asks the expected type for the data type. It works in patterns, expressions, and type
+indices: `? :Nil -> ...`, `? :Cons (x * _) -> :Val x`, and `Vec (:Succ n) a`. If the expected
+type is missing or is not a data type, `:Ctor` is an error; write the explicit form. There are no
+bare constructor names and no `T (...)` pattern pun: write `:Val x` or `Maybe:Val x`.
 
 To instantiate this type:
 
@@ -356,9 +397,8 @@ Since strings are just lists of chars, string literals with `""` are just syntax
 
 Conditionals can be done using `@ ?`, or using `cond`:
 
-```
-let cond a
-    : Bool -> a -> a -> a
+```iota
+let cond : [a : Type] -> Bool -> a -> a -> a
     = @ ? Bool:True  -> const
         ? Bool:False -> flip const
     ;
@@ -411,8 +451,7 @@ class MyAddable a |=
 
 # type constraints are a universal qualifier, "for all types a such that a implements MyAddable, this is the type."
 # ∀a. MyAddable a => a -> a -> a
-let my_add (a : MyAddable)
-    : a -> a -> a
+let my_add : [a : MyAddable] -> a -> a -> a
     = class_add
 ;
 ```
@@ -421,15 +460,15 @@ You can also use multiple type constraints:
 
 ```iota
 # ∀a b. Showable a ∧ Showable b ⇒ a → b → String
-let concat_non_strs (a : Showable) (b : Showable)
-    : a -> b -> String
+let concat_non_strs : [a : Showable] -> [b : Showable] -> a -> b -> String
     = over concat show
 ;
 ```
 
-A binder can also carry a kind instead of a class: `(a : Type)`, `(f : Type -> Type)`, or a promoted
-data type such as `(n : Nat)`. In a binder, `(0 n : Nat)` marks the parameter as erased (see
-[Dependent Types](#dependent-types)); a linear `(1 x : T)` binder is not supported there yet.
+An implicit binder can also carry a kind instead of a class: `[a : Type]`, `[f : Type -> Type]`, or a
+promoted data type such as `[n : Nat]`. In an implicit binder, `[0 n : Nat]` marks the parameter as
+erased (see [Dependent Types](#dependent-types)); a linear `[1 x : T]` binder is not supported
+there yet. Explicit runtime binders use `(x : T) ->`.
 
 ### Superclasses
 
@@ -450,7 +489,7 @@ instance Named Int |= let name : Int -> String = show;;
 instance Greeter Int |= let greet : Int -> String = @ n -> concat "hello " (name n) ;;;
 
 # only `Greeter a` is written, but `name` is available
-let intro (a : Greeter) : a -> String = @ x -> concat (name x) (greet x) ;;
+let intro : [a : Greeter] -> a -> String = @ x -> concat (name x) (greet x) ;;
 ```
 
 Several superclasses are listed with commas: `class Both (a : Named, Sized) |= ...`. Superclass
@@ -503,48 +542,52 @@ number literal is an `Int`, unless a `Nat` is expected. `Nat:add`, `Nat:mul`, `N
 
 ### Indexed data
 
-A data type's header positions are _parameters_ or _indices_, decided by whether every
+A data type's parameters and indices are its explicit binders, decided by whether every
 constructor result repeats them unchanged.
 
+```iota
+let Vec : (n : Nat) -> (a : Type) -> Type
+    = Nil + Cons
+& Nil : Vec 0 a
+& Cons : (a * Vec n a) -> Vec (:Succ n) a
+;
+
+let append : [n : Nat] -> [m : Nat] -> [a : Type]
+    -> Vec n a -> Vec m a -> Vec (Nat:add n m) a
+    = @ ? :Nil, ys               -> ys
+        ? :Cons (x * xs), ys     -> :Cons (x * append xs ys)
+    ;
+;
+
+let head : [n : Nat] -> [a : Type] -> Vec (Nat:Succ n) a -> a
+    = @ ? :Cons (x * _) -> x          # `Nil` is impossible here, so it needs no clause
+    ;
+;
 ```
-let Vec (n : Nat) a : Type = Nil : Vec 0 a + Cons (a * Vec n a) : Vec (Nat:Succ n) a;
 
-let append a n m : Vec n a -> Vec m a -> Vec (Nat:add n m) a = @
-    ? Vec:Nil, ys                -> ys ;
-    ? Vec:Cons (x * xs), ys      -> Vec:Cons (x * append xs ys) ;
-; ;
-
-let head a n : Vec (Nat:Succ n) a -> a = @
-    ? Vec:Cons (x * _) -> x ;          # `Nil` is impossible here, so it needs no clause
-; ;
-```
-
-Type parameters stay implicit (`a`, `n`, `m` above) and are inferred by unification.
+In a function type, `[n : Nat]` is an implicit parameter and is inferred by unification.
 `(n : Nat) -> T` takes a real `Nat` value; `(0 n : Nat) -> T` is erased, and callers do not
 pass it. `(n : Nat) * T` is a dependent pair; `(0 n : Nat) * T` erases the first component.
 
-A type is defined with `let` like anything else: a capitalized name whose signature ends in
-`Type`. The parameters may be in the header or, as binders, in the signature; both mean
-the same, and `type Vec ... = ...` is the older spelling of the first:
+A data type is a `let` value whose body lists its constructors and whose `&` lines give their
+signatures. A type alias or type function is an ordinary `let` whose result is `Type`:
 
-```
-let Vec (n : Nat) a : Type = ...
-let Vec : [n : Nat] -> [a : Type] -> Type = ...
-```
-
-In a type definition the binders are the type's parameters and indices, written out in
-full at each use (`Vec 3 Int`); only functions take them implicitly.
-
-Implicit parameters can also be written as binders in the signature. These two
-mean the same:
-
-```
-let append a n m : Vec n a -> Vec m a -> Vec (Nat:add n m) a = ...
-let append : [n : Nat] -> [m : Nat] -> [a : Type] -> Vec n a -> Vec m a -> Vec (Nat:add n m) a = ...
+```iota
+let String : Type = List Char;
+let Ints : (a : Type) -> Type = @a -> List a; ;
+let Tuple : (n : Nat) -> (a : Type) -> Type = @ ? ... ; ;
 ```
 
-A `[x : K]` binder is solved by unification at each use, like the type variables of the first
-form. A type or kind parameter (`[a : Type]`) is erased. Any other is _relevant_: it is a value
+In a data type the explicit binders are its parameters and indices, written out in full at
+each use (`Vec 3 Int`); only functions take parameters implicitly.
+
+The `&` constructors are scoped under the type. Use `Vec:Cons` or `:Cons` in a pattern or
+expression. `:Cons` asks the expected type for the data type; `Vec:Cons` names the type
+explicitly. `:Nil` works for `List`, `Maybe` and `Vec` when the expected type distinguishes
+them.
+
+A `[x : K]` binder is solved by unification at each use. A type or kind parameter
+(`[a : Type]`) is erased. Any other is _relevant_: it is a value
 passed at run time, read off the types at the call site, so `natlen : [n : Nat] -> Vec n a -> Nat`
 can return its `n`. Write `[0 n : Nat]` to erase it. A relevant implicit must be computable where
 it is passed. An index that a pattern pins down is recovered at run time from the relevant index
@@ -590,7 +633,7 @@ parentheses (`([n : Nat] -> ...) -> ...`, a higher-rank type) is not accepted.
 A top-level `let` may leave out its type when the body determines it: `let s = "hello";`,
 `let inc = @ x -> add x 1 ;;`. When the body is a function (`@ x -> ...` or `@ ? ...`), whatever
 type is still unknown afterwards becomes an implicit type parameter, so `let ident = @ x -> x ;;`
-works at every type, like `let ident a : a -> a`. Other values are not generalized, so
+works at every type, like `let ident : [a : Type] -> a -> a`. Other values are not generalized, so
 `let xs = [];` is an error until its type is fixed. Class constraints on such a parameter are
 inferred too (`let sh = @ x -> show x ;;` takes any showable `x`). An `export`ed binding
 always needs its type written.
@@ -608,8 +651,8 @@ A `@?` match is checked for completeness:
   clause that can never match are errors. When an index equation cannot be decided the error
   asks you to generalise the index.
 
-When the scrutinee's type is not yet known (a `@?` passed to a higher-order function) the
-first constructor pattern fixes it.
+When the scrutinee's type is not yet known (a `@?` passed to a higher-order function), use an
+explicit `Type:Ctor` pattern. `:Ctor` requires a known expected type.
 
 ### Vec, Matrix and Tensor
 
@@ -628,9 +671,9 @@ A `Matrix r c a` is `Vec r (Vec c a)`; `transpose`, `mat_mul`, `mat_vec`, `mat_a
 `diag` and `trace` keep the dimensions in their types, so `mat_mul` only accepts `r x k` and
 `k x c`. `Fin n` is a number below `n`, which makes `vec_index v i` safe.
 
-A `Tensor s a` has the shape `s : Shape`, where `Scalar` is rank 0 and `Dim (n * s)` adds an outer
-dimension of size `n` (a `Vec` of `n` tensors of shape `s`). `tensor_map`, `tensor_zip_with`,
-`tensor_foldr`, `tensor_sum`, `tensor_fill`, `zeros` and `ones` work on any shape.
+A `Tensor s a` has the shape `s : List Nat`, where `Scalar` is rank 0 and a leading `n` adds an
+outer dimension of size `n` (a `Vec` of `n` tensors of the remaining shape). `tensor_map`,
+`tensor_zip_with`, `tensor_foldr`, `tensor_sum`, `tensor_fill`, `zeros` and `ones` work on any shape.
 
 `Vec n`, `Tensor s` are `Functor`s and `Foldable`s, so `map`, `sum` and `len` work on them.
 There is no `Applicative (Vec n)`, because `pure` would need `n` at run time; use
@@ -641,10 +684,11 @@ There is no `Applicative (Vec n)`, because `pure` would need `n` at run time; us
 `Equal a x y` is an ordinary type whose one constructor is `Equal:Refl : Equal a x x`. The
 compiler first normalises both sides; otherwise you rewrite by matching:
 
-```
-let sym a x y : Equal a x y -> Equal a y x = @
-    ? Equal:Refl -> Equal:Refl ;
-; ;
+```iota
+let sym : [a : Type] -> [x : a] -> [y : a] -> Equal a x y -> Equal a y x
+    = @ ? Equal:Refl -> Equal:Refl
+    ;
+;
 ```
 
 Matching on `Refl` makes `x` and `y` equal inside the branch. `e using lemma, ...` supplies
@@ -798,7 +842,10 @@ standalone statement, usually written just above the definition it exports:
 module Shapes |=
 
 export Shape
-type Shape = Circle Int + Square Int
+let Shape : Type
+    = Circle + Square
+& Circle : Int -> Shape
+& Square : Int -> Shape
 ;
 
 export area
@@ -852,10 +899,16 @@ In iota, you can handle errors using the `Either` and `Maybe` types.
 
 ```iota
 # Right is typically the expected value, and Left is an error.
-type Either a b = Left a + Right b
+let Either : (a : Type) -> (b : Type) -> Type
+    = Left + Right
+& Left : a -> Either a b
+& Right : b -> Either a b
 ;
 
-type Maybe a = Val a + Nil
+let Maybe : (a : Type) -> Type
+    = Val + Nil
+& Val : a -> Maybe a
+& Nil : Maybe a
 ;
 ```
 
@@ -863,16 +916,14 @@ You can use match statements or other methods to safely handle errors.
 There are methods to convert an `Either` into an `Maybe` and vice versa.
 
 ```iota
-let get_right a b
-    : Either a b -> Maybe b
+let get_right : [a : Type] -> [b : Type] -> Either a b -> Maybe b
     = @?
         Either:Right x -> Maybe:Val x ;
         Either:Left _  -> Maybe:Nil   ;
     ;
 ;
 
-let map_nil a b
-    : a -> Maybe b -> Either a b
+let map_nil : [a : Type] -> [b : Type] -> a -> Maybe b -> Either a b
     = @?
         _, Maybe:Val x -> Either:Right x ;
         d, Maybe:Nil   -> Either:Left d  ;
@@ -888,16 +939,16 @@ In Iota, monads sit at the top of a small hierarchy. Each class implies the one 
 
 ```iota
 class Functor f |=
-    let map a b : (a -> b) -> f a -> f b;
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> f a -> f b;
 ;
 
 class Applicative (f : Functor) |=
-    let pure a : a -> f a;
-    let apply a b : f (a -> b) -> f a -> f b;
+    let pure : [a : Type] -> a -> f a;
+    let apply : [a : Type] -> [b : Type] -> f (a -> b) -> f a -> f b;
 ;
 
 class Monad (m : Applicative) |=
-    let bind a b : (a -> m b) -> m a -> m b;
+    let bind : [a : Type] -> [b : Type] -> (a -> m b) -> m a -> m b;
 ;
 ```
 
@@ -1037,10 +1088,10 @@ module Main |=
 import std/ffi.iota
 
 extern "c" "abs"
-let c_abs : Int32 -> IO Int32 = _;
+let c_abs : FFI:Int32 -> IO FFI:Int32 = _;
 
 extern "m" "cbrt"
-let cube_root : Float64 -> IO Float64 = _;
+let cube_root : FFI:Float64 -> IO FFI:Float64 = _;
 
 let main : IO Unit = bind println (c_abs (sub 0 5)) ;
 ```
@@ -1048,27 +1099,27 @@ let main : IO Unit = bind println (c_abs (sub 0 5)) ;
 The result is always `IO t`, because the compiler cannot know what C code does. A function
 without arguments is just `IO t`.
 
-| Iota                                  | C                                         |
-| ------------------------------------- | ----------------------------------------- |
-| `Int`, `Int32`                        | `int32_t`                                 |
-| `Int8`, `UInt8`, `Int16`, `UInt16`    | `int8_t` ... `uint16_t`                   |
-| `UInt32`                              | `uint32_t`                                |
-| `Int64`, `UInt64` (`high * low`)      | `int64_t`, `uint64_t`                     |
-| `Float`, `Float64`                    | `double`                                  |
-| `Float32`                             | `float`                                   |
-| `Bool`                                | `bool`                                    |
-| a type with only nullary constructors | `int32_t`: 0, 1, ... in declaration order |
-| `String`                              | `const char *` (UTF-8)                    |
-| `a * b * c`                           | `struct { A a; B b; C c; }` by value      |
-| `Ptr a`                               | `A *`                                     |
-| `IO Unit` (result)                    | `void`                                    |
+| Iota                                               | C                                         |
+| -------------------------------------------------- | ----------------------------------------- |
+| `Int`, `FFI:Int32`                                 | `int32_t`                                 |
+| `FFI:Int8`, `FFI:UInt8`, `FFI:Int16`, `FFI:UInt16` | `int8_t` ... `uint16_t`                   |
+| `FFI:UInt32`                                       | `uint32_t`                                |
+| `FFI:Int64`, `FFI:UInt64` (`high * low`)           | `int64_t`, `uint64_t`                     |
+| `Float`, `FFI:Float64`                             | `double`                                  |
+| `FFI:Float32`                                      | `float`                                   |
+| `Bool`                                             | `bool`                                    |
+| a type with only nullary constructors              | `int32_t`: 0, 1, ... in declaration order |
+| `String`                                           | `const char *` (UTF-8)                    |
+| `a * b * c`                                        | `struct { A a; B b; C c; }` by value      |
+| `Ptr a`                                            | `A *`                                     |
+| `IO Unit` (result)                                 | `void`                                    |
 
-The fixed-width names come from `import std/ffi.iota`. To Iota they are plain aliases of `Int`,
-`Float` and `Int * Int`. C's own `int`, `long`, `size_t` and so on are stupid and differ between
+The fixed-width names come from `import std/ffi.iota` and are written `FFI:Int32`, `FFI:Float64`,
+and so on. To Iota they are plain aliases of `Int`, `Float` and `Int * Int`. C's own `int`, `long`, `size_t` and so on are stupid and differ between
 platforms for some reason, so pick the type with the width the header really means on your target.
 
 - **Structs** are tuples in field order. A parenthesised pair is a nested struct,
-  `(Float32 * Float32) * Float32`; one in the _last_ position is merged into the outer struct,
+  `(FFI:Float32 * FFI:Float32) * FFI:Float32`; one in the _last_ position is merged into the outer struct,
   because `a * (b * c)` and `a * b * c` are the same type. Arrays, unions and packed structs
   are not supported.
 - **Strings** passed to C are temporary copies, freed when the call returns, so C must not keep
@@ -1077,22 +1128,23 @@ platforms for some reason, so pick the type with the width the header really mea
 
 ### Pointers and handles
 
-`Ptr a`, from `std/ffi.iota`, is a C pointer. `extern type Name;` declares a type with no
-values, for what C keeps to itself, so that handles of different kinds cannot be mixed up:
+`Ptr a`, from `std/ffi.iota`, is a C pointer. `let Name : Type = _;` declares an opaque type
+with no values, for what C keeps to itself, so that handles of different kinds cannot be mixed
+up:
 
 ```iota
 module Main |=
 
 import std/ffi.iota
 
-extern type File;
+let File : Type = _;
 
 extern "c" "fopen"
 let fopen : String -> String -> IO (Ptr File) = _;
 extern "c" "fputs"
-let fputs : String -> Ptr File -> IO Int32 = _;
+let fputs : String -> Ptr File -> IO FFI:Int32 = _;
 extern "c" "fclose"
-let fclose : Ptr File -> IO Int32 = _;
+let fclose : Ptr File -> IO FFI:Int32 = _;
 
 let write : Ptr File -> IO Unit
     = @ file -> cond (FFI:is_null file)
@@ -1122,7 +1174,7 @@ used it.
 
 **Ownership is yours to track.** Nothing is freed automatically. Using a pointer after it was
 freed, or beyond its allocation, is undefined behaviour; only null is detected. Iota's
-fixed-width names are aliases, so the type checker does not tell `Ptr Int8` from `Ptr Int32`.
+fixed-width names are aliases, so the type checker does not tell `Ptr FFI:Int8` from `Ptr FFI:Int32`.
 
 A declaration that does not match the real C function is undefined behaviour: the compiler
 trusts it. Memory corruption and crashes are the likely results.
@@ -1134,11 +1186,11 @@ A declaration with no arrow and no `IO` is the _address_ of a C variable or func
 through the pointer with the memory operations.
 
 ```
-extern "c" "environ" let environ : Ptr (Ptr Int8) = _;
-extern "c" "abs"     let abs_ptr : FunPtr (Int32 -> IO Int32) = _;
+extern "c" "environ" let environ : Ptr (Ptr FFI:Int8) = _;
+extern "c" "abs"     let abs_ptr : FunPtr (FFI:Int32 -> IO FFI:Int32) = _;
 
 extern "iota" "call"
-let call_int : FunPtr (Int32 -> IO Int32) -> Int32 -> IO Int32 = _;    # call_int abs_ptr (sub 0 5)
+let call_int : FunPtr (FFI:Int32 -> IO FFI:Int32) -> FFI:Int32 -> IO FFI:Int32 = _;    # call_int abs_ptr (sub 0 5)
 ```
 
 `call` calls a function pointer at the type you declare (it must match the pointer's); a null
@@ -1147,31 +1199,39 @@ function and returns a pointer to a C function that runs it:
 
 ```
 extern "iota" "callback"
-let make_cmp : (Ptr Int32 -> Ptr Int32 -> IO Int32)
-            -> IO (FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32)) = _;
+let make_cmp : (Ptr FFI:Int32 -> Ptr FFI:Int32 -> IO FFI:Int32)
+            -> IO (FunPtr (Ptr FFI:Int32 -> Ptr FFI:Int32 -> IO FFI:Int32)) = _;
 extern "c" "qsort"
-let qsort : Ptr Int32 -> UInt64 -> UInt64 -> FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32) -> IO Unit = _;
+let qsort : Ptr FFI:Int32 -> FFI:UInt64 -> FFI:UInt64 -> FunPtr (Ptr FFI:Int32 -> Ptr FFI:Int32 -> IO FFI:Int32) -> IO Unit = _;
 
 # FFI:with_callback make release-after-the-body
-FFI:with_callback (make_cmp compare) (@ cmp -> qsort xs (0 * 4) (0 * 4) cmp ;)   # size_t is a UInt64: high * low
+FFI:with_callback (make_cmp compare) (@ cmp -> qsort xs (0 * 4) (0 * 4) cmp ;)   # size_t is a FFI:UInt64: high * low
 ```
 
 An Iota function is never passed to C directly. A callback lives until `FFI:release`, and each
 `callback` declaration has room for 32 at once (each is a small C trampoline). A callback can
 take integers, floats, enums, `Bool`, pointers, function pointers and structs, and return
 `Unit`, an integer of at most 32 bits, a float or an enum; it cannot take a `String` (take a
-`Ptr Int8` and use `FFI:from_cstring`). It must run on the program's own thread.
+`Ptr FFI:Int8` and use `FFI:from_cstring`). It must run on the program's own thread.
 
 ### Variadic functions
 
 The variadic part of a C function is a `List a` at the end of the parameters, where `a` is a
 type whose constructors each carry one C value:
 
-```
-type Arg = AInt Int32 + AUInt UInt32 + AChar Char + ALong Int64 + ADouble Float64
-         + AStr String + APtr (Ptr Int8);
+```iota
+let Arg : Type
+    = AInt + AUInt + AChar + ALong + ADouble + AStr + APtr
+& AInt : FFI:Int32 -> Arg
+& AUInt : FFI:UInt32 -> Arg
+& AChar : Char -> Arg
+& ALong : FFI:Int64 -> Arg
+& ADouble : FFI:Float64 -> Arg
+& AStr : String -> Arg
+& APtr : Ptr FFI:Int8 -> Arg
+;
 
-extern "c" "printf" let printf : String -> List Arg -> IO Int32 = _;
+extern "c" "printf" let printf : String -> List Arg -> IO FFI:Int32 = _;
 
 printf "%d %c %s %.2f\n" [Arg:AInt 7, Arg:AChar 'x', Arg:AStr "hi", Arg:ADouble 2.5]
 ```
@@ -1206,9 +1266,10 @@ import std/hashmap.iota
 let main : IO Unit = println (Str:to_upper "hello");
 ```
 
-A module's functions are called `Module:name` (or `import Module:name as name`). Types, classes and
-the prelude are visible everywhere without a qualifier. A file in your project with the same
-path takes precedence over the embedded one.
+A module's definitions are called `Module:name` (or `import Module:name as name`). The prelude is
+visible everywhere without a qualifier; types and classes from another module are imported or
+qualified by that module. A file in your project with the same path takes precedence over the
+embedded one.
 
 | Import             | Module    | What it has                                                                                                                                                                                                                                 |
 | ------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1253,12 +1314,12 @@ deterministic but not specified.
 import std/json.iota
 
 # Json:parse "{\"a\": [1, 2.5, null]}"
-#   -> Right (JObj [("a", JArr [JNum 1, JNum 2.5, JNull])])
+#   -> Right (Json:JObj [("a", Json:JArr [Json:JNum 1, Json:JNum 2.5, Json:JNull])])
 # Json:parse "[1,]"
 #   -> Left "unexpected character at offset 3"
 ```
 
-A document is `JNull + JBool Bool + JNum Float + JStr String + JArr (List Json) + JObj (List (String * Json))`.
+A document is `Json:JNull`, `Json:JBool Bool`, `Json:JNum Float`, `Json:JStr String`, `Json:JArr (List Json)`, or `Json:JObj (List (String * Json))`.
 Objects keep their members in order. The parser is strict (no comments, trailing commas or
 leading zeros), reads `\uXXXX` escapes including surrogate pairs, and prints numbers so that they read
 back exactly.
@@ -1301,10 +1362,12 @@ so interactive programs can be tested with `printf 'jjq' | ./prog`.
   without changing what `filter` means in your program.) Instance bodies are checked outside their
   module, so they refer to its helpers as `Module:name`.
 - Files are loaded dependencies first, so a type defined in an imported file can be used in the
-  importing file's signatures. Type names are global (they cannot be qualified); constructors are
-  qualified by their type: `Json:JNull`, `Key:Enter`.
-- A zero-parameter `type T = C x` is an alias for `C x`, so a distinct, matchable type needs at
-  least two alternatives (`type Gen = G Int + GNever`) or a type parameter.
+  importing file's signatures. Type names are module-scoped `let` values, and constructors are
+  scoped under their type: `Json:JNull`, `Key:Enter`. A module can also qualify a type:
+  `Module:Type:Ctor`.
+- A data type has at least one constructor. A one-constructor type is still a distinct,
+  matchable type: `let Box : Type = Mk & Mk : Int -> Box;`. Use an opaque type
+  (`let T : Type = _;`) when you need a type with no constructors.
 - Import paths may contain `/`: `import std/str.iota`, `import utils/math.iota`.
 
 ## Examples

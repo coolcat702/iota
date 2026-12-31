@@ -20,18 +20,28 @@ import intmap.iota
 import std/str.iota
 
 export LVar
-type LVar = LParam Int + LMeta Int;
+let LVar : Type
+    = LParam + LMeta
+& LParam : Int -> LVar
+& LMeta : Int -> LVar
+;
 
 export Level
-type Level = Level (Int * List (LVar * Int));
+let Level : Type
+    = Level
+& Level : (Int * List (LVar * Int)) -> Level
+;
 
 # `lhs <= rhs`, and why it is needed
 export LevelConstraint
-type LevelConstraint = LevelConstraint (Level * Level * String);
+let LevelConstraint : Type
+    = LevelConstraint
+& LevelConstraint : (Level * Level * String) -> LevelConstraint
+;
 
 # the solutions of inference variables
 export Sol
-type Sol = IntMap Level;
+let Sol : Type = IntMap Level;
 
 let max_int : Int = 2147483647;
 
@@ -474,7 +484,7 @@ let has_edge : IntMap (List Int) -> Int -> Int -> Bool
 
 # union-find over variables, the smallest of a class being its root
 export Parent
-type Parent = IntMap Int;
+let Parent : Type = IntMap Int;
 
 let root_of : Parent -> Int -> Int
     = @ parent, x -> root_after parent x (IntMap:get x parent) ;
@@ -583,11 +593,11 @@ let keep_unless_leq : Level -> Level -> LevelConstraint -> List LevelConstraint 
 
 # the indices of the constraints that are to be looked at
 export Dirty
-type Dirty = IntMap Unit;
+let Dirty : Type = IntMap Unit;
 
 # the constraints that mention each variable (on either side), by index
 export Mentions
-type Mentions = IntMap (List Int);
+let Mentions : Type = IntMap (List Int);
 
 let indexed : Int -> List LevelConstraint -> List (Int * LevelConstraint)
     = @ ? _, []                  -> []

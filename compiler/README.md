@@ -50,7 +50,9 @@ Roughly in dependency order.
    agree. Differences from `src/parser.rs`: expressions carry no spans (items and bindings do);
    constructors take one argument (a product); expressions and types are one type, `Expr`; a
    float keeps its source text; only the first error is
-   reported.
+   reported. Both parsers lower the current `let`/`&` data syntax to the existing `TypeDef`
+   sum-of-constructors AST shape, and lower `:Ctor` to a synthetic name starting with `:`;
+   explicit `Type:Ctor` names stay as they are.
 3. **Modules and visibility** (done): `lang.iota` (`src/lang.rs` and `prelude/lang.def`, read at
    run time), `visibility.iota` (`src/visibility.rs`) and `modules.iota` (the loader of `main.rs`).
    `tests/vis_compare.py` checks `check_files.iota` against the Rust compiler on every program of

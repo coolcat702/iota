@@ -57,7 +57,7 @@ let ty0 : Term = Terms:ty Levels:zero;
 let nat : Term = Terms:data "Nat" [];
 let v : Int -> Term = @ i -> Terms:var i ;;
 
-let pi : Name -> Term -> Term -> Term
+let pi : Terms:Name -> Term -> Term -> Term
     = @ x, a, b -> Terms:pi x a b ;
 ;
 
@@ -69,11 +69,11 @@ let apps : Term -> List Term -> Term
     = @ f, as -> Terms:app_all f as ;
 ;
 
-let ctor : Name -> Int -> Int -> Term -> CtorDecl
+let ctor : Terms:Name -> Int -> Int -> Term -> CtorDecl
     = @ n, np, nf, t -> CtorDecl:CtorDecl (n * t * np * nf) ;
 ;
 
-let decl : Name -> List Bool -> List CtorDecl -> DataDecl
+let decl : Terms:Name -> List Bool -> List CtorDecl -> DataDecl
     = @ n, mask, cs -> DataDecl:DataDecl (n * 0 * ty0 * mask * cs * Levels:zero) ;
 ;
 
@@ -81,7 +81,7 @@ let yes_no : Bool -> String
     = @ b -> cond b "True" "False" ;
 ;
 
-let show_param : Int -> Name -> List (Name * Int) -> NameMap DataDecl -> String
+let show_param : Int -> Terms:Name -> List (Terms:Name * Int) -> NameMap DataDecl -> String
     = @ j, fam, visiting, datas ->
         yes_no (Data:param_positive (maybe_decl (Names:get fam datas)) j datas visiting)
     ;
@@ -264,14 +264,14 @@ let decl_fails : String -> K Unit -> String
     = @ needle, act -> show_kfail needle (decl_run act) ;
 ;
 
-let decl_fails_clean : String -> Name -> K Unit -> String
+let decl_fails_clean : String -> Terms:Name -> K Unit -> String
     = @ needle, name, act ->
         show_clean needle name (Conv:run_k (
             Conv:k_catch act > bind (@ r ->
             Conv:k_get > bind (@ st -> pure (r * Conv:k_ctx st););)) tbl_kernel) ;
 ;
 
-let show_clean : String -> Name -> KResult (Either String Unit * Kern:Ctx) -> String
+let show_clean : String -> Terms:Name -> KResult (Either String Unit * Kern:Ctx) -> String
     = @ ? needle, name, KResult:KOk ((Either:Left e * ctx) * _) ->
             cond (and (Str:contains needle e)
                       (and (not (Names:member name (Kern:ctx_globals ctx)))
@@ -291,7 +291,7 @@ let show_added : KResult Bool -> String
         ? KResult:KErr (e * _) -> append "error: " e ;
 ;
 
-let added_ok : Name -> Bool -> K Unit -> String
+let added_ok : Terms:Name -> Bool -> K Unit -> String
     = @ name, in_globals, act ->
         show_added (Conv:run_k (
             act > bind (@ ignored -> Conv:k_get > bind (@ st ->
@@ -302,7 +302,7 @@ let added_ok : Name -> Bool -> K Unit -> String
             tbl_kernel) ;
 ;
 
-let maybe_is_val a : Maybe a -> Bool
+let maybe_is_val : [a : Type] ->  Maybe a -> Bool
     = @ ? Maybe:Val _ -> Bool:True
         ? Maybe:Nil -> Bool:False ;
 ;
@@ -328,7 +328,7 @@ let axiom_global_ok : Maybe GlobalDef -> Bool
         ? Maybe:Nil -> Bool:False ;
 ;
 
-let global_check : Name -> (Maybe GlobalDef -> Bool) -> K Unit -> String
+let global_check : Terms:Name -> (Maybe GlobalDef -> Bool) -> K Unit -> String
     = @ name, ok, act ->
         show_flag (Conv:run_k (
             act > bind (@ ignored -> Conv:k_get > bind (@ st ->
@@ -519,7 +519,7 @@ let t_axiom_poly : Unit -> String
         (Data:add_axiom "Poly" 1 (Terms:ty (Levels:param 0)) Bool:False) ;
 ;
 
-let all_members a : List Name -> NameMap a -> Bool
+let all_members : [a : Type] ->  List Terms:Name -> NameMap a -> Bool
     = @ ? [], _ -> Bool:True
         ? List:Cons (n * ns), m ->
             cond (Names:member n m) (all_members ns m) Bool:False ;
@@ -530,7 +530,7 @@ let all_true : List Bool -> Bool
         ? List:Cons (b * bs) -> cond b (all_true bs) Bool:False ;
 ;
 
-let all_axioms_ok : List Name -> NameMap GlobalDef -> Bool
+let all_axioms_ok : List Terms:Name -> NameMap GlobalDef -> Bool
     = @ ? [], _ -> Bool:True
         ? List:Cons (n * ns), gs ->
             cond (axiom_global_ok (Names:get n gs)) (all_axioms_ok ns gs) Bool:False ;

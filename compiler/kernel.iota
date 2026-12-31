@@ -26,30 +26,48 @@ import std/str.iota
 # only when a case scrutinizes it.
 # (nlevels, type, body, arity, opaque, dict)
 export GlobalDef
-type GlobalDef = GlobalDef (Int * Term * Maybe Term * Int * Bool * Bool);
+let GlobalDef : Type
+    = GlobalDef
+& GlobalDef : (Int * Term * Maybe Term * Int * Bool * Bool) -> GlobalDef
+;
 
 # (name, closed type `Pi params. Pi fields. D args`, number of parameters, number of fields)
 export CtorDecl
-type CtorDecl = CtorDecl (Name * Term * Int * Int);
+let CtorDecl : Type
+    = CtorDecl
+& CtorDecl : (Terms:Name * Term * Int * Int) -> CtorDecl
+;
 
 # One entry per family: (name, nlevels, signature `Pi positions. Type l`, `mask[i]` true when
 # position `i` is a parameter and false for an index, the constructors, the universe)
 export DataDecl
-type DataDecl = DataDecl (Name * Int * Term * List Bool * List CtorDecl * Level);
+let DataDecl : Type
+    = DataDecl
+& DataDecl : (Terms:Name * Int * Term * List Bool * List CtorDecl * Level) -> DataDecl
+;
 
 # the type of a meta variable and its solution
 export MetaEntry
-type MetaEntry = MetaEntry (Value * Maybe Value);
+let MetaEntry : Type
+    = MetaEntry
+& MetaEntry : (Value * Maybe Value) -> MetaEntry
+;
 
 # the tables the evaluator reads: globals, data types, metas by number, and the refinements
 # (variable level, value) with the newest first
 export Ctx
-type Ctx = Ctx (NameMap GlobalDef * NameMap DataDecl * IntMap MetaEntry * List (Int * Value));
+let Ctx : Type
+    = Ctx
+& Ctx : (NameMap GlobalDef * NameMap DataDecl * IntMap MetaEntry * List (Int * Value)) -> Ctx
+;
 
 # fuel left, the fuel of a fresh operation, depth of nested evaluations, definitions being
 # unfolded (name and arguments), newest first
 export Meter
-type Meter = Meter (Int * Int * Int * List (Name * List Value));
+let Meter : Type
+    = Meter
+& Meter : (Int * Int * Int * List (Terms:Name * List Value)) -> Meter
+;
 
 export ctx_globals
 let ctx_globals : Ctx -> NameMap GlobalDef
@@ -92,7 +110,7 @@ let meter_depth : Meter -> Int
 ;
 
 export meter_active
-let meter_active : Meter -> List (Name * List Value)
+let meter_active : Meter -> List (Terms:Name * List Value)
     = @ ? Meter:Meter (_ * _ * _ * a) -> a ;
 ;
 
@@ -106,47 +124,54 @@ let fresh_meter : Int -> Meter
 
 # the result of a computation, and the meter it ends with
 export NResult
-type NResult a = NErr (String * Meter) + NOk (a * Meter);
+let NResult : (a : Type) -> Type
+    = NErr + NOk
+& NErr : (String * Meter) -> NResult a
+& NOk : (a * Meter) -> NResult a
+;
 
 export N
-type N a = N (Ctx -> Meter -> NResult a);
+let N : (a : Type) -> Type
+    = N
+& N : (Ctx -> Meter -> NResult a) -> N a
+;
 
 export run_n
-let run_n a : N a -> Ctx -> Meter -> NResult a
+let run_n : [a : Type] -> N a -> Ctx -> Meter -> NResult a
     = @ ? N:N f, c, m -> f c m ;
 ;
 
-let map_result a b : (a -> b) -> NResult a -> NResult b
+let map_result : [a : Type] -> [b : Type] -> (a -> b) -> NResult a -> NResult b
     = @ ? _, NResult:NErr e        -> NResult:NErr e
         ? f, NResult:NOk (x * m)   -> NResult:NOk (f x * m)
     ;
 ;
 
-let bind_result a b : (a -> N b) -> Ctx -> NResult a -> NResult b
+let bind_result : [a : Type] -> [b : Type] -> (a -> N b) -> Ctx -> NResult a -> NResult b
     = @ ? _, _, NResult:NErr e        -> NResult:NErr e
         ? k, c, NResult:NOk (x * m)   -> run_n (k x) c m
     ;
 ;
 
 instance Functor N |=
-    let map a b : (a -> b) -> N a -> N b
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> N a -> N b
         = @? f, N:N p -> N:N (@ c, m -> map_result f (p c m););
     ;
 ;
 
 instance Applicative N |=
-    let pure a : a -> N a
+    let pure : [a : Type] -> a -> N a
         = @ x -> N:N (@ c, m -> NResult:NOk (x * m););
     ;
 
-    let apply a b : N (a -> b) -> N a -> N b
+    let apply : [a : Type] -> [b : Type] -> N (a -> b) -> N a -> N b
         = @? N:N pf, N:N px ->
             N:N (@ c, m -> bind_result (@ f -> N:N (@ c2, m2 -> map_result f (px c2 m2););) c (pf c m););
     ;
 ;
 
 instance Monad N |=
-    let bind a b : (a -> N b) -> N a -> N b
+    let bind : [a : Type] -> [b : Type] -> (a -> N b) -> N a -> N b
         = @? k, N:N p -> N:N (@ c, m -> bind_result k c (p c m););
     ;
 ;
@@ -171,17 +196,17 @@ let put_meter : Meter -> N Unit
 
 # an error (`err` in Rust)
 export fail
-let fail a : String -> N a
+let fail : [a : Type] -> String -> N a
     = @ msg -> N:N (@ c, m -> NResult:NErr (msg * m);) ;
 ;
 
 # Run `p`; an error is a value, and the meter goes on as it was left (the fuel stays spent).
 export catch
-let catch a : N a -> N (Either String a)
+let catch : [a : Type] -> N a -> N (Either String a)
     = @? N:N p -> N:N (@ c, m -> caught (p c m);) ;
 ;
 
-let caught a : NResult a -> NResult (Either String a)
+let caught : [a : Type] -> NResult a -> NResult (Either String a)
     = @ ? NResult:NErr (msg * m)  -> NResult:NOk (Either:Left msg * m)
         ? NResult:NOk (x * m)     -> NResult:NOk (Either:Right x * m)
     ;
@@ -222,11 +247,11 @@ let max_depth : Int = 6000;
 
 # `p` one evaluation deeper; the depth is restored afterwards, error or not
 export nested
-let nested a : N a -> N a
+let nested : [a : Type] -> N a -> N a
     = @? N:N p -> N:N (@ c, m -> nested_run p c m (meter_depth m);) ;
 ;
 
-let nested_run a : (Ctx -> Meter -> NResult a) -> Ctx -> Meter -> Int -> NResult a
+let nested_run : [a : Type] -> (Ctx -> Meter -> NResult a) -> Ctx -> Meter -> Int -> NResult a
     = @ p, c, m, d ->
         cond (gre d max_depth)
             (NResult:NErr ("evaluation is nested too deeply (a non-terminating computation in a type?)" * m))
@@ -238,7 +263,7 @@ let set_depth : Int -> Meter -> Meter
     = @ ? d, Meter:Meter (f * l * _ * a) -> Meter:Meter (f * l * d * a) ;
 ;
 
-let restore_depth a : Int -> NResult a -> NResult a
+let restore_depth : [a : Type] -> Int -> NResult a -> NResult a
     = @ ? d, NResult:NErr (msg * m) -> NResult:NErr (msg * set_depth d m)
         ? d, NResult:NOk (x * m)    -> NResult:NOk (x * set_depth d m)
     ;
@@ -246,32 +271,32 @@ let restore_depth a : Int -> NResult a -> NResult a
 
 # is there a definition being unfolded for which `test` holds of its name and arguments?
 export any_active
-let any_active : (Name -> List Value -> Bool) -> N Bool
+let any_active : (Terms:Name -> List Value -> Bool) -> N Bool
     = @ test -> N:N (@ c, m -> NResult:NOk (any (@ e -> test (fst e) (rst e) ;) (meter_active m) * m);) ;
 ;
 
 # `p` with the definition `name` applied to `args` marked as being unfolded; it is unmarked
 # afterwards, error or not
 export with_active
-let with_active a : Name -> List Value -> N a -> N a
+let with_active : [a : Type] -> Terms:Name -> List Value -> N a -> N a
     = @ name, args, p -> N:N (@ c, m -> active_run name args (run_n p) c m;) ;
 ;
 
-let active_run a : Name -> List Value -> (Ctx -> Meter -> NResult a) -> Ctx -> Meter -> NResult a
+let active_run : [a : Type] -> Terms:Name -> List Value -> (Ctx -> Meter -> NResult a) -> Ctx -> Meter -> NResult a
     = @ name, args, p, c, m ->
         pop_active (meter_active m) (p c (push_active name args m))
     ;
 ;
 
-let push_active : Name -> List Value -> Meter -> Meter
+let push_active : Terms:Name -> List Value -> Meter -> Meter
     = @ ? name, args, Meter:Meter (f * l * d * a) -> Meter:Meter (f * l * d * List:Cons ((name * args) * a)) ;
 ;
 
-let set_active : List (Name * List Value) -> Meter -> Meter
+let set_active : List (Terms:Name * List Value) -> Meter -> Meter
     = @ ? a, Meter:Meter (f * l * d * _) -> Meter:Meter (f * l * d * a) ;
 ;
 
-let pop_active a : List (Name * List Value) -> NResult a -> NResult a
+let pop_active : [a : Type] -> List (Terms:Name * List Value) -> NResult a -> NResult a
     = @ ? old, NResult:NErr (msg * m) -> NResult:NErr (msg * set_active old m)
         ? old, NResult:NOk (x * m)    -> NResult:NOk (x * set_active old m)
     ;
@@ -280,12 +305,12 @@ let pop_active a : List (Name * List Value) -> NResult a -> NResult a
 # ---- reading the tables ----
 
 export global_def
-let global_def : Name -> N (Maybe GlobalDef)
+let global_def : Terms:Name -> N (Maybe GlobalDef)
     = @ n -> map (@ c -> Names:get n (ctx_globals c) ;) ask ;
 ;
 
 export data_decl
-let data_decl : Name -> N (Maybe DataDecl)
+let data_decl : Terms:Name -> N (Maybe DataDecl)
     = @ n -> map (@ c -> Names:get n (ctx_datas c) ;) ask ;
 ;
 
@@ -297,7 +322,7 @@ let meta_solution : Int -> N (Maybe Value)
 
 let solution_of : Maybe MetaEntry -> Maybe Value
     = @ ? Maybe:Nil                      -> Maybe:Nil
-        ? Maybe:Val (MetaEntry (_ * s)) -> s
+        ? Maybe:Val (MetaEntry:MetaEntry (_ * s)) -> s
     ;
 ;
 

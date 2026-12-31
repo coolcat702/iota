@@ -35,34 +35,49 @@ export unify_all
 
 # an equation `lhs = rhs` used as a rewrite rule; `Pat` heads in `lhs` are its variables
 export Hint
-type Hint = Hint (Int * Value * Value);
+let Hint : Type
+    = Hint
+& Hint : (Int * Value * Value) -> Hint
+;
 
 # what is left of an equation between Nat expressions once what both sides share is cancelled
 export NatRes
-type NatRes
-    = NatResEqual
-    + NatResClash
-    + NatResResidual (Value * Value)
+let NatRes : Type
+    = NatResEqual + NatResClash + NatResResidual
+& NatResEqual : NatRes
+& NatResClash : NatRes
+& NatResResidual : (Value * Value) -> NatRes
 ;
 
 export Unif
-type Unif
-    = UnifOk
-    + UnifClash
-    + UnifStuck String
+let Unif : Type
+    = UnifOk + UnifClash + UnifStuck
+& UnifOk : Unif
+& UnifClash : Unif
+& UnifStuck : String -> Unif
 ;
 
 # ---- the writable kernel state ----
 
 # (context, constraints newest first, hints, meter, open_levels)
 export Kernel
-type Kernel = Kernel (Ctx * List LevelConstraint * List Hint * Meter * Bool);
+let Kernel : Type
+    = Kernel
+& Kernel : (Ctx * List LevelConstraint * List Hint * Meter * Bool) -> Kernel
+;
 
 export KResult
-type KResult a = KErr (String * Kernel) + KOk (a * Kernel);
+let KResult : (a : Type) -> Type
+    = KErr + KOk
+& KErr : (String * Kernel) -> KResult a
+& KOk : (a * Kernel) -> KResult a
+;
 
 export K
-type K a = K (Kernel -> KResult a);
+let K : (a : Type) -> Type
+    = K
+& K : (Kernel -> KResult a) -> K a
+;
 
 export kernel_new
 let kernel_new : Ctx -> Int -> Kernel
@@ -105,48 +120,48 @@ let state_with_meter : Meter -> Kernel -> Kernel
     = @ ? m, Kernel:Kernel (ctx * cs * hs * _ * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
 ;
 
-let map_k_result a b : (a -> b) -> KResult a -> KResult b
+let map_k_result : [a : Type] -> [b : Type] ->  (a -> b) -> KResult a -> KResult b
     = @ ? _, KResult:KErr e        -> KResult:KErr e
         ? f, KResult:KOk (x * k)   -> KResult:KOk (f x * k)
     ;
 ;
 
-let bind_k_result a b : (a -> K b) -> KResult a -> KResult b
+let bind_k_result : [a : Type] -> [b : Type] ->  (a -> K b) -> KResult a -> KResult b
     = @ ? _, KResult:KErr e        -> KResult:KErr e
         ? f, KResult:KOk (x * k)   -> run_k (f x) k
     ;
 ;
 
 export run_k
-let run_k a : K a -> Kernel -> KResult a
+let run_k : [a : Type] ->  K a -> Kernel -> KResult a
     = @ ? K:K p, k -> p k ;
 ;
 
 instance Functor K |=
-    let map a b : (a -> b) -> K a -> K b
+    let map : [a : Type] -> [b : Type] ->  (a -> b) -> K a -> K b
         = @? f, K:K p -> K:K (@ k -> map_k_result f (p k););
     ;
 ;
 
 instance Applicative K |=
-    let pure a : a -> K a
+    let pure : [a : Type] ->  a -> K a
         = @ x -> K:K (@ k -> KResult:KOk (x * k););
     ;
 
-    let apply a b : K (a -> b) -> K a -> K b
+    let apply : [a : Type] -> [b : Type] ->  K (a -> b) -> K a -> K b
         = @? K:K pf, K:K px ->
             K:K (@ k -> bind_k_result (@ f -> K:K (@ k2 -> map_k_result f (px k2););) (pf k););
     ;
 ;
 
 instance Monad K |=
-    let bind a b : (a -> K b) -> K a -> K b
+    let bind : [a : Type] -> [b : Type] ->  (a -> K b) -> K a -> K b
         = @? f, K:K p -> K:K (@ k -> bind_k_result f (p k););
     ;
 ;
 
 export k_fail
-let k_fail a : String -> K a
+let k_fail : [a : Type] ->  String -> K a
     = @ msg -> K:K (@ k -> KResult:KErr (msg * k);) ; 
 ;
 
@@ -162,11 +177,11 @@ let k_put : Kernel -> K Unit
 
 # `p`; an error is a value, and the state it reached is kept (as `Kern:catch` keeps the meter)
 export k_catch
-let k_catch a : K a -> K (Either String a)
+let k_catch : [a : Type] ->  K a -> K (Either String a)
     = @? K:K p -> K:K (@ k -> caught_k (p k);) ;
 ;
 
-let caught_k a : KResult a -> KResult (Either String a)
+let caught_k : [a : Type] ->  KResult a -> KResult (Either String a)
     = @ ? KResult:KErr (msg * k) -> KResult:KOk (Either:Left msg * k)
         ? KResult:KOk (x * k)    -> KResult:KOk (Either:Right x * k)
     ;
@@ -174,15 +189,15 @@ let caught_k a : KResult a -> KResult (Either String a)
 
 # run an `N` computation in the current state; the meter (fuel, depth, active) goes back in
 export lift_n
-let lift_n a : N a -> K a
+let lift_n : [a : Type] ->  N a -> K a
     = @? N:N p -> K:K (@ k -> lift_n_run p k ;) ;
 ;
 
-let lift_n_run a : (Ctx -> Meter -> NResult a) -> Kernel -> KResult a
+let lift_n_run : [a : Type] ->  (Ctx -> Meter -> NResult a) -> Kernel -> KResult a
     = @ p, k -> nresult_to_k (p (state_ctx k) (state_meter k)) k ;
 ;
 
-let nresult_to_k a : NResult a -> Kernel -> KResult a
+let nresult_to_k : [a : Type] ->  NResult a -> Kernel -> KResult a
     = @ ? NResult:NErr (msg * m), k ->
             KResult:KErr (msg * state_with_meter m k)
         ? NResult:NOk (x * m), k ->
@@ -280,7 +295,7 @@ let k_add_constraint : LevelConstraint -> K Unit
     = @ c -> k_modify (@ k -> set_constraints (List:Cons (c * k_constraints k)) k ;) ;
 ;
 
-let drop_n a : Int -> List a -> List a
+let drop_n : [a : Type] ->  Int -> List a -> List a
     = @ ? 0, xs -> xs
         ? n, [] -> []
         ? n, List:Cons (_ * xs) -> drop_n (pred n) xs
@@ -350,11 +365,11 @@ let snd_k : Value -> K Value
     = @ v -> lift_n (Nbe:val_snd v) ;
 ;
 
-let mk_con_k : Name -> Int -> List Level -> List Value -> K Value
+let mk_con_k : Terms:Name -> Int -> List Level -> List Value -> K Value
     = @ n, i, lv, args -> lift_n (Nbe:mk_con n i lv args) ;
 ;
 
-let field_count_k : Name -> Int -> K Int
+let field_count_k : Terms:Name -> Int -> K Int
     = @ d, c -> lift_n (Nbe:field_count d c) ;
 ;
 
@@ -384,11 +399,11 @@ let nth_val : List Value -> Int -> Value
     ;
 ;
 
-let append_one a : List a -> a -> List a
+let append_one : [a : Type] ->  List a -> a -> List a
     = @ xs, x -> append xs [x] ;
 ;
 
-let at_index a : List a -> Int -> Maybe a
+let at_index : [a : Type] ->  List a -> Int -> Maybe a
     = @ ? [], _ -> Maybe:Nil
         ? List:Cons (x * xs), 0 -> Maybe:Val x
         ? List:Cons (_ * xs), n -> at_index xs (pred n)
@@ -430,7 +445,7 @@ let level_eq_k : Level -> Level -> K Unit
 
 # ---- head and spine helpers ----
 
-let mismatch_k a : Int -> Value -> Value -> K a
+let mismatch_k : [a : Type] ->  Int -> Value -> Value -> K a
     = @ lvl, x, y ->
         show_k lvl x > bind (@ sx ->
         show_k lvl y > bind (@ sy ->
@@ -461,13 +476,13 @@ let heads_match_syntactic : Head Value -> Head Value -> Bool
     ;
 ;
 
-let is_right a : Either String a -> Bool
+let is_right : [a : Type] ->  Either String a -> Bool
     = @ ? Either:Right _ -> Bool:True
         ? Either:Left _ -> Bool:False
     ;
 ;
 
-let left_msg a : Either String a -> String
+let left_msg : [a : Type] ->  Either String a -> String
     = @ ? Either:Left m -> m
         ? Either:Right _ -> ""
     ;
@@ -531,7 +546,7 @@ let mono_cmp : List Int -> List Int -> Int
     ;
 ;
 
-type Poly = List (List Int * Int);
+let Poly : Type = List (List Int * Int);
 
 let poly_get : List Int -> Poly -> Maybe Int
     = @ ? _, [] -> Maybe:Nil
@@ -731,7 +746,7 @@ let conv_plain : Int -> Value -> Value -> K Unit
             env
             (push_field_vars (Values:env_push env (Values:var (add lvl k))) lvl n (add k 1))
 ;
-& conv_branch : (Int -> Value -> Value -> K Unit) -> Int -> Name -> StuckBranch Value -> StuckBranch Value -> K Unit
+& conv_branch : (Int -> Value -> Value -> K Unit) -> Int -> Terms:Name -> StuckBranch Value -> StuckBranch Value -> K Unit
     = @ rec, lvl, data, b1, b2 ->
         let c1 = stuck_ctor b1 in
         let c2 = stuck_ctor b2 in
@@ -744,7 +759,7 @@ let conv_plain : Int -> Value -> Value -> K Unit
                     rec (add lvl n) v1 v2 ;) ;) ;))
             (k_fail "the two matches have different branches")
 ;
-& conv_branches : (Int -> Value -> Value -> K Unit) -> Int -> Name -> List (StuckBranch Value) -> List (StuckBranch Value) -> K Unit
+& conv_branches : (Int -> Value -> Value -> K Unit) -> Int -> Terms:Name -> List (StuckBranch Value) -> List (StuckBranch Value) -> K Unit
     = @ ? _, _, _, [], [] -> pure unit
         ? rec, lvl, data, List:Cons (b1 * bs1), List:Cons (b2 * bs2) ->
             conv_branch rec lvl data b1 b2 > then (conv_branches rec lvl data bs1 bs2)
@@ -986,13 +1001,13 @@ let rewrite : Value -> Int -> K Value
         ? p, v, binds -> try_conv 0 p v > bind (@ same -> pure (same * binds) ;)
 ;
 
-& match_pat_con : Name -> Int -> List Value -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+& match_pat_con : Terms:Name -> Int -> List Value -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
     = @ n, i, args, v, binds ->
         let v2 = nat_con_value n i v in
         match_pat_con_v n i args v2 binds
 ;
 
-& nat_con_value : Name -> Int -> Value -> Value
+& nat_con_value : Terms:Name -> Int -> Value -> Value
     = @ ? n, 1, Value:VLit (Lit:LNat k) ->
             cond (and (eq n "Nat") (gr k 0))
                 (Value:VCon (n * 1 * [] * [Values:lit_nat (sub k 1)]))
@@ -1000,7 +1015,7 @@ let rewrite : Value -> Int -> K Value
         ? _, _, v -> v
 ;
 
-& match_pat_con_v : Name -> Int -> List Value -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+& match_pat_con_v : Terms:Name -> Int -> List Value -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
     = @ ? n, i, args, Value:VCon (n2 * i2 * _ * args2), binds ->
         cond (and (eq n n2) (and (eq i i2) (eq (len args) (len args2))))
             (match_pat_values args args2 binds)
@@ -1341,7 +1356,7 @@ let occurs : Int -> Value -> Bool -> K (Maybe Bool)
                 occurs_values l rest strict (occ_add acc s) ;)
 ;
 
-& nth_list a : List a -> Int -> Maybe a
+& nth_list : [a : Type] -> List a -> Int -> Maybe a
     = @ ? [], _ -> Maybe:Nil
         ? List:Cons (x * xs), 0 -> Maybe:Val x
         ? List:Cons (_ * xs), n -> nth_list xs (pred n)

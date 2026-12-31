@@ -89,9 +89,19 @@ Almost every Rust function is `&mut self` and returns `Res<_>`: it reads `global
 `metas`, `refinements`, `hints`, and writes `fuel`, `depth`, `active`, `constraints` and meta
 solutions. In Iota this becomes a state monad over a kernel value,
 
-    type K a = K (Kernel -> KResult a)
-    type KResult a = KErr (String * Kernel) + KOk (a * Kernel)
-    type Kernel = Kernel (Ctx * List LevelConstraint * List Hint * Meter * Bool)
+    let K : (a : Type) -> Type
+        = K
+    & K : (Kernel -> KResult a) -> K a
+    ;
+    let KResult : (a : Type) -> Type
+        = KErr + KOk
+    & KErr : (String * Kernel) -> KResult a
+    & KOk : (a * Kernel) -> KResult a
+    ;
+    let Kernel : Type
+        = Kernel
+    & Kernel : (Ctx * List LevelConstraint * List Hint * Meter * Bool) -> Kernel
+    ;
 
 with `Functor/Applicative/Monad` instances like `Parsing` in the parser. Settled now:
 

@@ -1,6 +1,6 @@
 # out: Let | Ident x | Colon | Ident Int | Eq | IntLit 1 | Semi
 # out: Ident letter | Ident in-x | In | Module
-# out: TypeKw | Class | Instance | Import | Export
+# out: Ident type | Class | Instance | Import | Export
 # out: At | Question | Arrow | Models | LParen | RParen | LAngle | RAngle | Tilde | Star | Plus | Comma | Underscore | Amp | Dollar | Semi | Colon | Eq
 # out: Nil | LBracket | RBracket | LBracket | IntLit 1 | RBracket | LBracket | Nil | RBracket
 # out: Ident x-1 | Ident a.b | Ident a/b | Ident a_b | Ident A9
@@ -32,13 +32,13 @@ module Main |=
 import lexer.iota
 import std/str.iota
 
-let describe : Lexed -> String
+let describe : Lexer:Lexed -> String
     = @ ? Either:Left (msg * pos) -> concat "error: " (concat msg (concat " @ " (show pos)))
         ? Either:Right tokens     -> Str:join " | " (map (Lexer:render ~ fst) tokens)
     ;
 ;
 
-let spans : Lexed -> String
+let spans : Lexer:Lexed -> String
     = @ ? Either:Left (msg * pos) -> concat "error: " (concat msg (concat " @ " (show pos)))
         ? Either:Right tokens     -> Str:join " " (map Lexer:render_spanned tokens)
     ;

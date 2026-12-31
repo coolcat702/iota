@@ -56,7 +56,7 @@ let global_dict : GlobalDef -> Bool
 ;
 
 export ctor_name
-let ctor_name : CtorDecl -> Name
+let ctor_name : CtorDecl -> Terms:Name
     = @ ? CtorDecl:CtorDecl (n * _ * _ * _) -> n ;
 ;
 
@@ -76,7 +76,7 @@ let ctor_nfields : CtorDecl -> Int
 ;
 
 export data_name
-let data_name : DataDecl -> Name
+let data_name : DataDecl -> Terms:Name
     = @ ? DataDecl:DataDecl (n * _ * _ * _ * _ * _) -> n ;
 ;
 
@@ -124,9 +124,13 @@ let count_true : List Bool -> Int
 # index is relative to the term's own depth, so it can name a parameter of an enclosing data
 # declaration.
 export Tgt
-type Tgt = Fam Name + BVar Int;
+let Tgt : Type
+    = Fam + BVar
+& Fam : Terms:Name -> Tgt
+& BVar : Int -> Tgt
+;
 
-let is_fam : Tgt -> Name -> Bool
+let is_fam : Tgt -> Terms:Name -> Bool
     = @ ? Tgt:Fam f, n -> eq f n
         ? _, _         -> Bool:False
     ;
@@ -167,13 +171,13 @@ let occurs : Term -> Tgt -> Int -> Bool
     ;
 ;
 
-let any_of a : (a -> Bool) -> List a -> Bool
+let any_of : [a : Type] ->  (a -> Bool) -> List a -> Bool
     = @ ? _, []                  -> Bool:False
         ? f, List:Cons (x * xs)  -> cond (f x) Bool:True (any_of f xs)
     ;
 ;
 
-let all_of a : (a -> Bool) -> List a -> Bool
+let all_of : [a : Type] ->  (a -> Bool) -> List a -> Bool
     = @ ? _, []                  -> Bool:True
         ? f, List:Cons (x * xs)  -> cond (f x) (all_of f xs) Bool:False
     ;
@@ -244,7 +248,7 @@ let spine_acc : Term -> List Term -> (Term * List Term)
 # itself uses strictly positively (`List Json`, `Tree (Maybe Tree)`). Anywhere else (a
 # function's domain, an index, a computation) it is rejected.
 export strictly_positive
-let strictly_positive : Term -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let strictly_positive : Term -> Tgt -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ t, tgt, d, datas, visiting ->
         cond (not (occurs t tgt d))
             Bool:True
@@ -252,7 +256,7 @@ let strictly_positive : Term -> Tgt -> Int -> NameMap DataDecl -> List (Name * I
     ;
 ;
 
-let positive_in : Term -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let positive_in : Term -> Tgt -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ ? Term:TPi (_ * _ * dom * cod), tgt, d, datas, visiting ->
             and (not (occurs dom tgt d))
                 (strictly_positive cod tgt (add d 1) datas visiting)
@@ -268,7 +272,7 @@ let positive_in : Term -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) ->
     ;
 ;
 
-let positive_spine : (Term * List Term) -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let positive_spine : (Term * List Term) -> Tgt -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ ? (Term:TData (n * _) * args), tgt, d, datas, visiting ->
             cond (is_fam tgt n)
                 (args_free_of args tgt d)
@@ -290,20 +294,20 @@ let args_free_of : List Term -> Tgt -> Int -> Bool
 
 # the `j`-th parameter of a declared data type: check that every argument of a nested occurrence
 # is either free of the target, or at a parameter position whose parameter is itself positive.
-let nested_data_positive : Name -> List Term -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let nested_data_positive : Terms:Name -> List Term -> Tgt -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ n, args, tgt, d, datas, visiting ->
         any_args_positive (Names:get n datas) args tgt d datas visiting
     ;
 ;
 
-let any_args_positive : Maybe DataDecl -> List Term -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let any_args_positive : Maybe DataDecl -> List Term -> Tgt -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ ? Maybe:Nil, _, _, _, _, _ -> Bool:False
         ? Maybe:Val decl, args, tgt, d, datas, visiting ->
             args_positive decl (param_positions (data_mask decl)) args 0 tgt d datas visiting
     ;
 ;
 
-let args_positive : DataDecl -> List Int -> List Term -> Int -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let args_positive : DataDecl -> List Int -> List Term -> Int -> Tgt -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ ? _, _, [], _, _, _, _, _ -> Bool:True
         ? decl, params, List:Cons (a * rest), i, tgt, d, datas, visiting ->
             cond (not (occurs a tgt d))
@@ -314,13 +318,13 @@ let args_positive : DataDecl -> List Int -> List Term -> Int -> Tgt -> Int -> Na
     ;
 ;
 
-let arg_param_positive : DataDecl -> List Int -> Int -> Term -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let arg_param_positive : DataDecl -> List Int -> Int -> Term -> Tgt -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ decl, params, i, a, tgt, d, datas, visiting ->
         param_positive_at decl (param_index 0 i params) a tgt d datas visiting
     ;
 ;
 
-let param_positive_at : DataDecl -> Maybe Int -> Term -> Tgt -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let param_positive_at : DataDecl -> Maybe Int -> Term -> Tgt -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ ? _, Maybe:Nil, _, _, _, _, _ -> Bool:False
         ? decl, Maybe:Val j, a, tgt, d, datas, visiting ->
             and (param_positive decl j datas visiting)
@@ -354,7 +358,7 @@ let param_index : Int -> Int -> List Int -> Maybe Int
 # constructors? A recursive question (`List` inside its own fields) is answered by assuming
 # the best while it is being asked.
 export param_positive
-let param_positive : DataDecl -> Int -> NameMap DataDecl -> List (Name * Int) -> Bool
+let param_positive : DataDecl -> Int -> NameMap DataDecl -> List (Terms:Name * Int) -> Bool
     = @ decl, j, datas, visiting ->
         cond (visiting_has (data_name decl) j visiting)
             Bool:True
@@ -363,7 +367,7 @@ let param_positive : DataDecl -> Int -> NameMap DataDecl -> List (Name * Int) ->
     ;
 ;
 
-let visiting_has : Name -> Int -> List (Name * Int) -> Bool
+let visiting_has : Terms:Name -> Int -> List (Terms:Name * Int) -> Bool
     = @ ? _, _, []                   -> Bool:False
         ? n, j, List:Cons (p * rest) ->
             cond (and (eq n (fst p)) (eq j (rst p)))
@@ -372,7 +376,7 @@ let visiting_has : Name -> Int -> List (Name * Int) -> Bool
     ;
 ;
 
-let all_ctors_positive : List CtorDecl -> Int -> Int -> List (Name * Int) -> NameMap DataDecl -> Bool
+let all_ctors_positive : List CtorDecl -> Int -> Int -> List (Terms:Name * Int) -> NameMap DataDecl -> Bool
     = @ ? [], _, _, _, _ -> Bool:True
         ? List:Cons (c * cs), nparams, j, visiting, datas ->
             cond (ctor_param_positive c nparams j visiting datas)
@@ -383,13 +387,13 @@ let all_ctors_positive : List CtorDecl -> Int -> Int -> List (Name * Int) -> Nam
 
 # one constructor: its fields sit under the parameters and the earlier fields. Parameter `j` is
 # bound `k - 1 - j` binders out after `k` leading binders.
-let ctor_param_positive : CtorDecl -> Int -> Int -> List (Name * Int) -> NameMap DataDecl -> Bool
+let ctor_param_positive : CtorDecl -> Int -> Int -> List (Terms:Name * Int) -> NameMap DataDecl -> Bool
     = @ c, nparams, j, visiting, datas ->
         fields_positive (ctor_ty c) nparams j 0 visiting datas
     ;
 ;
 
-let fields_positive : Term -> Int -> Int -> Int -> List (Name * Int) -> NameMap DataDecl -> Bool
+let fields_positive : Term -> Int -> Int -> Int -> List (Terms:Name * Int) -> NameMap DataDecl -> Bool
     = @ ? Term:TPi (_ * _ * a * b), nparams, j, k, visiting, datas ->
             cond (gre k nparams)
                 (cond (strictly_positive a (Tgt:BVar (sub (sub k 1) j)) 0 datas visiting)
@@ -439,16 +443,16 @@ let k_change_datas : (NameMap DataDecl -> NameMap DataDecl) -> K Unit
         Conv:k_set_ctx (ctx_with_datas (f (Kern:ctx_datas ctx)) ctx);) ;
 ;
 
-let prefix_result a : String -> Either String a -> K a
+let prefix_result : [a : Type] ->  String -> Either String a -> K a
     = @ ? _, Either:Right x -> pure x
         ? what, Either:Left e -> Conv:k_fail (ctx_err what e) ;
 ;
 
-let with_what a : String -> K a -> K a
+let with_what : [a : Type] ->  String -> K a -> K a
     = @ what, act -> Conv:k_catch act > bind (@ r -> prefix_result what r;) ;
 ;
 
-let either_unit a : Either String a -> Either String Unit
+let either_unit : [a : Type] ->  Either String a -> Either String Unit
     = @ ? Either:Left e -> Either:Left e
         ? Either:Right _ -> Either:Right unit ;
 ;
@@ -465,7 +469,7 @@ let lam_arity : Term -> Int
 ;
 
 export add_axiom
-let add_axiom : Name -> Int -> Term -> Bool -> K Unit
+let add_axiom : Terms:Name -> Int -> Term -> Bool -> K Unit
     = @ name, nlevels, ty, opaque ->
         with_what (append "type of `" (append name "`"))
             (Check:infer_sort (Check:ctx_new (level_params nlevels)) ty) > bind (@ ignored ->
@@ -474,12 +478,12 @@ let add_axiom : Name -> Int -> Term -> Bool -> K Unit
 ;
 
 export add_def
-let add_def : Name -> Int -> Term -> Term -> K Unit
+let add_def : Terms:Name -> Int -> Term -> Term -> K Unit
     = @ name, nlevels, ty, body ->
         add_def_with name nlevels ty body Bool:False ;
 ;
 
-let finish_add_def : Name -> Int -> Term -> Term -> Int -> Bool -> K Unit
+let finish_add_def : Terms:Name -> Int -> Term -> Term -> Int -> Bool -> K Unit
     = @ name, nlevels, ty, body, arity, dict ->
         solve_if_closed > bind (@ sr ->
             pure sr > bind (@ ? Either:Left e ->
@@ -498,7 +502,7 @@ let drop_pis : Int -> Term -> Maybe Term
 ;
 
 export add_data
-let add_data : Name -> Int -> Term -> List Bool -> List (Name * Term) -> K Unit
+let add_data : Terms:Name -> Int -> Term -> List Bool -> List (Terms:Name * Term) -> K Unit
     = @ name, nlevels, sig, mask, ctors ->
         Conv:lift_n Kern:refuel > bind (@ ignored ->
         Conv:k_get > bind (@ st ->
@@ -507,7 +511,7 @@ let add_data : Name -> Int -> Term -> List Bool -> List (Name * Term) -> K Unit
                 (add_data_fresh name nlevels sig mask ctors););) ;
 ;
 
-let add_data_fresh : Name -> Int -> Term -> List Bool -> List (Name * Term) -> K Unit
+let add_data_fresh : Terms:Name -> Int -> Term -> List Bool -> List (Terms:Name * Term) -> K Unit
     = @ name, nlevels, sig, mask, ctors ->
         let ctx0 = Check:ctx_new (level_params nlevels) in
         with_what (append "signature of `" (append name "`"))
@@ -519,12 +523,12 @@ let add_data_fresh : Name -> Int -> Term -> List Bool -> List (Name * Term) -> K
                     add_data_at ctx0 name nlevels sig mask ctors tail ;);) ;
 ;
 
-let sig_end_msg : Name -> Int -> String
+let sig_end_msg : Terms:Name -> Int -> String
     = @ name, n -> append "the signature of `" (append name
         (append "` must end in `Type l` after " (append (show n) " positions"))) ;
 ;
 
-let add_data_at : CheckCtx -> Name -> Int -> Term -> List Bool -> List (Name * Term) -> Term -> K Unit
+let add_data_at : CheckCtx -> Terms:Name -> Int -> Term -> List Bool -> List (Terms:Name * Term) -> Term -> K Unit
     = @ ctx0, name, nlevels, sig, mask, ctors, tail ->
         pure tail > bind (@ ? Term:TType level ->
                 let d0 = DataDecl:DataDecl (name * nlevels * sig * mask * [] * level) in
@@ -541,7 +545,7 @@ let add_data_at : CheckCtx -> Name -> Int -> Term -> List Bool -> List (Name * T
 ;
 
 let add_data_ctors
-    : CheckCtx -> Name -> Int -> List Bool -> Level -> List (Name * Term) -> List CtorDecl -> K (List CtorDecl)
+    : CheckCtx -> Terms:Name -> Int -> List Bool -> Level -> List (Terms:Name * Term) -> List CtorDecl -> K (List CtorDecl)
     = @ ? _, _, _, _, _, [], acc -> pure (reverse acc)
         ? ctx, fam, nl, mask, lvl, List:Cons ((cname * cty) * rest), acc ->
             Conv:k_catch (check_ctor ctx fam nl mask lvl cname cty) > bind (@ r ->
@@ -551,20 +555,20 @@ let add_data_ctors
                         add_data_ctors ctx fam nl mask lvl rest (List:Cons (d * acc)) ;);) ;
 ;
 
-let ctor_what : Name -> Name -> String
+let ctor_what : Terms:Name -> Terms:Name -> String
     = @ cname, fam ->
         append "constructor `" (append cname (append "` of `" (append fam "`"))) ;
 ;
 
-let set_data_ctors : Name -> List CtorDecl -> K Unit
+let set_data_ctors : Terms:Name -> List CtorDecl -> K Unit
     = @ name, cs -> k_change_datas (@ m -> put_ctors name cs m;) ;
 ;
 
-let put_ctors : Name -> List CtorDecl -> NameMap DataDecl -> NameMap DataDecl
+let put_ctors : Terms:Name -> List CtorDecl -> NameMap DataDecl -> NameMap DataDecl
     = @ name, cs, m -> put_decl_ctors (Names:get name m) name cs m ;
 ;
 
-let put_decl_ctors : Maybe DataDecl -> Name -> List CtorDecl -> NameMap DataDecl -> NameMap DataDecl
+let put_decl_ctors : Maybe DataDecl -> Terms:Name -> List CtorDecl -> NameMap DataDecl -> NameMap DataDecl
     = @ ? Maybe:Nil, _, _, m -> m
         ? Maybe:Val d, name, cs, m ->
             Names:insert name
@@ -576,20 +580,23 @@ let put_decl_ctors : Maybe DataDecl -> Name -> List CtorDecl -> NameMap DataDecl
 
 # what walking a constructor type has found so far: binders, context, rest of the type, depths of
 # the parameter binders
-type CtorWalk = CtorWalk (Int * CheckCtx * Term * List Int);
+let CtorWalk : Type
+    = CtorWalk
+& CtorWalk : (Int * CheckCtx * Term * List Int) -> CtorWalk
+;
 
 let require_k : Bool -> String -> K Unit
     = @ ? Bool:True, _ -> pure unit
         ? Bool:False, msg -> Conv:k_fail msg ;
 ;
 
-let field_level_msg : Name -> Name -> String
+let field_level_msg : Terms:Name -> Terms:Name -> String
     = @ cname, family ->
         append "a field of `" (append cname
             (append "` lives in a universe above `" (append family "`"))) ;
 ;
 
-let field_positive_msg : Name -> Name -> String
+let field_positive_msg : Terms:Name -> Terms:Name -> String
     = @ family, cname ->
         append "`" (append family
             (append "` occurs in a position that is not strictly positive (a field of `"
@@ -597,7 +604,7 @@ let field_positive_msg : Name -> Name -> String
 ;
 
 let check_ctor_bind
-    : CheckCtx -> NameMap DataDecl -> Name -> Name -> Int -> Level -> Term -> Term -> Qty -> Name -> Int -> List Int
+    : CheckCtx -> NameMap DataDecl -> Terms:Name -> Terms:Name -> Int -> Level -> Term -> Term -> Qty -> Terms:Name -> Int -> List Int
       -> K CtorWalk
     = @ ctx, datas, family, cname, nparams, level, a, b, q, x, npis, param_levels ->
         Check:eval_in ctx a > bind (@ av ->
@@ -606,7 +613,7 @@ let check_ctor_bind
 ;
 
 let check_ctor_fields
-    : CheckCtx -> NameMap DataDecl -> Name -> Name -> Int -> Level -> Term -> Int -> List Int
+    : CheckCtx -> NameMap DataDecl -> Terms:Name -> Terms:Name -> Int -> Level -> Term -> Int -> List Int
       -> K CtorWalk
     = @ ctx, datas, family, cname, nparams, level, t, npis, param_levels ->
         pure t > bind (@ ? Term:TPi (q * x * a * b) ->
@@ -655,7 +662,7 @@ let neutral_is_param : Value -> List Int -> Int -> Bool
         ? _, _, _ -> Bool:False ;
 ;
 
-let arg_param_msg : Name -> Name -> Int -> String
+let arg_param_msg : Terms:Name -> Terms:Name -> Int -> String
     = @ family, cname, pos ->
         append "the result of `" (append cname
             (append "` must pass the parameters of `" (append family
@@ -664,7 +671,7 @@ let arg_param_msg : Name -> Name -> Int -> String
 ;
 
 let check_result_args
-    : List Bool -> List Value -> List Int -> Name -> Name -> Int -> Int -> K Unit
+    : List Bool -> List Value -> List Int -> Terms:Name -> Terms:Name -> Int -> Int -> K Unit
     = @ ? [], _, _, _, _, _, _ -> pure unit
         ? List:Cons (is_param * mrest), List:Cons (a * arest), ps, family, cname, pos, pk ->
             cond is_param
@@ -676,34 +683,34 @@ let check_result_args
         ? _, _, _, _, _, _, _ -> pure unit ;
 ;
 
-let ctor_params_msg : Name -> Name -> Int -> String
+let ctor_params_msg : Terms:Name -> Terms:Name -> Int -> String
     = @ cname, family, nparams ->
         append "`" (append cname
             (append "` must take the " (append (show nparams)
                 (append " parameter(s) of `" (append family "` first"))))) ;
 ;
 
-let ctor_arity_msg : Name -> Name -> Int -> String
+let ctor_arity_msg : Terms:Name -> Terms:Name -> Int -> String
     = @ family, cname, n ->
         append "the result of `" (append cname
             (append "` must be `" (append family
                 (append "` applied to " (append (show n) " argument(s)"))))) ;
 ;
 
-let ctor_not_applied_msg : Name -> Name -> String
+let ctor_not_applied_msg : Terms:Name -> Terms:Name -> String
     = @ family, cname ->
         append "the result of `" (append cname
             (append "` must be `" (append family "` applied to its arguments"))) ;
 ;
 
-let ctor_levels_msg : Name -> Name -> String
+let ctor_levels_msg : Terms:Name -> Terms:Name -> String
     = @ family, cname ->
         append "the result of `" (append cname
             (append "` must use the universe parameters of `" (append family "` unchanged"))) ;
 ;
 
 let finish_ctor_result
-    : Name -> Int -> Name -> List Bool -> Value -> Int -> Int -> List Int -> Term -> K CtorDecl
+    : Terms:Name -> Int -> Terms:Name -> List Bool -> Value -> Int -> Int -> List Int -> Term -> K CtorDecl
     = @ family, nlevels, cname, mask, res, npis, nparams, param_levels, cty ->
         pure res > bind (@ ? Value:VData (rn * lv * args) ->
                 cond (and (eq rn family) (eq (len args) (len mask)))
@@ -716,7 +723,7 @@ let finish_ctor_result
 ;
 
 let check_ctor
-    : CheckCtx -> Name -> Int -> List Bool -> Level -> Name -> Term -> K CtorDecl
+    : CheckCtx -> Terms:Name -> Int -> List Bool -> Level -> Terms:Name -> Term -> K CtorDecl
     = @ ctx0, family, nlevels, mask, level, cname, cty ->
         let nparams = count_true mask in
         Check:infer_sort ctx0 cty > bind (@ ignored ->
@@ -733,7 +740,7 @@ let check_ctor
 ;
 
 export add_def_with
-let add_def_with : Name -> Int -> Term -> Term -> Bool -> K Unit
+let add_def_with : Terms:Name -> Int -> Term -> Term -> Bool -> K Unit
     = @ name, nlevels, ty, body, dict ->
         Conv:lift_n Kern:refuel > bind (@ ignored ->
             let ctx = Check:ctx_new (level_params nlevels) in

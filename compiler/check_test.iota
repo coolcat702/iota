@@ -85,7 +85,7 @@ let v : Int -> Term
     = @ i -> Terms:var i ;
 ;
 
-let g : Name -> Term
+let g : Terms:Name -> Term
     = @ n -> Terms:global n [] ;
 ;
 
@@ -109,11 +109,11 @@ let refl_t : Term -> Term -> Int -> Term
     = @ a, x, lvl -> apps (Terms:con "Equal" 0 [Levels:konst lvl]) [a, x] ;
 ;
 
-let split_t : Name -> Int -> List (Int * Term) -> Term
+let split_t : Terms:Name -> Int -> List (Int * Term) -> Term
     = @ data, x, bs -> Term:TSplit (data * x * bs) ;
 ;
 
-let case_t : Name -> Term -> Term -> List (Int * Term) -> Term
+let case_t : Terms:Name -> Term -> Term -> List (Int * Term) -> Term
     = @ data, scrut, motive, bs -> Term:TCase (data * scrut * motive * bs) ;
 ;
 
@@ -121,21 +121,21 @@ let using_t : Term -> List Term -> Term
     = @ e, hs -> Term:TUsing (e * hs) ;
 ;
 
-let lams2 : Name -> Name -> Term -> Term
+let lams2 : Terms:Name -> Terms:Name -> Term -> Term
     = @ x, y, b -> Terms:lam x (Terms:lam y b) ;
 ;
 
-let lams4 : Name -> Name -> Name -> Name -> Term -> Term
+let lams4 : Terms:Name -> Terms:Name -> Terms:Name -> Terms:Name -> Term -> Term
     = @ a, b, c, d, body -> Terms:lam a (Terms:lam b (Terms:lam c (Terms:lam d body))) ;
 ;
 
 # ---- the kernel tables ----
 
-let ctor_decl : Name -> Term -> Int -> Int -> CtorDecl
+let ctor_decl : Terms:Name -> Term -> Int -> Int -> CtorDecl
     = @ n, t, np, nf -> CtorDecl:CtorDecl (n * t * np * nf) ;
 ;
 
-let data_decl : Name -> Int -> Term -> List Bool -> List CtorDecl -> Level -> DataDecl
+let data_decl : Terms:Name -> Int -> Term -> List Bool -> List CtorDecl -> Level -> DataDecl
     = @ n, nl, sig, mask, cs, lvl -> DataDecl:DataDecl (n * nl * sig * mask * cs * lvl) ;
 ;
 
@@ -255,11 +255,11 @@ let infer_k : Check:CheckCtx -> Term -> K Value
     = @ c, t -> Check:infer c t ;
 ;
 
-let solve_k : Check:CheckCtx -> Term -> K (Either String Sol)
+let solve_k : Check:CheckCtx -> Term -> K (Either String Levels:Sol)
     = @ c, t -> Check:infer c t > then (Check:solve_levels) ;
 ;
 
-let solved0 : KResult (Either String Sol) -> String
+let solved0 : KResult (Either String Levels:Sol) -> String
     = @ ? KResult:KOk (Either:Right sol * _) ->
             maybe_level (IntMap:get 0 sol)
         ? KResult:KOk (Either:Left e * _) -> append "error: " e
@@ -345,7 +345,7 @@ let test_ring1 : Unit -> String
 ;
 
 let add_t : Term -> Term -> Term
-    = @ a, b -> apps (Terms:TPrim Prim:NatAdd) [a, b] ;
+    = @ a, b -> apps (Term:TPrim Prim:NatAdd) [a, b] ;
 ;
 
 let hint_goal : Term
@@ -389,15 +389,15 @@ let test_hint_scope : Unit -> String
 # ---- tests: literals, primitives and metavariables ----
 
 let test_prim1 : Unit -> String
-    = @ u -> ck (Terms:TPrim Prim:NatAdd) (Terms:pi "_" nat_t (Terms:pi "_" nat_t nat_t)) ;
+    = @ u -> ck (Term:TPrim Prim:NatAdd) (Terms:pi "_" nat_t (Terms:pi "_" nat_t nat_t)) ;
 ;
 
 let test_prim2 : Unit -> String
-    = @ u -> ck (apps (Terms:TPrim Prim:NatAdd) [Terms:nat 2, Terms:nat 3]) nat_t ;
+    = @ u -> ck (apps (Term:TPrim Prim:NatAdd) [Terms:nat 2, Terms:nat 3]) nat_t ;
 ;
 
 let test_prim3 : Unit -> String
-    = @ u -> ck (apps (Terms:TPrim Prim:NatAdd) [Terms:nat 2, Terms:nat 3]) bool_t ;
+    = @ u -> ck (apps (Term:TPrim Prim:NatAdd) [Terms:nat 2, Terms:nat 3]) bool_t ;
 ;
 
 let test_lit_nat : Unit -> String
@@ -477,7 +477,7 @@ let test_case1 : Unit -> String
 ;
 
 let test_case2 : Unit -> String
-    = @ u -> ck (Terms:lam "P" (Terms:TVar 0)) (Terms:pi "P" bool_t bool_t) ;
+    = @ u -> ck (Terms:lam "P" (Term:TVar 0)) (Terms:pi "P" bool_t bool_t) ;
 ;
 
 let test_case_plain : Unit -> String

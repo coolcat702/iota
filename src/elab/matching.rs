@@ -547,8 +547,7 @@ impl Elab {
 	}
 
 	fn ctor_entry(&self, name: &str, span: Span) -> ER<(crate::dtt::term::Name, usize, bool)> {
-		// `Pair (x * y)` for the constructor of a type `Pair`
-		let entry = self.pun_entry(name).or_else(|| self.lookup(name));
+		let entry = self.lookup(name);
 		match entry {
 			Some(GEntry::Ctor { data, idx, binders }) => {
 				Ok((data, idx, binders.last() == Some(&Binder::Explicit)))
@@ -621,19 +620,50 @@ impl Elab {
 	) -> ER<T> {
 		let col = cols[j];
 		let mut ty = self.whnf(&cx.types[col])?;
-		// the first constructor tells us the data type of a column whose type is unknown
-		let first_data_name = match &pat.k {
-			PK::Left(_) | PK::Right(_) => "Sum:Left".to_string(),
-			PK::Ctor(n, _) => n.clone(),
-			_ => unreachable!(),
+		let inferred_first = match &pat.k {
+			PK::Ctor(n, _) if n.starts_with(':') => Some(n.clone()),
+			_ => None,
 		};
-		let (first_data, _, _) = self.ctor_entry(&first_data_name, pat.span)?;
-		if matches!(&*ty, Value::Neutral(Head::Meta(_), _)) {
-			let want = self.fresh_data_type(cx, &first_data)?;
-			self.unify(cx.depth(), &ty, &want)
-				.map_err(|e| e.at(pat.span))?;
-			ty = self.whnf(&ty)?;
-		}
+		let (first_data, first_data_label) = if let Some(n) = &inferred_first {
+			if matches!(&*ty, Value::Neutral(Head::Meta(_), _)) {
+				return eerr(
+					pat.span,
+					format!("cannot infer the constructor type for `{n}`; write `Type:Ctor`"),
+				);
+			}
+			let dname = match &*ty {
+				Value::Data(dname, _, _) => dname.clone(),
+				_ => {
+					let shown = self.show_in(cx, &ty);
+					return eerr(
+						pat.span,
+						format!("cannot match a value of type `{shown}` against a constructor pattern"),
+					);
+				}
+			};
+			(dname, n.clone())
+		} else {
+			// the first constructor tells us the data type of a column whose type is unknown
+			let first_data_name = match &pat.k {
+				PK::Left(_) | PK::Right(_) => "Sum:Left".to_string(),
+				PK::Ctor(n, _) => n.clone(),
+				_ => unreachable!(),
+			};
+			let (first_data, _, _) = self.ctor_entry(&first_data_name, pat.span).map_err(|e| {
+				if matches!(&*ty, Value::Neutral(Head::Meta(_), _)) {
+					e.help("add a type annotation, or write `Type:Ctor`")
+				} else {
+					e
+				}
+			})?;
+			if matches!(&*ty, Value::Neutral(Head::Meta(_), _)) {
+				let want = self.fresh_data_type(cx, &first_data)?;
+				self.unify(cx.depth(), &ty, &want)
+					.map_err(|e| e.at(pat.span))?;
+				ty = self.whnf(&ty)?;
+			}
+			(first_data, first_data_name)
+		};
 		let Value::Data(dname, lv, args) = &*ty else {
 			let shown = self.show_in(cx, &ty);
 			return eerr(
@@ -646,7 +676,7 @@ impl Elab {
 			return eerr(
 				pat.span,
 				format!(
-					"constructor `{first_data_name}` builds `{first_data}`, but the value has type `{dname}`"
+					"constructor `{first_data_label}` builds `{first_data}`, but the value has type `{dname}`"
 				),
 			);
 		}
@@ -674,7 +704,21 @@ impl Elab {
 					span: p.span,
 				}),
 				Some((n, sub)) => {
-					let (rd, ci, has_field) = self.ctor_entry(&n, p.span)?;
+					let (rd, ci, has_field) = if let Some(cn) = n.strip_prefix(':') {
+						match self.ctor_entry_in_data(&dname, cn) {
+							Some(GEntry::Ctor { data, idx, binders }) => {
+								(data, idx, binders.last() == Some(&Binder::Explicit))
+							}
+							_ => {
+								return eerr(
+									p.span,
+									format!("data type `{dname}` has no constructor `{cn}`"),
+								);
+							}
+						}
+					} else {
+						self.ctor_entry(&n, p.span)?
+					};
 					if rd != dname {
 						return eerr(
 							p.span,

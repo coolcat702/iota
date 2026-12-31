@@ -1,7 +1,7 @@
 module Ast |=
 
 # The syntax tree of Iota: the types of `src/parser.rs` as Iota data types, and a printer for
-# them (`Ast:render_program`) whose output is the format of the AST dump of the Rust parser, so the
+# them (`render_program`) whose output is the format of the AST dump of the Rust parser, so the
 # two parsers can be compared on any file.
 #
 # Differences from the Rust AST:
@@ -17,19 +17,37 @@ import std/str.iota
 
 # `Nat:Succ` is `["Nat", "Succ"]`
 export Qualified
-type Qualified = List String;
+let Qualified : Type = List String;
 
 # How many times a binder may be used at run time. `One` is reserved.
 export Quantity
-type Quantity = Zero + One + Omega;
+let Quantity : Type
+    = Zero + One + Omega
+& Zero : Quantity
+& One : Quantity
+& Omega : Quantity
+;
 
 export Literal
-type Literal = LInt Int + LFloat String + LChar Char + LCtor Qualified;
+let Literal : Type
+    = LInt + LFloat + LChar + LCtor
+& LInt : Int -> Literal
+& LFloat : String -> Literal
+& LChar : Char -> Literal
+& LCtor : Qualified -> Literal
+;
 
 export Pattern
-type Pattern
-    = Hole + Var String + Lit Literal + Ctor (Qualified * Pattern) + Prod (Pattern * Pattern)
-    + InL Pattern + InR Pattern + And (List Pattern)
+let Pattern : Type
+    = Hole + Var + Lit + Ctor + Prod + InL + InR + And
+& Hole : Pattern
+& Var : String -> Pattern
+& Lit : Literal -> Pattern
+& Ctor : (Qualified * Pattern) -> Pattern
+& Prod : (Pattern * Pattern) -> Pattern
+& InL : Pattern -> Pattern
+& InR : Pattern -> Pattern
+& And : List Pattern -> Pattern
 ;
 
 # Expressions and types are one type, since a type is a term. (Two types that mention each other
@@ -38,66 +56,101 @@ type Pattern
 # `Expr` that is read as a type. The Rust AST has a `Type` and a `Term` case to go from one to the
 # other; here they are the constructors themselves.
 export Expr
-type Expr
-    = Qual Qualified + Lit Literal + Lam (String * Expr) + App (Expr * Expr)
-    + Case (List (List Pattern * Expr)) + Prod (Expr * Expr) + Hole
-    # `[name = e]`, an argument that names the implicit parameter it is for
-    + Named (String * Expr)
-    # `let x : T = e in body`
-    + Let (String * Maybe Expr * Expr * Expr)
-    # ---- types ----
-    + UnitT + IntT + FloatT + CharT + TVar String
-    + Func (Expr * Expr) + Plus (Expr * Expr) + TProd (Expr * Expr) + TApp (Expr * Expr)
-    # an unsigned type-level number, as its digits
-    + Num String
-    + THole
-    # `(q x : A) -> B` and `(q x : A) * B`
-    + Pi (Quantity * String * Expr * Expr) + Sigma (Quantity * String * Expr * Expr)
-    # `IntLit Int : Expr Int`
-    + Annot (Expr * Expr)
-    # `@ ? p1, p2 -> rhs ? ... ;`
-    + Clauses (List (List Expr * Expr))
+let Expr : Type
+    = Qual + Lit + Lam + App + Case + Prod + Hole + Named + Let
+    + UnitT + IntT + FloatT + CharT + TVar
+    + Func + Plus + TProd + TApp + Num + THole + Pi + Sigma + Annot + Clauses
+& Qual : Qualified -> Expr
+& Lit : Literal -> Expr
+& Lam : (String * Expr) -> Expr
+& App : (Expr * Expr) -> Expr
+& Case : List (List Pattern * Expr) -> Expr
+& Prod : (Expr * Expr) -> Expr
+& Hole : Expr
+# `[name = e]`, an argument that names the implicit parameter it is for
+& Named : (String * Expr) -> Expr
+# `let x : T = e in body`
+& Let : (String * Maybe Expr * Expr * Expr) -> Expr
+# ---- types ----
+& UnitT : Expr
+& IntT : Expr
+& FloatT : Expr
+& CharT : Expr
+& TVar : String -> Expr
+& Func : (Expr * Expr) -> Expr
+& Plus : (Expr * Expr) -> Expr
+& TProd : (Expr * Expr) -> Expr
+& TApp : (Expr * Expr) -> Expr
+# an unsigned type-level number, as its digits
+& Num : String -> Expr
+& THole : Expr
+# `(q x : A) -> B` and `(q x : A) * B`
+& Pi : (Quantity * String * Expr * Expr) -> Expr
+& Sigma : (Quantity * String * Expr * Expr) -> Expr
+# `IntLit Int : Expr Int`
+& Annot : (Expr * Expr) -> Expr
+# `@ ? p1, p2 -> rhs ? ... ;`
+& Clauses : List (List Expr * Expr) -> Expr
 ;
 
 export Typ
-type Typ = Expr;
+let Typ : Type = Expr;
 
 # A kind as written: `Type`, a promoted data type, `K1 -> K2`, or any other type
 export Kind
-type Kind = Univ + Data String + Arrow (Kind * Kind) + Term Typ;
+let Kind : Type
+    = Univ + Data + Arrow + Term
+& Univ : Kind
+& Data : String -> Kind
+& Arrow : (Kind * Kind) -> Kind
+& Term : Typ -> Kind
+;
 
 # `(0 n : Nat)`, `(f : Type -> Type)`, `(m : Monad, Show)`: the variable, its classes, its
 # quantity and its kind. A bare `(n : Nat)` is a class name, not a kind.
 export Constraint
-type Constraint = Constraint (String * List String * Quantity * Maybe Kind);
+let Constraint : Type
+    = Constraint
+& Constraint : (String * List String * Quantity * Maybe Kind) -> Constraint
+;
 
 # The name, where it is, the type parameters and constraints, the type, the value, the `&`
 # clauses, and for `extern "lib" "symbol"` the library and the symbol
 export Binding
-type Binding
-    = Binding (String * Span * List Constraint * Typ * Maybe Expr * List Binding * Maybe (String * String))
+let Binding : Type
+    = Binding
+& Binding : (String * Lexer:Span * List Constraint * Typ * Maybe Expr * List Binding * Maybe (String * String)) -> Binding
 ;
 
 # parameter kinds, parameter quantities, result kind, `extern type`
 export TypeHeader
-type TypeHeader = TypeHeader (List (Maybe Kind) * List Quantity * Maybe Kind * Bool);
+let TypeHeader : Type
+    = TypeHeader
+& TypeHeader : (List (Maybe Kind) * List Quantity * Maybe Kind * Bool) -> TypeHeader
+;
 
 export TopLevel
-type TopLevel
-    = Module (String * List (TopLevel * Span))
-    + ImportFile String + ImportUnqualified Qualified + ImportAlias (Qualified * Qualified)
-    + Import Qualified + Export Qualified + Bind Binding
-    + TypeDef (Qualified * List String * Typ * TypeHeader)
-    # name, parameters, superclasses, methods
-    + ClassDef (String * List String * List String * List Binding)
-    + Instance (String * List Typ * List Binding)
+let TopLevel : Type
+    = Module + ImportFile + ImportUnqualified + ImportAlias + Import + Export + Bind
+    + TypeDef + ClassDef + Instance
+& Module : (String * List (TopLevel * Lexer:Span)) -> TopLevel
+& ImportFile : String -> TopLevel
+& ImportUnqualified : Qualified -> TopLevel
+& ImportAlias : (Qualified * Qualified) -> TopLevel
+& Import : Qualified -> TopLevel
+& Export : Qualified -> TopLevel
+& Bind : Binding -> TopLevel
+& TypeDef : (Qualified * List String * Typ * TypeHeader) -> TopLevel
+# name, parameters, superclasses, methods
+& ClassDef : (String * List String * List String * List Binding) -> TopLevel
+& Instance : (String * List Typ * List Binding) -> TopLevel
 ;
 
 export Item
-type Item = TopLevel * Span;
+let Item : Type = TopLevel * Lexer:Span;
 
 export Program
-type Program = List Item;
+let Program : Type = List Item;
 
 # ---- printing ----
 #
@@ -113,7 +166,7 @@ let seq : List String -> String
     = @items -> concat "[" (concat (Str:join " " items) "]");
 ;
 
-let opt a : (a -> String) -> Maybe a -> String
+let opt : [a : Type] -> (a -> String) -> Maybe a -> String
     = @ ? _, Maybe:Nil    -> "none"
         ? f, Maybe:Val x  -> node "some" [f x]
     ;
@@ -223,7 +276,7 @@ let r_kind : Kind -> String
 ;
 
 let r_constraint : Constraint -> String
-    = @? Constraint (v * cs * q * k) ->
+    = @? Constraint:Constraint (v * cs * q * k) ->
         node "Constraint" [quote v, seq (map quote cs), r_quantity q, opt r_kind k];
 ;
 
@@ -234,7 +287,7 @@ let r_bool : Bool -> String
 ;
 
 let r_binding : Binding -> String
-    = @? Binding (name * _ * cs * t * v * ws * f) ->
+    = @? Binding:Binding (name * _ * cs * t * v * ws * f) ->
         node "Binding"
             [ quote name, seq (map r_constraint cs), r_typ t, opt r_expr v, seq (map r_binding ws)
             , opt r_foreign f ];
@@ -245,7 +298,7 @@ let r_foreign : (String * String) -> String
 ;
 
 let r_header : TypeHeader -> String
-    = @? TypeHeader (ks * qs * k * opaque) ->
+    = @? TypeHeader:TypeHeader (ks * qs * k * opaque) ->
         node "TypeHeader" [seq (map (opt r_kind) ks), seq (map r_quantity qs), opt r_kind k, r_bool opaque];
 ;
 

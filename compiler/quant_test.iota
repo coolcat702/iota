@@ -28,7 +28,7 @@ let ty0 : Term = Terms:ty Levels:zero;
 let nat : Term = Terms:data "Nat" [];
 let v : Int -> Term = @ i -> Terms:var i ;;
 
-let pi : Name -> Term -> Term -> Term
+let pi : Terms:Name -> Term -> Term -> Term
     = @ x, a, b -> Terms:pi x a b ;
 ;
 
@@ -36,7 +36,7 @@ let app : Term -> List Term -> Term
     = @ f, args -> Terms:app_all f args ;
 ;
 
-let g : Name -> Term
+let g : Terms:Name -> Term
     = @ n -> Terms:global n [] ;
 ;
 
@@ -48,12 +48,12 @@ let eq3 : Term -> Term -> Term -> Term
     = @ a, b, c -> app (Terms:data "Equal" []) [a, b, c] ;
 ;
 
-let decl : Name -> Term -> List Bool -> List CtorDecl -> DataDecl
+let decl : Terms:Name -> Term -> List Bool -> List CtorDecl -> DataDecl
     = @ n, sig, mask, ctors ->
         DataDecl:DataDecl (n * 0 * sig * mask * ctors * Levels:zero) ;
 ;
 
-let ctor : Name -> Term -> Int -> Int -> CtorDecl
+let ctor : Terms:Name -> Term -> Int -> Int -> CtorDecl
     = @ n, ty, np, nf -> CtorDecl:CtorDecl (n * ty * np * nf) ;
 ;
 

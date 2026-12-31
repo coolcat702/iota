@@ -19,7 +19,7 @@ let verdict : List Diagnostic -> String
     = @ds -> cond (is_empty ds) "ok" (Str:join " ; " (map show_diag ds));
 ;
 
-let with_prelude : String -> Either (List String) (List (String * Program)) -> Either ParseError Program -> String
+let with_prelude : String -> Either (List String) (List (String * Ast:Program)) -> Either Parser:ParseError Ast:Program -> String
     = @ ? _, Either:Left errs, _ -> concat "load: " (Str:join " | " errs)
         ? _, _, Either:Left (m * p) -> concat "prelude: " m
         ? _, Either:Right files, Either:Right pre -> verdict (Visibility:check (Modules:combine pre files))
@@ -32,7 +32,7 @@ let check_one : String -> IO Unit
                     (read_file "prelude/mod.iota");
 ;
 
-let report : String -> Either ParseError Program -> Either (List String) (List (String * Program)) -> IO Unit
+let report : String -> Either Parser:ParseError Ast:Program -> Either (List String) (List (String * Ast:Program)) -> IO Unit
     = @path, pre, files -> println (concat path (concat ": " (with_prelude path files pre)));
 ;
 

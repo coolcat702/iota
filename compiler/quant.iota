@@ -20,7 +20,10 @@ import namemap.iota
 import std/str.iota
 
 # uses of a binder: at least `min`, at most `max` times
-type Usage = Usage (Int * Int);
+let Usage : Type
+    = Usage
+& Usage : (Int * Int) -> Usage
+;
 
 let usage_min : Usage -> Int
     = @ ? Usage:Usage (a * _) -> a ;
@@ -82,7 +85,7 @@ let global_quals_of : Maybe GlobalDef -> List Qty
     ;
 ;
 
-let global_quals : Name -> NameMap GlobalDef -> List Qty
+let global_quals : Terms:Name -> NameMap GlobalDef -> List Qty
     = @ n, globals -> global_quals_of (Names:get n globals) ;
 ;
 
@@ -123,12 +126,12 @@ let ctor_quals_of : Maybe DataDecl -> Int -> NameMap DataDecl -> List Qty
     ;
 ;
 
-let ctor_quals : Name -> Int -> NameMap DataDecl -> List Qty
+let ctor_quals : Terms:Name -> Int -> NameMap DataDecl -> List Qty
     = @ data, c, datas -> ctor_quals_of (Names:get data datas) c datas ;
 ;
 
 # a proof family's constructor application is never a run-time use (its fields are erased)
-let is_proof_con : Name -> NameMap DataDecl -> Bool
+let is_proof_con : Terms:Name -> NameMap DataDecl -> Bool
     = @ data, datas -> Total:is_proof_family data datas ;
 ;
 
@@ -171,7 +174,7 @@ let uses : Term -> Int -> NameMap GlobalDef -> NameMap DataDecl -> Usage
     ;
 ;
 
-let branch_fields : NameMap DataDecl -> Name -> Int -> Int
+let branch_fields : NameMap DataDecl -> Terms:Name -> Int -> Int
     = @ datas, data, ctor ->
         cond (is_empty data)
             2
@@ -191,7 +194,7 @@ let ctor_fields_or_zero : Maybe CtorDecl -> Int
     ;
 ;
 
-let branches_usage : Name -> Int -> List (Int * Term) -> NameMap GlobalDef -> NameMap DataDecl -> Usage
+let branches_usage : Terms:Name -> Int -> List (Int * Term) -> NameMap GlobalDef -> NameMap DataDecl -> Usage
     = @ ? _, _, [], _, _ -> usage_none
         ? data, i, List:Cons (b * rest), globals, datas ->
             let u = uses (rst b) (add i (branch_fields datas data (fst b))) globals datas in
@@ -228,14 +231,14 @@ let uses_args : List Term -> List Qty -> Usage -> Int -> Int -> NameMap GlobalDe
 
 # ---- checking a definition ----
 
-let strip_lams : Term -> List (Qty * Name) -> (Term * List (Qty * Name))
+let strip_lams : Term -> List (Qty * Terms:Name) -> (Term * List (Qty * Terms:Name))
     = @ ? Term:TLam (q * n * b), acc ->
             strip_lams b (List:Cons ((q * n) * acc))
         ? t, acc -> (t * reverse acc)
     ;
 ;
 
-let starts_section : Name -> Bool
+let starts_section : Terms:Name -> Bool
     = @ ? List:Cons ('§' * _) -> Bool:True
         ? _                   -> Bool:False
     ;
@@ -251,7 +254,7 @@ let short_name : String -> String
     = @ s -> short_of (reverse (Str:split ':' s)) ;
 ;
 
-let check_binder_use : Qty -> Name -> Usage -> String -> Either String Unit
+let check_binder_use : Qty -> Terms:Name -> Usage -> String -> Either String Unit
     = @ ? Qty:QZero, n, u, short ->
             cond (and (gr (usage_max u) 0) (not (starts_section n)))
                 (Either:Left (Str:join "" ["`", short, "`: the erased parameter `", n, "` is used at run time"]))
@@ -265,7 +268,7 @@ let check_binder_use : Qty -> Name -> Usage -> String -> Either String Unit
     ;
 ;
 
-let check_one_binder : Qty -> Name -> Int -> Term -> NameMap GlobalDef -> NameMap DataDecl -> String -> Either String Unit
+let check_one_binder : Qty -> Terms:Name -> Int -> Term -> NameMap GlobalDef -> NameMap DataDecl -> String -> Either String Unit
     = @ q, n, idx, body, globals, datas, short ->
         check_binder_use q n (uses body idx globals datas) short ;
 ;
@@ -282,7 +285,7 @@ let left_msg : Either String Unit -> String
     ;
 ;
 
-let check_binders : List (Qty * Name) -> Int -> Term -> NameMap GlobalDef -> NameMap DataDecl -> String -> Either String Unit
+let check_binders : List (Qty * Terms:Name) -> Int -> Term -> NameMap GlobalDef -> NameMap DataDecl -> String -> Either String Unit
     = @ ? [], _, _, _, _, _ -> Either:Right unit
         ? List:Cons ((q * n) * rest), idx, body, globals, datas, short ->
             cond (is_right (check_one_binder q n idx body globals datas short))
@@ -291,7 +294,7 @@ let check_binders : List (Qty * Name) -> Int -> Term -> NameMap GlobalDef -> Nam
     ;
 ;
 
-let check_quantities_body : Name -> Maybe Term -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
+let check_quantities_body : Terms:Name -> Maybe Term -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
     = @ ? _, Maybe:Nil, _, _ -> Either:Right unit
         ? name, Maybe:Val body, globals, datas ->
             let p = strip_lams body [] in
@@ -299,7 +302,7 @@ let check_quantities_body : Name -> Maybe Term -> NameMap GlobalDef -> NameMap D
     ;
 ;
 
-let check_quantities_def : Name -> Maybe GlobalDef -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
+let check_quantities_def : Terms:Name -> Maybe GlobalDef -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
     = @ ? _, Maybe:Nil, _, _ -> Either:Right unit
         ? name, Maybe:Val g, globals, datas ->
             check_quantities_body name (Data:global_body g) globals datas
@@ -308,7 +311,7 @@ let check_quantities_def : Name -> Maybe GlobalDef -> NameMap GlobalDef -> NameM
 
 # check the quantities of the leading lambdas of a definition's body
 export check_quantities
-let check_quantities : Name -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
+let check_quantities : Terms:Name -> NameMap GlobalDef -> NameMap DataDecl -> Either String Unit
     = @ name, globals, datas ->
         check_quantities_def name (Names:get name globals) globals datas ;
 ;

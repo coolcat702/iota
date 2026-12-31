@@ -7,7 +7,10 @@ module Names |=
 import intmap.iota
 
 export NameMap
-type NameMap v = NameMap (IntMap (List (String * v)));
+let NameMap : (v : Type) -> Type
+    = NameMap
+& NameMap : (IntMap (List (String * v))) -> NameMap v
+;
 
 # a number in 0..1000002; never overflows an `Int`
 export hash
@@ -16,41 +19,41 @@ let hash : String -> Int
 ;
 
 export empty
-let empty v : NameMap v
+let empty : [v : Type] -> NameMap v
     = NameMap:NameMap IntMap:empty
 ;
 
-let table v : NameMap v -> IntMap (List (String * v))
+let table : [v : Type] -> NameMap v -> IntMap (List (String * v))
     = @ ? NameMap:NameMap t -> t ;
 ;
 
-let bucket v : String -> NameMap v -> List (String * v)
+let bucket : [v : Type] -> String -> NameMap v -> List (String * v)
     = @ name, m -> bucket_or_empty (IntMap:get (hash name) (table m)) ;
 ;
 
-let bucket_or_empty v : Maybe (List (String * v)) -> List (String * v)
+let bucket_or_empty : [v : Type] -> Maybe (List (String * v)) -> List (String * v)
     = @ ? Maybe:Val b -> b
         ? Maybe:Nil   -> []
     ;
 ;
 
-let find_in v : String -> List (String * v) -> Maybe v
+let find_in : [v : Type] -> String -> List (String * v) -> Maybe v
     = @ ? _, []                     -> Maybe:Nil
         ? name, List:Cons (p * rest) -> cond (eq name (fst p)) (Maybe:Val (rst p)) (find_in name rest)
     ;
 ;
 
 export get
-let get v : String -> NameMap v -> Maybe v
+let get : [v : Type] -> String -> NameMap v -> Maybe v
     = @ name, m -> find_in name (bucket name m) ;
 ;
 
 export member
-let member v : String -> NameMap v -> Bool
+let member : [v : Type] -> String -> NameMap v -> Bool
     = @ name, m -> is_val (get name m) ;
 ;
 
-let is_val v : Maybe v -> Bool
+let is_val : [v : Type] -> Maybe v -> Bool
     = @ ? Maybe:Val _ -> Bool:True
         ? Maybe:Nil   -> Bool:False
     ;
@@ -58,7 +61,7 @@ let is_val v : Maybe v -> Bool
 
 # the entry for `name` is `x`, replacing the one there was
 export insert
-let insert v : String -> v -> NameMap v -> NameMap v
+let insert : [v : Type] -> String -> v -> NameMap v -> NameMap v
     = @ name, x, m ->
         NameMap:NameMap (IntMap:insert (hash name)
             (List:Cons ((name * x) * filter (@ p -> neq (fst p) name ;) (bucket name m))) (table m))
@@ -66,28 +69,28 @@ let insert v : String -> v -> NameMap v -> NameMap v
 ;
 
 export remove
-let remove v : String -> NameMap v -> NameMap v
+let remove : [v : Type] -> String -> NameMap v -> NameMap v
     = @ name, m -> NameMap:NameMap (store (hash name) (filter (@ p -> neq (fst p) name ;) (bucket name m)) (table m)) ;
 ;
 
 # an empty bucket is no bucket
-let store v : Int -> List (String * v) -> IntMap (List (String * v)) -> IntMap (List (String * v))
+let store : [v : Type] -> Int -> List (String * v) -> IntMap (List (String * v)) -> IntMap (List (String * v))
     = @ ? h, [], t -> IntMap:remove h t
         ? h, b, t  -> IntMap:insert h b t
     ;
 ;
 
 export to_list
-let to_list v : NameMap v -> List (String * v)
+let to_list : [v : Type] -> NameMap v -> List (String * v)
     = @ m -> concat_map (@ e -> rst e ;) (IntMap:to_list (table m)) ;
 ;
 
 export keys
-let keys v : NameMap v -> List String
+let keys : [v : Type] -> NameMap v -> List String
     = @ m -> map fst (to_list m) ;
 ;
 
 export from_list
-let from_list v : List (String * v) -> NameMap v
+let from_list : [v : Type] -> List (String * v) -> NameMap v
     = @ kvs -> foldl (@ m, p -> insert (fst p) (rst p) m ;) empty kvs ;
 ;

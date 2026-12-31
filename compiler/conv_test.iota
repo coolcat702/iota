@@ -53,7 +53,7 @@ let natmul : Value -> Value -> Value
     = @ x, y -> Value:VNeutral (Head:HPrim Prim:NatMul * [Elim:ElApp x, Elim:ElApp y]) ;
 ;
 
-let gapp : Name -> Int -> Value
+let gapp : Terms:Name -> Int -> Value
     = @ n, i -> Value:VNeutral (Head:HGlobal (n * []) * [Elim:ElApp (lit i)]) ;
 ;
 

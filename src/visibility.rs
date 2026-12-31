@@ -542,6 +542,7 @@ impl Checker {
 
 	fn ty(&mut self, t: &Spanned<Type>) {
 		match &t.item {
+			Type::Var(name) if name.starts_with(':') => {}
 			Type::Var(name) => self.check_name(name, TYPE_KINDS, t.span),
 			Type::Fn(a, b)
 			| Type::Sum(a, b)
@@ -572,7 +573,10 @@ impl Checker {
 
 	fn expr(&mut self, e: &Spanned<Expr>) {
 		match &e.item {
+			Expr::Qualified(q) if q.0.first().is_some_and(|n| n.starts_with(':')) => {}
 			Expr::Qualified(q) => self.check_ref(&q.0, EXPR_KINDS, e.span),
+			Expr::Literal(Literal::Constructor(q))
+				if q.0.first().is_some_and(|n| n.starts_with(':')) => {}
 			Expr::Literal(Literal::Constructor(q)) => self.check_ref(&q.0, EXPR_KINDS, e.span),
 			Expr::Literal(_) | Expr::Hole => {}
 			Expr::Type(t) => self.ty(t),
@@ -613,12 +617,16 @@ impl Checker {
 		match &p.item {
 			Pattern::Hole => {}
 			Pattern::Variable(v) => self.locals.push(v.clone()),
+			Pattern::Literal(Literal::Constructor(q))
+				if q.0.first().is_some_and(|n| n.starts_with(':')) => {}
 			Pattern::Literal(Literal::Constructor(q)) => {
 				self.check_ref(&q.0, &[Kind::Ctor, Kind::Value], p.span)
 			}
 			Pattern::Literal(_) => {}
 			Pattern::Constructor(q, inner) => {
-				self.check_ref(&q.item.0, &[Kind::Ctor], q.span);
+				if !q.item.0.first().is_some_and(|n| n.starts_with(':')) {
+					self.check_ref(&q.item.0, &[Kind::Ctor], q.span);
+				}
 				self.pattern(inner);
 			}
 			Pattern::Product(a, b) => {

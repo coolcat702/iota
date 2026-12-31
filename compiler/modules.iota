@@ -4,7 +4,7 @@ module Modules |=
 # it imports, depth first, each file after the files it imports (type names are global, so the
 # imports of a file must come before it).
 #
-# `import file utils.iota` and `import unqualified utils.iota` mean `utils.iota` next to the
+# `import utils.iota` means `utils.iota` next to the
 # importing file, or else `utils/mod.iota`. A file named `std/...` that the standard library has is
 # always taken from the standard library (a directory `std_root` that has a `std/` in it): a
 # program that sits next to a `std/` of its own would otherwise load `Str` twice.
@@ -35,29 +35,32 @@ let std_names : List String
 
 # What has been loaded: the files seen (so a cycle stops), the programs (last first, each with the
 # name of its file) and the errors (last first)
-type LState = LState (HashSet String * List (String * Program) * List String);
+let LState : Type
+    = LState
+& LState : (HashSet String * List (String * Ast:Program) * List String) -> LState
+;
 
-let seen : LState -> HashSet String = @ ? LState (s * _ * _) -> s;;
-let programs : LState -> List (String * Program) = @ ? LState (_ * p * _) -> p;;
-let errors : LState -> List String = @ ? LState (_ * _ * e) -> e;;
+let seen : LState -> HashSet String = @ ? :LState (s * _ * _) -> s;;
+let programs : LState -> List (String * Ast:Program) = @ ? :LState (_ * p * _) -> p;;
+let errors : LState -> List String = @ ? :LState (_ * _ * e) -> e;;
 
 let mark : String -> LState -> LState
-    = @ ? key, LState (s * p * e) -> LState (HashSet:insert key s * p * e)
+    = @ ? key, :LState (s * p * e) -> LState:LState (HashSet:insert key s * p * e)
     ;
 ;
 
-let push_program : String -> Program -> LState -> LState
-    = @ ? name, prog, LState (s * p * e) -> LState (s * cons (name * prog) p * e)
+let push_program : String -> Ast:Program -> LState -> LState
+    = @ ? name, prog, :LState (s * p * e) -> LState:LState (s * cons (name * prog) p * e)
     ;
 ;
 
 let fail : String -> LState -> LState
-    = @ ? msg, LState (s * p * e) -> LState (s * p * cons msg e)
+    = @ ? msg, :LState (s * p * e) -> LState:LState (s * p * cons msg e)
     ;
 ;
 
 # the files an item list imports, in order
-let file_imports : Program -> List String
+let file_imports : Ast:Program -> List String
     = @items -> concat_map (@it -> imports_of (fst it);) items;
 ;
 
@@ -73,7 +76,7 @@ let in_std : String -> Bool
     = @name -> elem name std_names;
 ;
 
-# `import file utils.iota` means utils.iota or utils/mod.iota
+# `import utils.iota` means utils.iota or utils/mod.iota
 let resolve_import : String -> String -> IO (Maybe String)
     = @dir, name -> bind (@ ? Bool:True -> return (Maybe:Val (Path:join dir name))
                             ? Bool:False -> as_directory dir name ;) (is_file (Path:join dir name));
@@ -93,11 +96,11 @@ let describe_error : IOError -> String
 ;
 
 # Parses a file: the program, or the message of the first error
-let parse_text : String -> String -> Either String Program
+let parse_text : String -> String -> Either String Ast:Program
     = @path, text -> parse_result path (Parser:parse text);
 ;
 
-let parse_result : String -> Either ParseError Program -> Either String Program
+let parse_result : String -> Either Parser:ParseError Ast:Program -> Either String Ast:Program
     = @ ? path, Either:Left (msg * pos) ->
             Either:Left (concat path (concat ": " (concat msg (concat " @ " (show pos)))))
         ? _, Either:Right items -> Either:Right items
@@ -118,7 +121,7 @@ let std_text : String -> String -> LState -> (Either IOError String) -> IO LStat
     ;
 ;
 
-let std_parsed : String -> String -> LState -> Either String Program -> IO LState
+let std_parsed : String -> String -> LState -> Either String Ast:Program -> IO LState
     = @ ? _, _, st, Either:Left msg -> return (fail msg st)
         ? root, name, st, Either:Right prog ->
             bind (@st2 -> return (push_program name prog st2);)
@@ -158,7 +161,7 @@ let user_text : String -> String -> LState -> Either IOError String -> IO LState
     ;
 ;
 
-let user_parsed : String -> String -> LState -> Either String Program -> IO LState
+let user_parsed : String -> String -> LState -> Either String Ast:Program -> IO LState
     = @ ? _, _, st, Either:Left msg -> return (fail msg st)
         ? root, real, st, Either:Right prog ->
             bind (@st2 -> return (push_program real prog st2);)
@@ -188,21 +191,21 @@ let found : String -> String -> String -> LState -> Maybe String -> IO LState
 # Loads the file and everything it imports. `std_root` is the directory that has `std/` in it.
 # The result is every program, each after the ones it imports (with its file name), or the errors.
 export load
-let load : String -> String -> IO (Either (List String) (List (String * Program)))
+let load : String -> String -> IO (Either (List String) (List (String * Ast:Program)))
     = @root, path -> bind (@st -> return (finish st);)
-        (load_file root path (LState (HashSet:empty * [] * [])));
+        (load_file root path (LState:LState (HashSet:empty * [] * [])));
 ;
 
-let finish : LState -> Either (List String) (List (String * Program))
+let finish : LState -> Either (List String) (List (String * Ast:Program))
     = @st -> cond (is_empty (errors st)) (Either:Right (reverse (programs st))) (Either:Left (reverse (errors st)));
 ;
 
 # The items of the prelude followed by the items of the files, as one program
 export combine
-let combine : Program -> List (String * Program) -> Program
+let combine : Ast:Program -> List (String * Ast:Program) -> Ast:Program
     = @prelude, files -> append prelude (concat_map snd_prog files);
 ;
 
-let snd_prog : String * Program -> Program
+let snd_prog : String * Ast:Program -> Ast:Program
     = @p -> rst p;
 ;

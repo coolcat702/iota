@@ -9,25 +9,27 @@ module IntMap |=
 # 700 bytes per insert in this compiler (see README.md); this one does not.
 
 export IntMap
-type IntMap v = IEmpty + ILeaf (Int * v) + IBranch (IntMap v * IntMap v);
+let IntMap : (v : Type) -> Type
+    = IEmpty + ILeaf + IBranch
+& IEmpty : IntMap v
+& ILeaf : (Int * v) -> IntMap v
+& IBranch : (IntMap v * IntMap v) -> IntMap v
+;
 
 export empty
-let empty v
-    : IntMap v
+let empty : [v : Type] -> IntMap v
     = IntMap:IEmpty
 ;
 
 export is_empty
-let is_empty v
-    : IntMap v -> Bool
+let is_empty : [v : Type] -> IntMap v -> Bool
     = @ ? IntMap:IEmpty -> Bool:True
         ? _             -> Bool:False
     ;
 ;
 
 # `key` is `k` shifted right by the depth so far
-let lookup v
-    : Int -> Int -> IntMap v -> Maybe v
+let lookup : [v : Type] -> Int -> Int -> IntMap v -> Maybe v
     = @ ? _, _, IntMap:IEmpty                -> Maybe:Nil
         ? _, k, IntMap:ILeaf (k2 * x)        -> cond (eq k k2) (Maybe:Val x) Maybe:Nil
         ? key, k, IntMap:IBranch (l * r)     -> cond (eq (mod key 2) 0) (lookup (div key 2) k l) (lookup (div key 2) k r)
@@ -35,19 +37,16 @@ let lookup v
 ;
 
 export get
-let get v
-    : Int -> IntMap v -> Maybe v
+let get : [v : Type] -> Int -> IntMap v -> Maybe v
     = @ k, t -> lookup k k t ;
 ;
 
 export member
-let member v
-    : Int -> IntMap v -> Bool
+let member : [v : Type] -> Int -> IntMap v -> Bool
     = @ k, t -> is_val (get k t) ;
 ;
 
-let is_val v
-    : Maybe v -> Bool
+let is_val : [v : Type] -> Maybe v -> Bool
     = @ ? Maybe:Val _ -> Bool:True
         ? Maybe:Nil   -> Bool:False
     ;
@@ -62,8 +61,7 @@ let shr
 ;
 
 # `d` is the depth, `key` is `k` shifted by it
-let ins v
-    : Int -> Int -> Int -> v -> IntMap v -> IntMap v
+let ins : [v : Type] -> Int -> Int -> Int -> v -> IntMap v -> IntMap v
     = @ ? _, _, k, x, IntMap:IEmpty            -> IntMap:ILeaf (k * x)
         ? d, key, k, x, IntMap:ILeaf (k2 * y)  ->
             cond (eq k k2)
@@ -77,14 +75,12 @@ let ins v
 ;
 
 export insert
-let insert v
-    : Int -> v -> IntMap v -> IntMap v
+let insert : [v : Type] -> Int -> v -> IntMap v -> IntMap v
     = @ k, x, t -> ins 0 k k x t ;
 ;
 
 # a branch with nothing in it is nothing, and one with a single leaf is that leaf
-let tidy v
-    : IntMap v -> IntMap v
+let tidy : [v : Type] -> IntMap v -> IntMap v
     = @ ? IntMap:IBranch (IntMap:IEmpty * IntMap:IEmpty)           -> IntMap:IEmpty
         ? IntMap:IBranch (IntMap:ILeaf (k * x) * IntMap:IEmpty)    -> IntMap:ILeaf (k * x)
         ? IntMap:IBranch (IntMap:IEmpty * IntMap:ILeaf (k * x))    -> IntMap:ILeaf (k * x)
@@ -92,8 +88,7 @@ let tidy v
     ;
 ;
 
-let del v
-    : Int -> Int -> IntMap v -> IntMap v
+let del : [v : Type] -> Int -> Int -> IntMap v -> IntMap v
     = @ ? _, _, IntMap:IEmpty            -> IntMap:IEmpty
         ? _, k, IntMap:ILeaf (k2 * y)    -> cond (eq k k2) IntMap:IEmpty (IntMap:ILeaf (k2 * y))
         ? key, k, IntMap:IBranch (l * r) ->
@@ -104,19 +99,16 @@ let del v
 ;
 
 export remove
-let remove v
-    : Int -> IntMap v -> IntMap v
+let remove : [v : Type] -> Int -> IntMap v -> IntMap v
     = @ k, t -> del k k t ;
 ;
 
 export to_list
-let to_list v
-    : IntMap v -> List (Int * v)
+let to_list : [v : Type] -> IntMap v -> List (Int * v)
     = @ t -> entries t [] ;
 ;
 
-let entries v
-    : IntMap v -> List (Int * v) -> List (Int * v)
+let entries : [v : Type] -> IntMap v -> List (Int * v) -> List (Int * v)
     = @ ? IntMap:IEmpty, acc            -> acc
         ? IntMap:ILeaf (k * x), acc     -> List:Cons ((k * x) * acc)
         ? IntMap:IBranch (l * r), acc   -> entries l (entries r acc)
@@ -124,19 +116,16 @@ let entries v
 ;
 
 export keys
-let keys v
-    : IntMap v -> List Int
+let keys : [v : Type] -> IntMap v -> List Int
     = @ t -> map fst (to_list t) ;
 ;
 
 export singleton
-let singleton v
-    : Int -> v -> IntMap v
+let singleton : [v : Type] -> Int -> v -> IntMap v
     = @ k, x -> insert k x IntMap:IEmpty ;
 ;
 
 export from_list
-let from_list v
-    : List (Int * v) -> IntMap v
+let from_list : [v : Type] -> List (Int * v) -> IntMap v
     = @ kvs -> foldl (@ t, p -> insert (fst p) (rst p) t ;) IntMap:IEmpty kvs ;
 ;
