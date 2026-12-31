@@ -48,6 +48,7 @@ Iota is well-suited for:
 - [Foreign Functions](#foreign-functions)
 - [Standard Library](#standard-library)
 - [Examples](#examples)
+- [FAQ](#faq)
 
 ## Building and running
 
@@ -1373,3 +1374,26 @@ so interactive programs can be tested with `printf 'jjq' | ./prog`.
 ## Examples
 
 Example programs are found in `examples/`.
+
+## FAQ
+
+1. What makes Iota different from other functional programming languages?
+      - It's worse.
+2. Why does Iota avoid value-level infix operators?
+      - I don't like them.
+3. Do I need to understand combinatory logic to use Iota?
+      - Maybe.
+4. How does Iota's dependent type system work?
+      - Only God knows at this point.
+5. What is the difference between implicit, erased, and linear arguments?
+      - They do different things.
+6. Can Iota interoperate with C libraries?
+      - If I didn't fuck up, yes.
+7. Can I use Iota for practical application and systems development?
+      - Absolutely terrible idea.
+8. Where can I find examples and learn more about the standard library?
+      - Are you blind? It's right there you idiot.
+9. Is it any good?
+      - No.
+
+These questions are answered to the best of my ability. Some answers may become outdated as Iota develops. Some may simply be wrong.
