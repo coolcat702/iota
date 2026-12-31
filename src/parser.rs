@@ -140,7 +140,7 @@ fn decode_escapes(s: &str) -> String {
 
 #[derive(Logos, Debug, PartialEq, Clone)]
 enum Token {
-	#[regex(r"[a-zA-Z][a-zA-Z0-9_\-./]*", |lex| lex.slice().to_string())]
+	#[regex(r"(?:\.\.?/)+[a-zA-Z][a-zA-Z0-9_\-./]*|[a-zA-Z][a-zA-Z0-9_\-./]*", |lex| lex.slice().to_string())]
 	Ident(String),
 
 	#[token("let")]

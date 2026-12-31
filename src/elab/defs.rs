@@ -2300,27 +2300,30 @@ impl Elab {
 				self.check_totality_of_created();
 				return;
 			}
-			if !progress {
-				// definitions that refer to each other: elaborate each cycle as a group
-				if self.try_groups(&next) {
-					pending = next
-						.into_iter()
-						.filter(|(m, it)| match &it.item {
-							TopLevel::Binding(b) => !self.globals.contains_key(&{
-								let saved = std::mem::replace(&mut self.module, m.clone());
-								let k = self.def_key(&b.name.item);
-								self.module = saved;
-								k
-							}),
-							_ => true,
-						})
-						.collect();
-					if pending.is_empty() {
-						self.check_totality_of_created();
-						return;
-					}
-					continue;
+			// definitions that refer to each other: elaborate each cycle as a group.
+			// Do this even when the pass made progress: waiting for a zero-progress
+			// pass can retry the same stuck cycles hundreds of times and keep every
+			// failed attempt's metavariables alive until memory runs out.
+			if !next.is_empty() && self.try_groups(&next) {
+				pending = next
+					.into_iter()
+					.filter(|(m, it)| match &it.item {
+						TopLevel::Binding(b) => !self.globals.contains_key(&{
+							let saved = std::mem::replace(&mut self.module, m.clone());
+							let k = self.def_key(&b.name.item);
+							self.module = saved;
+							k
+						}),
+						_ => true,
+					})
+					.collect();
+				if pending.is_empty() {
+					self.check_totality_of_created();
+					return;
 				}
+				continue;
+			}
+			if !progress {
 				self.errors.extend(errs);
 				self.check_totality_of_created();
 				return;
