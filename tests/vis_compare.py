@@ -1,6 +1,6 @@
-"""Compares compiler/check_files.iota (loading + explicit exports) with the Rust compiler.
+"""Compares compiler/tools/check_files.iota (loading + explicit exports) with the Rust compiler.
 
-    iota compiler/check_files.iota -o check_files
+    iota compiler/tools/check_files.iota -o check_files
     python3 -I tests/vis_compare.py ./iota ./check_files file.iota ...
 
 For each file the Rust compiler says whether the name visibility check passes (or the program

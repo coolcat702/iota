@@ -1,7 +1,7 @@
-"""Compares compiler/parser.iota with the Rust parser on real files.
+"""Compares compiler/src/parser/parser.iota with the Rust parser on real files.
 
     AST_DUMP_DIR=out cargo test ast_dump_repo      # the Rust ASTs, as JSON, one per .iota file
-    iota compiler/parse_dump.iota -o parse_dump    # the Iota parser as a program
+    iota compiler/tools/parse_dump.iota -o parse_dump    # the Iota parser as a program
     python3 -I tests/ast_compare.py out parse_dump
 
 Each JSON dump is turned into the S-expression text that `Ast:render_program` prints, and compared
