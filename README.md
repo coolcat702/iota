@@ -1,5 +1,9 @@
 # Iota
 
+<p align="center">
+  <img src="assets/greg.svg" alt="Greg, the Iota mascot, chilling" width="200" />
+</p>
+
 Iota is a dependently typed functional programming language designed to feel as close as possible to pure mathematics
 while remaining practical for everyday programming. It draws conceptual inspiration from Haskell, F#, dependent type theory,
 and combinatory logic, favoring a small, uniform core over syntactic complexity.
@@ -23,6 +27,13 @@ Iota is well-suited for:
 - Expressing mathematical relationships directly in types, including invariants enforced through indexed data types and proofs.
 - Building ordinary applications and systems software without sacrificing a strongly typed, functional programming model.
 - Experimenting with the relationship between type-level computation, program correctness, and compilation.
+
+Greg is Iota's mascot. He is a 49 year old unemployed man who mostly chills in the README, the docs,
+and the favicon, and occasionally checks that your terms normalize.
+
+<p align="center">
+  <img src="assets/greg.svg" alt="Greg, the Iota mascot, chilling" width="160" />
+</p>
 
 ## Contents
 
