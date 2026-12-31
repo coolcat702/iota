@@ -30,24 +30,36 @@ import std/search.iota
 
 # (col, row), row 0 at the top
 export Pt
-type Pt = Int * Int;
+let Pt : Type = Int * Int;
 
 export CwEnemy
-type CwEnemy =
-    EFollower Pt
-  + EPatroller (Int * (Int * Int))     # path num, path pos, dir +1/-1
-  + ETurret (Pt * (Int * (Int * Int))) # pos, facing 0-3, period, count
-  + ERunner Pt
-  + ELeaper (Pt * (Int * Pt));         # pos, count, target
+let CwEnemy : Type
+    = EFollower + EPatroller + ETurret + ERunner + ELeaper
+& EFollower : Pt -> CwEnemy
+& EPatroller : (Int * (Int * Int)) -> CwEnemy     # path num, path pos, dir +1/-1
+& ETurret : (Pt * (Int * (Int * Int))) -> CwEnemy # pos, facing 0-3, period, count
+& ERunner : Pt -> CwEnemy
+& ELeaper : (Pt * (Int * Pt)) -> CwEnemy          # pos, count, target
+;
 
-type CwStatus = Playing + Won + Dead String;
+let CwStatus : Type
+    = Playing + Won + Dead
+& Playing : CwStatus
+& Won : CwStatus
+& Dead : String -> CwStatus
+;
 
 export CwAction
-type CwAction = AWait + AMove Int + ADash Int;
+let CwAction : Type
+    = AWait + AMove + ADash
+& AWait : CwAction
+& AMove : Int -> CwAction
+& ADash : Int -> CwAction
+;
 
 # level definition
 export CwDef
-type CwDef =
+let CwDef : Type =
     String            # name
   * String            # hint
   * Int               # par
@@ -55,7 +67,7 @@ type CwDef =
   * List (Int * Int); # (period, count) for each turret in reading order
 
 export CwLevel
-type CwLevel =
+let CwLevel : Type =
     String               # name
   * String               # hint
   * List String          # map
@@ -66,7 +78,7 @@ type CwLevel =
   * Int;                 # par
 
 export CwState
-type CwState =
+let CwState : Type =
     Pt                   # player
   * List (Int * CwEnemy) # enemies
   * List (Pt * Int)      # bullets (pos, dir)
@@ -79,14 +91,14 @@ type CwState =
 # ======================================================================================
 
 export nth_or
-let nth_or a : a -> Int -> List a -> a
+let nth_or : [a : Type] -> a -> Int -> List a -> a
     = @ ? d, _, []                 -> d
         ? _, 0, List:Cons (x * _)  -> x
         ? d, i, List:Cons (_ * xs) -> nth_or d (pred i) xs;
 ;
 
 export first_of
-let first_of a : a -> List a -> a
+let first_of : [a : Type] -> a -> List a -> a
     = flip nth_or 0;
 
 # ======================================================================================
@@ -260,6 +272,7 @@ let gate_group
     = @ c -> cond (is_closed_gate c) (sub (ord c) 65) (sub (ord c) 49) ;
 ;
 
+export is_enemy_char
 let is_enemy_char
     : Char -> Bool
     = flip Search:contains ['F', 'R', 'L', 'P', 'n', 'e', 's', 'w']
@@ -1075,6 +1088,7 @@ let enemy_fields
 ;
 
 # The position as text; two states with the same text play out the same
+export state_key
 let state_key
     : CwState -> String
     = @ st ->

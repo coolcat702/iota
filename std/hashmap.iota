@@ -7,7 +7,7 @@ module HashMap |=
 #
 #     let m : HashMap String Int
 #         = HashMap:from_list [("a" * 1), ("b" * 2)]
-#     end
+#     ;
 #     HashMap:get "a" m              # Val 1
 #     HashMap:insert "c" 3 m         # a new map; `m` is unchanged
 #
@@ -18,119 +18,126 @@ module HashMap |=
 # is stored as a leaf as high up as possible, and entries whose hashes are identical share a
 # collision list.
 
-type HNode k v = Empty + Leaf (Int * (k * v)) + Collision (Int * List (k * v)) + Branch ((HNode k v * HNode k v) * (HNode k v * HNode k v))
+let HNode : (k : Type) -> (v : Type) -> Type
+    = Empty + Leaf + Collision + Branch
+& Empty : HNode k v
+& Leaf : (Int * (k * v)) -> HNode k v
+& Collision : (Int * List (k * v)) -> HNode k v
+& Branch : ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> HNode k v
 ;
 
 # the number of entries, and the trie
 export HashMap
-type HashMap k v = HM (Int * HNode k v)
+let HashMap : (k : Type) -> (v : Type) -> Type
+    = HM
+& HM : (Int * HNode k v) -> HashMap k v
 ;
 
 # ---- construction ----
 
 export empty
-let empty k v
-    : HashMap k v
+let empty
+    : [k : Type] -> [v : Type] -> HashMap k v
     = HashMap:HM (0 * HNode:Empty)
 ;
 
 export singleton
-let singleton (k : Hashable, Eqable) v
-    : k -> v -> HashMap k v
+let singleton
+    : [k : Hashable, Eqable] -> [v : Type] -> k -> v -> HashMap k v
     = @ key, value -> insert key value empty ;
 ;
 
 export from_list
-let from_list (k : Hashable, Eqable) v
-    : List (k * v) -> HashMap k v
+let from_list
+    : [k : Hashable, Eqable] -> [v : Type] -> List (k * v) -> HashMap k v
     = foldl (@ m, kv -> insert (fst kv) (rst kv) m ;) empty
 ;
 
 # like `from_list`, but `f new old` combines the values of repeated keys
 export from_list_with
-let from_list_with (k : Hashable, Eqable) v
-    : (v -> v -> v) -> List (k * v) -> HashMap k v
+let from_list_with
+    : [k : Hashable, Eqable] -> [v : Type] -> (v -> v -> v) -> List (k * v) -> HashMap k v
     = @ f -> foldl (@ m, kv -> insert_with f (fst kv) (rst kv) m ;) empty ;
 ;
 
 # ---- queries ----
 
 export size
-let size k v
-    : HashMap k v -> Int
+let size
+    : [k : Type] -> [v : Type] -> HashMap k v -> Int
     = @
         ? HashMap:HM (n * _) -> n
     ;
 ;
 
 export is_empty
-let is_empty k v
-    : HashMap k v -> Bool
+let is_empty
+    : [k : Type] -> [v : Type] -> HashMap k v -> Bool
     = @ m -> eq (size m) 0 ;
 ;
 
 export get
-let get (k : Hashable, Eqable) v
-    : k -> HashMap k v -> Maybe v
+let get
+    : [k : Hashable, Eqable] -> [v : Type] -> k -> HashMap k v -> Maybe v
     = @ key -> @
         ? HashMap:HM (_ * root) -> get_node 0 (hash key) key root
     ; ;
 ;
 
 export get_or
-let get_or (k : Hashable, Eqable) v
-    : v -> k -> HashMap k v -> v
+let get_or
+    : [k : Hashable, Eqable] -> [v : Type] -> v -> k -> HashMap k v -> v
     = @default, key, m -> or_else default (get key m) ;
 ;
 
 export member
-let member (k : Hashable, Eqable) v
-    : k -> HashMap k v -> Bool
+let member
+    : [k : Hashable, Eqable] -> [v : Type] -> k -> HashMap k v -> Bool
     = @ key, m -> neq (maybe_map (const unit) (get key m)) Maybe:Nil ;
 ;
 
 # ---- updates ----
 
 export insert
-let insert (k : Hashable, Eqable) v
-    : k -> v -> HashMap k v -> HashMap k v
+let insert
+    : [k : Hashable, Eqable] -> [v : Type] -> k -> v -> HashMap k v -> HashMap k v
     = @ key, value -> alter key < const < Maybe:Val value ;
 ;
 
 # `insert_with f key value m`: if the key is present its value becomes `f value old`
 export insert_with
-let insert_with (k : Hashable, Eqable) v
-    : (v -> v -> v) -> k -> v -> HashMap k v -> HashMap k v
+let insert_with
+    : [k : Hashable, Eqable] -> [v : Type] -> (v -> v -> v) -> k -> v -> HashMap k v -> HashMap k v
     = @ f, key, value ->
         alter key (Maybe:Val ~ (maybe_fold value < f value))
     ;
 ;
 
 export remove
-let remove (k : Hashable, Eqable) v
-    : k -> HashMap k v -> HashMap k v
+let remove
+    : [k : Hashable, Eqable] -> [v : Type] -> k -> HashMap k v -> HashMap k v
     = flip alter (const Maybe:Nil)
 ;
 
 # Applies `f` to the value under a key, if there is one.
 export adjust
-let adjust (k : Hashable, Eqable) v
-    : (v -> v) -> k -> HashMap k v -> HashMap k v
+let adjust
+    : [k : Hashable, Eqable] -> [v : Type] -> (v -> v) -> k -> HashMap k v -> HashMap k v
     = flip alter ~ maybe_map
 ;
 
 # The general update: `f` sees the current value (if any) and returns the new one; `Nil`
 # means "no entry". Insert, remove and adjust are all special cases.
 export alter
-let alter (k : Hashable, Eqable) v
-    : k -> (Maybe v -> Maybe v) -> HashMap k v -> HashMap k v
+let alter
+    : [k : Hashable, Eqable] -> [v : Type] -> k -> (Maybe v -> Maybe v) -> HashMap k v -> HashMap k v
     = @ key, f -> @
         ? HashMap:HM (n * root) -> rebuild_map n (alter_node 0 (hash key) key f root)
     ; ;
 ;
 
-let rebuild_map k v
-    : Int -> (HNode k v * Int) -> HashMap k v
+let rebuild_map
+    : [k : Type] -> [v : Type] -> Int -> (HNode k v * Int) -> HashMap k v
     = @ n -> @
         ? (root * delta) -> HashMap:HM (add n delta * root)
     ; ;
@@ -140,34 +147,34 @@ let rebuild_map k v
 
 # `fold f acc m` calls `f acc key value` for every entry.
 export fold
-let fold k v b
-    : (b -> k -> v -> b) -> b -> HashMap k v -> b
+let fold
+    : [k : Type] -> [v : Type] -> [b : Type] -> (b -> k -> v -> b) -> b -> HashMap k v -> b
     = @ f, acc -> @
         ? HashMap:HM (_ * root) -> fold_node f acc root
     ; ;
 ;
 
 export to_list
-let to_list k v
-    : HashMap k v -> List (k * v)
+let to_list
+    : [k : Type] -> [v : Type] -> HashMap k v -> List (k * v)
     = @ m -> reverse (fold (@ acc, key, value -> List:Cons ((key * value) * acc) ;) [] m) ;
 ;
 
 export keys
-let keys k v
-    : HashMap k v -> List k
+let keys
+    : [k : Type] -> [v : Type] -> HashMap k v -> List k
     = @ m -> map fst (to_list m) ;
 ;
 
 export values
-let values k v
-    : HashMap k v -> List v
+let values
+    : [k : Type] -> [v : Type] -> HashMap k v -> List v
     = @ m -> map rst (to_list m) ;
 ;
 
 export map_values
-let map_values k v w
-    : (v -> w) -> HashMap k v -> HashMap k w
+let map_values
+    : [k : Type] -> [v : Type] -> [w : Type] -> (v -> w) -> HashMap k v -> HashMap k w
     = @ f -> @
         ? HashMap:HM (n * root) -> HashMap:HM (n * map_node f root)
     ; ;
@@ -175,22 +182,22 @@ let map_values k v w
 
 # Keeps the entries for which `p key value` holds.
 export filter
-let filter (k : Hashable, Eqable) v
-    : (k -> v -> Bool) -> HashMap k v -> HashMap k v
+let filter
+    : [k : Hashable, Eqable] -> [v : Type] -> (k -> v -> Bool) -> HashMap k v -> HashMap k v
     = @ p, m -> fold (@ acc, key, value -> cond (p key value) (insert key value acc) acc ;) empty m ;
 ;
 
 # Every entry of both maps; on a shared key the right-hand map's value wins.
 export union
-let union (k : Hashable, Eqable) v
-    : HashMap k v -> HashMap k v -> HashMap k v
+let union
+    : [k : Hashable, Eqable] -> [v : Type] -> HashMap k v -> HashMap k v -> HashMap k v
     = union_with (flip const)
 ;
 
 # `union_with f a b`: on a shared key the value is `f (a's value) (b's value)`.
 export union_with
-let union_with (k : Hashable, Eqable) v
-    : (v -> v -> v) -> HashMap k v -> HashMap k v -> HashMap k v
+let union_with
+    : [k : Hashable, Eqable] -> [v : Type] -> (v -> v -> v) -> HashMap k v -> HashMap k v -> HashMap k v
     = @ f, a, b ->
         fold (@ acc, key, value -> insert_with (flip f) key value acc ;) a b
       ;
@@ -198,16 +205,16 @@ let union_with (k : Hashable, Eqable) v
 
 # ---- the trie ----
 
-let maybe_map a b
-    : (a -> b) -> Maybe a -> Maybe b
+let maybe_map
+    : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b
     = @ f -> @
         ? Maybe:Nil   -> Maybe:Nil
         ? Maybe:Val x -> Maybe:Val (f x)
     ; ;
 ;
 
-let maybe_fold a b
-    : b -> (a -> b) -> Maybe a -> b
+let maybe_fold
+    : [a : Type] -> [b : Type] -> b -> (a -> b) -> Maybe a -> b
     = @
         ? d, _, Maybe:Nil   -> d
         ? _, f, Maybe:Val x -> f x
@@ -222,8 +229,8 @@ let slot
 ;
 
 export child
-let child k v
-    : Int -> ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> HNode k v
+let child
+    : [k : Type] -> [v : Type] -> Int -> ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> HNode k v
     = @
         ? 0, ((a * _) * _) -> a
         ? 1, ((_ * b) * _) -> b
@@ -233,8 +240,8 @@ let child k v
 ;
 
 export set_child
-let set_child k v
-    : Int -> HNode k v -> ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> ((HNode k v * HNode k v) * (HNode k v * HNode k v))
+let set_child
+    : [k : Type] -> [v : Type] -> Int -> HNode k v -> ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> ((HNode k v * HNode k v) * (HNode k v * HNode k v))
     = @
         ? 0, n, ((_ * b) * cd) -> ((n * b) * cd)
         ? 1, n, ((a * _) * cd) -> ((a * n) * cd)
@@ -244,16 +251,16 @@ let set_child k v
 ;
 
 export children
-let children k v
-    : ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> List (HNode k v)
+let children
+    : [k : Type] -> [v : Type] -> ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> List (HNode k v)
     = @
         ? ((a * b) * (c * d)) -> [a, b, c, d]
     ;
 ;
 
 export is_empty_node
-let is_empty_node k v
-    : HNode k v -> Bool
+let is_empty_node
+    : [k : Type] -> [v : Type] -> HNode k v -> Bool
     = @
         ? HNode:Empty -> Bool:True
         ? _           -> Bool:False
@@ -261,8 +268,8 @@ let is_empty_node k v
 ;
 
 export is_branch
-let is_branch k v
-    : HNode k v -> Bool
+let is_branch
+    : [k : Type] -> [v : Type] -> HNode k v -> Bool
     = @
         ? HNode:Branch _ -> Bool:True
         ? _              -> Bool:False
@@ -270,8 +277,8 @@ let is_branch k v
 ;
 
 export node_hash
-let node_hash k v
-    : HNode k v -> Int
+let node_hash
+    : [k : Type] -> [v : Type] -> HNode k v -> Int
     = @
         ? HNode:Leaf (h * _)      -> h
         ? HNode:Collision (h * _) -> h
@@ -282,16 +289,16 @@ let node_hash k v
 # A branch left with a single leaf (or collision list) is replaced by it, so the trie never
 # keeps a chain of one-child branches after removals.
 export normalize
-let normalize k v
-    : HNode k v -> HNode k v
+let normalize
+    : [k : Type] -> [v : Type] -> HNode k v -> HNode k v
     = @
         ? HNode:Branch q -> collapse (Prelude:filter (not ~ is_empty_node) (children q)) (HNode:Branch q)
         ? n              -> n
     ;
 ;
 
-let collapse k v
-    : List (HNode k v) -> HNode k v -> HNode k v
+let collapse
+    : [k : Type] -> [v : Type] -> List (HNode k v) -> HNode k v -> HNode k v
     = @
         ? [], _                  -> HNode:Empty
         ? List:Cons (x * []), b  -> cond (is_branch x) b x
@@ -301,14 +308,14 @@ let collapse k v
 
 # a branch at depth d holding only `n` (whose hash is `h`)
 export lone_branch
-let lone_branch k v
-    : Int -> Int -> HNode k v -> HNode k v
+let lone_branch
+    : [k : Type] -> [v : Type] -> Int -> Int -> HNode k v -> HNode k v
     = @ d, h, n -> HNode:Branch (set_child (slot h d) n ((HNode:Empty * HNode:Empty) * (HNode:Empty * HNode:Empty))) ;
 ;
 
 export get_node
-let get_node (k : Eqable) v
-    : Int -> Int -> k -> HNode k v -> Maybe v
+let get_node
+    : [k : Eqable] -> [v : Type] -> Int -> Int -> k -> HNode k v -> Maybe v
     = @
         ? _, _, _, HNode:Empty -> Maybe:Nil
         ? _, h, key, HNode:Leaf (lh * (lk * lv)) ->
@@ -321,8 +328,8 @@ let get_node (k : Eqable) v
     ;
 ;
 
-let assoc_get (k : Eqable) v
-    : k -> List (k * v) -> Maybe v
+let assoc_get
+    : [k : Eqable] -> [v : Type] -> k -> List (k * v) -> Maybe v
     = @
         ? _, []                         -> Maybe:Nil
         ? key, List:Cons ((k2 * v2) * rest) -> cond (eq key k2) (Maybe:Val v2) (assoc_get key rest)
@@ -331,8 +338,8 @@ let assoc_get (k : Eqable) v
 
 # The one update routine. Returns the new node and how the entry count changed.
 export alter_node
-let alter_node (k : Eqable) v
-    : Int -> Int -> k -> (Maybe v -> Maybe v) -> HNode k v -> (HNode k v * Int)
+let alter_node
+    : [k : Eqable] -> [v : Type] -> Int -> Int -> k -> (Maybe v -> Maybe v) -> HNode k v -> (HNode k v * Int)
     = @
         ? _, h, key, f, HNode:Empty ->
             alter_absent h key (f Maybe:Nil) HNode:Empty
@@ -355,8 +362,8 @@ let alter_node (k : Eqable) v
 
 # an entry with a new key where there is none yet: add it if `f` produced a value
 export alter_absent
-let alter_absent k v
-    : Int -> k -> Maybe v -> HNode k v -> (HNode k v * Int)
+let alter_absent
+    : [k : Type] -> [v : Type] -> Int -> k -> Maybe v -> HNode k v -> (HNode k v * Int)
     = @
         ? h, key, Maybe:Val value, _ -> (HNode:Leaf (h * (key * value)) * 1)
         ? _, _, Maybe:Nil, n         -> (n * 0)
@@ -366,8 +373,8 @@ let alter_absent k v
 # the key's hash differs from the node's: push the node down a level (into a branch) and
 # update there
 export alter_split
-let alter_split (k : Eqable) v
-    : Int -> Int -> k -> (Maybe v -> Maybe v) -> HNode k v -> Int -> (HNode k v * Int)
+let alter_split
+    : [k : Eqable] -> [v : Type] -> Int -> Int -> k -> (Maybe v -> Maybe v) -> HNode k v -> Int -> (HNode k v * Int)
     = @ d, h, key, f, existing, eh ->
         alter_node d h key f (lone_branch d eh existing)
     ;
@@ -375,22 +382,22 @@ let alter_split (k : Eqable) v
 
 # update inside a list of entries that all share one hash
 export alter_collision
-let alter_collision (k : Eqable) v
-    : Int -> k -> (Maybe v -> Maybe v) -> List (k * v) -> (HNode k v * Int)
+let alter_collision
+    : [k : Eqable] -> [v : Type] -> Int -> k -> (Maybe v -> Maybe v) -> List (k * v) -> (HNode k v * Int)
     = @ h, key, f, entries ->
         collision_result h < alter_entries key (f < assoc_get key entries) entries < assoc_has key entries
     ;
 ;
 
-let assoc_has (k : Eqable) v
-    : k -> List (k * v) -> Bool
+let assoc_has
+    : [k : Eqable] -> [v : Type] -> k -> List (k * v) -> Bool
     = @ key, entries -> neq (maybe_map (const unit) (assoc_get key entries)) Maybe:Nil ;
 ;
 
 # (the new entries, change in count): replaces, adds, or removes `key` as `result` says
 export alter_entries
-let alter_entries (k : Eqable) v
-    : k -> Maybe v -> List (k * v) -> Bool -> (List (k * v) * Int)
+let alter_entries
+    : [k : Eqable] -> [v : Type] -> k -> Maybe v -> List (k * v) -> Bool -> (List (k * v) * Int)
     = @
         ? key, Maybe:Val value, entries, present ->
             cond present
@@ -406,8 +413,8 @@ let alter_entries (k : Eqable) v
 ;
 
 export collision_result
-let collision_result k v
-    : Int -> (List (k * v) * Int) -> (HNode k v * Int)
+let collision_result
+    : [k : Type] -> [v : Type] -> Int -> (List (k * v) * Int) -> (HNode k v * Int)
     = @ h -> @
         ? ([] * delta)                      -> (HNode:Empty * delta)
         ? (List:Cons ((ek * ev) * []) * delta) -> (HNode:Leaf (h * (ek * ev)) * delta)
@@ -416,16 +423,16 @@ let collision_result k v
 ;
 
 export rebuild_branch
-let rebuild_branch k v
-    : Int -> ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> (HNode k v * Int) -> (HNode k v * Int)
+let rebuild_branch
+    : [k : Type] -> [v : Type] -> Int -> ((HNode k v * HNode k v) * (HNode k v * HNode k v)) -> (HNode k v * Int) -> (HNode k v * Int)
     = @ s, q -> @
         ? (n * delta) -> (normalize (HNode:Branch < set_child s n q) * delta)
     ; ;
 ;
 
 export fold_node
-let fold_node k v b
-    : (b -> k -> v -> b) -> b -> HNode k v -> b
+let fold_node
+    : [k : Type] -> [v : Type] -> [b : Type] -> (b -> k -> v -> b) -> b -> HNode k v -> b
     = @
         ? _, acc, HNode:Empty -> acc
         ? f, acc, HNode:Leaf (_ * (key * value)) -> f acc key value
@@ -437,8 +444,8 @@ let fold_node k v b
 ;
 
 export map_node
-let map_node k v w
-    : (v -> w) -> HNode k v -> HNode k w
+let map_node
+    : [k : Type] -> [v : Type] -> [w : Type] -> (v -> w) -> HNode k v -> HNode k w
     = @
         ? _, HNode:Empty -> HNode:Empty
         ? f, HNode:Leaf (h * (key * value)) -> HNode:Leaf (h * (key * f value))
@@ -451,15 +458,15 @@ let map_node k v w
 
 # ---- show ----
 instance Showable (HashMap k v) |=
-    let show (k : Showable) (v : Showable)
-        : HashMap k v -> String
+    let show
+        : [k : Showable] -> [v : Showable] -> HashMap k v -> String
         = @ m -> concat "{" (concat (HashMap:show_entries < HashMap:to_list m) "}") ;
     ;
 ;
 
 export show_entries
-let show_entries (k : Showable) (v : Showable)
-    : List (k * v) -> String
+let show_entries
+    : [k : Showable] -> [v : Showable] -> List (k * v) -> String
     = @
         ? []                               -> []
         ? List:Cons ((key * value) * [])   -> concat (show key) (concat ": " (show value))

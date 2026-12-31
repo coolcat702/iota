@@ -4,48 +4,48 @@ module FFI |=
 #
 #     import std/ffi.iota
 #
-# To Iota these are plain aliases: an `Int8` is an `Int` and a `Float32` is a `Float`. In a
+# To Iota these are plain aliases: an `FFI:Int8` is an `Int` and a `FFI:Float32` is a `Float`. In a
 # foreign declaration the name picks the C type. Values are cut to that width on the way to C,
 # and results are sign- or zero-extended on the way back.
 
 export Int8
-type Int8 = Int;
+let Int8 : Type = Int;
 
 export UInt8
-type UInt8 = Int;
+let UInt8 : Type = Int;
 
 export Int16
-type Int16 = Int;
+let Int16 : Type = Int;
 
 export UInt16
-type UInt16 = Int;
+let UInt16 : Type = Int;
 
 export Int32
-type Int32 = Int;
+let Int32 : Type = Int;
 
 # the same 32 bits as `Int`: values of 2^31 and above show as negative
 export UInt32
-type UInt32 = Int;
+let UInt32 : Type = Int;
 
 # Iota has no 64-bit integer, so these are the two halves: `high * low`
 export Int64
-type Int64 = Int * Int;
+let Int64 : Type = Int * Int;
 
 export UInt64
-type UInt64 = Int * Int;
+let UInt64 : Type = Int * Int;
 
 export Float32
-type Float32 = Float;
+let Float32 : Type = Float;
 
 export Float64
-type Float64 = Float;
+let Float64 : Type = Float;
 
 # ---- pointers ------------------------------------------------------------
 #
 # A `Ptr a` is the address of a C `a`; the two `Int`s are its high and low halves. The
 # parameter keeps handles of different kinds apart:
 #
-#     extern type File;
+#     let File : Type = _;
 #     extern "c" "fopen"
 #     let fopen : String -> String -> IO (Ptr File) = _;
 #
@@ -59,47 +59,50 @@ type Float64 = Float;
 # "iota" means the compiler does it itself, with the size and layout C would use:
 #
 #     extern "iota" "alloc"
-#     let alloc_int : Int -> IO (Ptr Int32) = _;      # zeroed, this many elements
+#     let alloc_int : Int -> IO (Ptr FFI:Int32) = _;      # zeroed, this many elements
 #     extern "iota" "load"
-#     let load_int : Ptr Int32 -> IO Int32 = _;
+#     let load_int : Ptr FFI:Int32 -> IO FFI:Int32 = _;
 #     extern "iota" "store"
-#     let store_int : Ptr Int32 -> Int32 -> IO Unit = _;
+#     let store_int : Ptr FFI:Int32 -> FFI:Int32 -> IO Unit = _;
 #     extern "iota" "offset"
-#     let at_int : Ptr Int32 -> Int -> IO (Ptr Int32) = _;    # counted in elements
+#     let at_int : Ptr FFI:Int32 -> Int -> IO (Ptr FFI:Int32) = _;    # counted in elements
 
 export Ptr
-type Ptr a = Address (Int * Int);
+let Ptr : (a : Type) -> Type
+    = Address
+& Address : (Int * Int) -> Ptr a
+;
 
 export null
-let null a
-    : Ptr a
+let null
+    : [a : Type] -> Ptr a
     = Ptr:Address (0 * 0)
 ;
 
 export is_null
-let is_null a
-    : Ptr a -> Bool
+let is_null
+    : [a : Type] -> Ptr a -> Bool
     = @ ? Ptr:Address (hi * lo) -> and (eq hi 0) (eq lo 0);
 ;
 
 # do these two point to the same address?
 export same
-let same a
-    : Ptr a -> Ptr a -> Bool
+let same
+    : [a : Type] -> Ptr a -> Ptr a -> Bool
     = @ ? Ptr:Address (h * l), Ptr:Address (i * m) -> and (eq h i) (eq l m);
 ;
 
 # for C functions that answer NULL when they fail
 export to_maybe
-let to_maybe a
-    : Ptr a -> Maybe (Ptr a)
+let to_maybe
+    : [a : Type] -> Ptr a -> Maybe (Ptr a)
     = @ p -> cond (is_null p) Maybe:Nil (Maybe:Val p) ;
 ;
 
 # C's `free`, for memory from `alloc`, `to_cstring` or `malloc`
 export free
 extern "c" "free"
-let free a : Ptr a -> IO Unit = _;
+let free : [a : Type] -> Ptr a -> IO Unit = _;
 
 # a copy of the string that stays until `free`d, for C functions that keep the pointer
 export to_cstring
@@ -114,16 +117,16 @@ let from_cstring : Ptr Int8 -> IO String = _;
 # `bracket acquire release body`: release what was acquired once the body has run. A program
 # that stops inside the body does not release it.
 export bracket
-let bracket r a b
-    : IO r -> (r -> IO a) -> (r -> IO b) -> IO b
+let bracket
+    : [r : Type] -> [a : Type] -> [b : Type] -> IO r -> (r -> IO a) -> (r -> IO b) -> IO b
     = @ acquire, release, body ->
         bind (@ x -> bind (@ y -> then (return y) (release x) ;) (body x) ;) acquire ;
 ;
 
 # `bracket` for something that `free` releases
 export using
-let using a b
-    : IO (Ptr a) -> (Ptr a -> IO b) -> IO b
+let using
+    : [a : Type] -> [b : Type] -> IO (Ptr a) -> (Ptr a -> IO b) -> IO b
     = @ acquire, body -> bracket acquire free body ;
 ;
 
@@ -135,38 +138,41 @@ let using a b
 #
 # A function pointer to a C function is declared as a value, like a global:
 #
-#     extern "c" "abs" let abs_ptr : FunPtr (Int32 -> IO Int32) = _;
+#     extern "c" "abs" let abs_ptr : FunPtr (FFI:Int32 -> IO FFI:Int32) = _;
 #
 # and called through the operation `call`, declared at the type you need:
 #
 #     extern "iota" "call"
-#     let call_int : FunPtr (Int32 -> IO Int32) -> Int32 -> IO Int32 = _;
+#     let call_int : FunPtr (FFI:Int32 -> IO FFI:Int32) -> FFI:Int32 -> IO FFI:Int32 = _;
 #
 # `callback` turns an Iota function into a C function pointer, for C code that wants to call
 # back:
 #
 #     extern "iota" "callback"
-#     let compare_cb : (Ptr Int32 -> Ptr Int32 -> IO Int32) -> IO (FunPtr (Ptr Int32 -> Ptr Int32 -> IO Int32)) = _;
+#     let compare_cb : (Ptr FFI:Int32 -> Ptr FFI:Int32 -> IO FFI:Int32) -> IO (FunPtr (Ptr FFI:Int32 -> Ptr FFI:Int32 -> IO FFI:Int32)) = _;
 #
 # The function is kept until it is `release`d, which any callback pointer can be. Each
 # `callback` declaration has room for 32 callbacks alive at once. A callback takes integers,
-# floats, enums, pointers, function pointers and structs (not a `String`: take a `Ptr Int8`
+# floats, enums, pointers, function pointers and structs (not a `String`: take a `Ptr FFI:Int8`
 # and use `from_cstring`) and returns `Unit`, an integer of at most 32 bits, a float or an
 # enum. It must be called on the thread that runs the program, and an Iota program that stops
 # inside a callback stops the whole program.
 
 export FunPtr
-type FunPtr a = Entry (Int * Int);
+let FunPtr : (a : Type) -> Type
+    = Entry
+& Entry : (Int * Int) -> FunPtr a
+;
 
 export null_fun
-let null_fun a
-    : FunPtr a
+let null_fun
+    : [a : Type] -> FunPtr a
     = FunPtr:Entry (0 * 0)
 ;
 
 export is_null_fun
-let is_null_fun a
-    : FunPtr a -> Bool
+let is_null_fun
+    : [a : Type] -> FunPtr a -> Bool
     = @ ? FunPtr:Entry (hi * lo) -> and (eq hi 0) (eq lo 0);
 ;
 
@@ -174,11 +180,11 @@ let is_null_fun a
 # must not call the pointer afterwards.
 export release
 extern "iota" "release"
-let release a : FunPtr a -> IO Unit = _;
+let release : [a : Type] -> FunPtr a -> IO Unit = _;
 
 # `with_callback make f body`: make a callback for the duration of the body
 export with_callback
-let with_callback a b
-    : IO (FunPtr a) -> (FunPtr a -> IO b) -> IO b
+let with_callback
+    : [a : Type] -> [b : Type] -> IO (FunPtr a) -> (FunPtr a -> IO b) -> IO b
     = @ make, body -> bracket make release body ;
 ;

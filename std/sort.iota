@@ -10,34 +10,34 @@ module Sort |=
 
 # Ascending order.
 export sort
-let sort (a : Orderable)
-    : List a -> List a
+let sort
+    : [a : Orderable] -> List a -> List a
     = sort_by lse
 ;
 
 export sort_desc
-let sort_desc (a : Orderable)
-    : List a -> List a
+let sort_desc
+    : [a : Orderable] -> List a -> List a
     = sort_by gre
 ;
 
 # `sort_by le xs`: `le x y` says whether x may come before y. It must be a total preorder
 # (like `lse`); for stability use "less than or equal", not "less than".
 export sort_by
-let sort_by a
-    : (a -> a -> Bool) -> List a -> List a
+let sort_by
+    : [a : Type] -> (a -> a -> Bool) -> List a -> List a
     = @ le, xs -> sort_n le (len xs) xs ;
 ;
 
 # Sorts by a key computed from each element.
 export sort_on
-let sort_on a (k : Orderable)
-    : (a -> k) -> List a -> List a
+let sort_on
+    : [a : Type] -> [k : Orderable] -> (a -> k) -> List a -> List a
     = sort_by ~ over lse
 ;
 
-let sort_n a
-    : (a -> a -> Bool) -> Int -> List a -> List a
+let sort_n
+    : [a : Type] -> (a -> a -> Bool) -> Int -> List a -> List a
     = @ le, n, xs ->
         cond (lse n 1) (take n xs)
           < merge_by le
@@ -48,8 +48,8 @@ let sort_n a
 
 # Merges two lists that are already sorted by `le`.
 export merge_by
-let merge_by a
-    : (a -> a -> Bool) -> List a -> List a -> List a
+let merge_by
+    : [a : Type] -> (a -> a -> Bool) -> List a -> List a -> List a
     = @
         ? _, [], ys -> ys
         ? _, xs, [] -> xs
@@ -62,14 +62,14 @@ let merge_by a
 ;
 
 export merge
-let merge (a : Orderable)
-    : List a -> List a -> List a
+let merge
+    : [a : Orderable] -> List a -> List a -> List a
     = merge_by lse
 ;
 
 export is_sorted
-let is_sorted (a : Orderable)
-    : List a -> Bool
+let is_sorted
+    : [a : Orderable] -> List a -> Bool
     = @
         ? []                              -> Bool:True
         ? List:Cons (_ * [])              -> Bool:True
@@ -79,8 +79,8 @@ let is_sorted (a : Orderable)
 
 # Removes adjacent duplicates (so it removes all duplicates of a sorted list).
 export dedup
-let dedup (a : Eqable)
-    : List a -> List a
+let dedup
+    : [a : Eqable] -> List a -> List a
     = @
         ? []                                 -> []
         ? List:Cons (x * [])                 -> [x]
@@ -94,14 +94,14 @@ let dedup (a : Eqable)
 
 # Sorted, without duplicates.
 export sort_unique
-let sort_unique (a : Orderable, Eqable)
-    : List a -> List a
+let sort_unique
+    : [a : Orderable, Eqable] -> List a -> List a
     = dedup ~ sort
 ;
 
 export counts
-let counts (a : Eqable)
-    : List a -> List (a * Int)
+let counts
+    : [a : Eqable] -> List a -> List (a * Int)
     = @ ? [] -> []
         ? List:Cons (x * rest) ->
             List:Cons ((x * add 1 (len (filter (eq x) rest)))

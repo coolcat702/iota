@@ -7,7 +7,7 @@ module Time |=
 # Times are `Float` seconds, which is exact to the microsecond for dates well past 2100 (an
 # `Int` would overflow in 2038).
 #
-#     bind (fn t -> println (Time:format "%Y-%m-%d %H:%M:%S" (Time:from_unix t)) end) Time:now
+#     bind (@ t -> println (Time:format "%Y-%m-%d %H:%M:%S" (Time:from_unix t)) ;) Time:now
 
 import std/str.iota
 
@@ -63,8 +63,8 @@ let sleep
 
 # Runs an action and also returns how many seconds it took.
 export measure
-let measure a
-    : IO a -> IO (a * Float)
+let measure
+    : [a : Type] -> IO a -> IO (a * Float)
     = @ action -> monotonic >
         bind < @ t0 -> action >
             bind < @ result -> monotonic >
@@ -78,7 +78,7 @@ let measure a
 
 # year, month (1-12), day (1-31), hour, minute, second
 export DateTime
-type DateTime = Int * (Int * (Int * (Int * (Int * Int))))
+let DateTime : Type = Int * (Int * (Int * (Int * (Int * Int))))
 ;
 
 let make

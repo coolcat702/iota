@@ -10,6 +10,6 @@ let main : IO Unit
     = @s -> cond (even (parse_or_zero s)) "Even" "Odd";
 & even : Int -> Bool
     = eq 0 ~ flip mod 2
-& parse_or_zero (a : Parseable, Zero) : String -> a
+& parse_or_zero : [a : Parseable, Zero] -> String -> a
     = or_else zero ~ parse
 ;

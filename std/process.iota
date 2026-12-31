@@ -4,7 +4,7 @@ module Process |=
 #
 #     import std/process.iota
 #
-#     bind (fn r -> ... end) (Process:run "git" ["rev-parse", "HEAD"])
+#     bind (@ r -> ... ;) (Process:run "git" ["rev-parse", "HEAD"])
 #
 # The program is looked up on $PATH. Arguments are passed as they are: there is no shell
 # involved (so no quoting problems) unless you ask for one with `shell`.
@@ -19,7 +19,7 @@ let prim_run
 # What a finished program left behind: (exit code, standard output, standard error).
 # A program killed by a signal reports 128 plus the signal number.
 export Output
-type Output = Int * (String * String)
+let Output : Type = Int * (String * String)
 ;
 
 export exit_code
@@ -109,8 +109,8 @@ let spec
     = @ program, args -> foldr (@ a, acc -> append a < List:Cons ('\0' * acc) ;) [] (List:Cons (program * args)) ;
 ;
 
-let either_flat a b e
-    : (a -> Either e b) -> Either e a -> Either e b
+let either_flat
+    : [a : Type] -> [b : Type] -> [e : Type] -> (a -> Either e b) -> Either e a -> Either e b
     = @ f -> @
         ? Either:Left x  -> Either:Left x
         ? Either:Right v -> f v

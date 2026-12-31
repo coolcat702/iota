@@ -7,11 +7,11 @@ module Term |=
 #
 #     # echo keys until q is pressed (or the input closes: `Eof` repeats forever)
 #     let loop : IO Unit
-#         = bind (fn k -> cond (or (eq k (Key:Ch 'q')) (eq k Key:Eof)) (return unit)
-#                              (println (show k) > then loop) end)
+#         = bind (@ k -> cond (or (eq k (Key:Ch 'q')) (eq k Key:Eof)) (return unit)
+#                              (println (show k) > then loop) ;)
 #               Term:read_key
-#     end
-#     let main : IO Unit = Term:with_raw_mode loop end
+#     ;
+#     let main : IO Unit = Term:with_raw_mode loop
 #
 # In raw mode nothing is echoed, input is delivered key by key, and Ctrl-C arrives as the key
 # `Ctrl 'c'` instead of stopping the program: handle it, or you cannot quit. The terminal is
@@ -109,8 +109,8 @@ let set_raw
 
 # Runs an action with raw mode on, then restores the terminal.
 export with_raw_mode
-let with_raw_mode a
-    : IO a -> IO a
+let with_raw_mode
+    : [a : Type] -> IO a -> IO a
     = @ action ->
         set_raw Bool:True
       > bind < @ on -> action
@@ -122,7 +122,28 @@ let with_raw_mode a
 # ---- keys ----
 
 export Key
-type Key = Ch Char + Ctrl Char + FKey Int + Enter + Tab + Backspace + Escape + ArrowUp + ArrowDown + ArrowLeft + ArrowRight + Home + End + Insert + Delete + PageUp + PageDown + Resize + Timeout + Eof
+let Key : Type
+    = Ch + Ctrl + FKey + Enter + Tab + Backspace + Escape + ArrowUp + ArrowDown + ArrowLeft + ArrowRight + Home + End + Insert + Delete + PageUp + PageDown + Resize + Timeout + Eof
+& Ch : Char -> Key
+& Ctrl : Char -> Key
+& FKey : Int -> Key
+& Enter : Key
+& Tab : Key
+& Backspace : Key
+& Escape : Key
+& ArrowUp : Key
+& ArrowDown : Key
+& ArrowLeft : Key
+& ArrowRight : Key
+& Home : Key
+& End : Key
+& Insert : Key
+& Delete : Key
+& PageUp : Key
+& PageDown : Key
+& Resize : Key
+& Timeout : Key
+& Eof : Key
 ;
 
 # `Ch c` is a typed character (including non-ASCII ones); `Ctrl c` is Ctrl held with a

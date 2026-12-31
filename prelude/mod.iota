@@ -25,10 +25,14 @@ module Prelude |=
 # ============================================================
 
 export List
-let List a : Type = Nil + Cons (a * List a);
+let List : (a : Type) -> Type
+    = Nil + Cons
+& Nil : List a
+& Cons : (a * List a) -> List a
+;
 
 export cons
-let cons a : a -> List a -> List a
+let cons : [a : Type] -> a -> List a -> List a
     = @a, l -> List:Cons (a * l);
 ;
 
@@ -36,16 +40,32 @@ export String
 let String : Type = List Char;
 
 export Maybe
-let Maybe a : Type = Val a + Nil;
+let Maybe : (a : Type) -> Type
+    = Val + Nil
+& Val : a -> Maybe a
+& Nil : Maybe a
+;
 
 export Either
-let Either a b : Type = Left a + Right b;
+let Either : (a : Type) -> (b : Type) -> Type
+    = Left + Right
+& Left : a -> Either a b
+& Right : b -> Either a b
+;
 
 export Bool
-let Bool : Type = False + True;
+let Bool : Type
+    = False + True
+& False : Bool
+& True : Bool
+;
 
 export Nat
-let Nat : Type = Zero + Succ Nat;
+let Nat : Type
+    = Zero + Succ
+& Zero : Nat
+& Succ : Nat -> Nat
+;
 
 # ============================================================
 
@@ -65,72 +85,72 @@ let mod : Int -> Int -> Int
 # ============================================================
 
 export I
-let I a : a -> a
+let I : [a : Type] -> a -> a
     = @x -> x;
 ;
 
 export id
-let id a : a -> a
+let id : [a : Type] -> a -> a
     = I
 ;
 
 export K
-let K a b : a -> b -> a
+let K : [a : Type] -> [b : Type] -> a -> b -> a
     = @x, y -> x;
 ;
 
 export const
-let const a b : a -> b -> a
+let const : [a : Type] -> [b : Type] -> a -> b -> a
     = K
 ;
 
 export S
-let S a b c : (a -> b -> c) -> (a -> b) -> a -> c
+let S : [a : Type] -> [b : Type] -> [c : Type] -> (a -> b -> c) -> (a -> b) -> a -> c
     = @f, g, x -> f x (g x);
 ;
 
 export ap
-let ap a b c : (a -> b -> c) -> (a -> b) -> a -> c
+let ap : [a : Type] -> [b : Type] -> [c : Type] -> (a -> b -> c) -> (a -> b) -> a -> c
     = S
 ;
 
 export C
-let C a b c : (a -> b -> c) -> b -> a -> c
+let C : [a : Type] -> [b : Type] -> [c : Type] -> (a -> b -> c) -> b -> a -> c
     = @f, x, y -> f y x;
 ;
 
 export flip
-let flip a b c : (a -> b -> c) -> b -> a -> c
+let flip : [a : Type] -> [b : Type] -> [c : Type] -> (a -> b -> c) -> b -> a -> c
     = C
 ;
 
 export Phi
-let Phi a b c d : (b -> c -> d) -> (a -> b) -> (a -> c) -> a -> d
+let Phi : [a : Type] -> [b : Type] -> [c : Type] -> [d : Type] -> (b -> c -> d) -> (a -> b) -> (a -> c) -> a -> d
     = @f, g, h, x -> f (g x) (h x);
 ;
 
 export fork
-let fork a b c d : (b -> c -> d) -> (a -> b) -> (a -> c) -> a -> d
+let fork : [a : Type] -> [b : Type] -> [c : Type] -> [d : Type] -> (b -> c -> d) -> (a -> b) -> (a -> c) -> a -> d
     = Phi
 ;
 
 export D2
-let D2 a b c d e : (b -> c -> d) -> (a -> b) -> (e -> c) -> a -> e -> d
+let D2 : [a : Type] -> [b : Type] -> [c : Type] -> [d : Type] -> [e : Type] -> (b -> c -> d) -> (a -> b) -> (e -> c) -> a -> e -> d
     = @f, g, h, x, y -> f (g x) (h y);
 ;
 
 export fork2
-let fork2 a b c d e : (b -> c -> d) -> (a -> b) -> (e -> c) -> a -> e -> d
+let fork2 : [a : Type] -> [b : Type] -> [c : Type] -> [d : Type] -> [e : Type] -> (b -> c -> d) -> (a -> b) -> (e -> c) -> a -> e -> d
     = D2
 ;
 
 export Psi
-let Psi a b c : (b -> b -> c) -> (a -> b) -> a -> a -> c
+let Psi : [a : Type] -> [b : Type] -> [c : Type] -> (b -> b -> c) -> (a -> b) -> a -> a -> c
     = @f, g, x, y -> f (g x) (g y);
 ;
 
 export over
-let over a b c : (b -> b -> c) -> (a -> b) -> a -> a -> c
+let over : [a : Type] -> [b : Type] -> [c : Type] -> (b -> b -> c) -> (a -> b) -> a -> a -> c
     = Psi
 ;
 
@@ -147,50 +167,51 @@ let over a b c : (b -> b -> c) -> (a -> b) -> a -> a -> c
 # argument types of a variadic function are a `Vec n Type`, so the arity `n` is in the type and
 # can be given by name: `B [n = 2] f g`.
 export Vec
-let Vec (n : Nat) a : Type
-    = Nil : Vec 0 a
-    + Cons (a * Vec n a) : Vec (Nat:Succ n) a
+let Vec : (n : Nat) -> (a : Type) -> Type
+    = Nil + Cons
+& Nil : Vec 0 a
+& Cons : (a * Vec n a) -> Vec (Nat:Succ n) a
 ;
 
 # `Fn [a1, ..., an] b` is `a1 -> ... -> an -> b`.
 export Fn
-let Fn n : Vec n Type -> Type -> Type
+let Fn : [n : Nat] -> Vec n Type -> Type -> Type
     = @ ? Vec:Nil,              b -> b
         ? Vec:Cons (a * rest),  b -> a -> Fn rest b
     ;
 ;
 
 export B
-let B (n : Nat) (as : Vec n Type) b c : (b -> c) -> Fn as b -> Fn as c
+let B : [n : Nat] -> [as : Vec n Type] -> [b : Type] -> [c : Type] -> (b -> c) -> Fn as b -> Fn as c
     = go as
-& go b c n : (as : Vec n Type) -> (b -> c) -> Fn as b -> Fn as c
+& go : [b : Type] -> [c : Type] -> [n : Nat] -> (as : Vec n Type) -> (b -> c) -> Fn as b -> Fn as c
     = @ ? Vec:Nil,              f, g -> f g
         ? Vec:Cons (a * rest),  f, g -> @x -> go rest f (g x);
     ;
 ;
 
 export comp
-let comp (n : Nat) (as : Vec n Type) b c : (b -> c) -> Fn as b -> Fn as c
+let comp : [n : Nat] -> [as : Vec n Type] -> [b : Type] -> [c : Type] -> (b -> c) -> Fn as b -> Fn as c
     = B
 ;
 
 export T
-let T a b : a -> (a -> b) -> b
+let T : [a : Type] -> [b : Type] -> a -> (a -> b) -> b
     = @x, f -> f x;
 ;
 
 export thrust
-let thrust a b : a -> (a -> b) -> b
+let thrust : [a : Type] -> [b : Type] -> a -> (a -> b) -> b
     = T
 ;
 
 export W
-let W a b : (a -> a -> b) -> a -> b
+let W : [a : Type] -> [b : Type] -> (a -> a -> b) -> a -> b
     = @f, x -> f x x;
 ;
 
 export join
-let join a b : (a -> a -> b) -> a -> b
+let join : [a : Type] -> [b : Type] -> (a -> a -> b) -> a -> b
     = W
 ;
 
@@ -201,17 +222,17 @@ let join a b : (a -> a -> b) -> a -> b
 # ============================================================
 
 export pair
-let pair a b : a -> b -> (a * b)
+let pair : [a : Type] -> [b : Type] -> a -> b -> (a * b)
     = @a, b -> a * b;
 ;
 
 export fst
-let fst a b : (a * b) -> a
+let fst : [a : Type] -> [b : Type] -> (a * b) -> a
     = @? (x * y) -> x;
 ;
 
 export rst
-let rst a b : (a * b) -> b
+let rst : [a : Type] -> [b : Type] -> (a * b) -> b
     = @? (x * y) -> y;
 ;
 
@@ -261,14 +282,14 @@ let xnor : Bool -> Bool -> Bool
 ;
 
 export cond
-let cond a : Bool -> a -> a -> a
+let cond : [a : Type] -> Bool -> a -> a -> a
     = @ ? Bool:True -> const
         ? Bool:False -> flip const
     ;
 ;
 
 export choose
-let choose a : a -> a -> Bool -> a
+let choose : [a : Type] -> a -> a -> Bool -> a
     = @a, b, c -> cond c a b;
 ;
 
@@ -279,7 +300,7 @@ let choose a : a -> a -> Bool -> a
 # ============================================================
 
 export filter
-let filter a : (a -> Bool) -> List a -> List a
+let filter : [a : Type] -> (a -> Bool) -> List a -> List a
     = @ ? _, [] -> []
         ? p, List:Cons (x * xs) ->
             cond (p x)
@@ -290,7 +311,7 @@ let filter a : (a -> Bool) -> List a -> List a
 ;
 
 export scan
-let scan a b : (b -> a -> b) -> b -> List a -> List b
+let scan : [a : Type] -> [b : Type] -> (b -> a -> b) -> b -> List a -> List b
     = @ ? _, c, [] -> [c]
         ? f, c, List:Cons (x * xs) ->
             List:Cons (c * scan f (f c x) xs)
@@ -298,7 +319,7 @@ let scan a b : (b -> a -> b) -> b -> List a -> List b
 ;
 
 export append
-let append a : List a -> List a -> List a
+let append : [a : Type] -> List a -> List a -> List a
     = @ ? [], ys -> ys
         ? List:Cons (x * xs), ys ->
             List:Cons (x * append xs ys)
@@ -311,66 +332,66 @@ let concat : String -> String -> String
 ;
 
 export reverse
-let reverse a : List a -> List a
+let reverse : [a : Type] -> List a -> List a
     = foldl (flip cons) []
 ;
 
 export last
-let last a : List a -> Maybe a
+let last : [a : Type] -> List a -> Maybe a
     = foldl (@ ? _, x -> Maybe:Val x ;) Maybe:Nil
 ;
 
 export init
-let init a : List a -> Maybe (List a)
+let init : [a : Type] -> List a -> Maybe (List a)
     = @ ? [] -> Maybe:Nil
         ? List:Cons (x * xs) -> Maybe:Val (init_of x xs)
     ;
-& init_of a : a -> List a -> List a
+& init_of : [a : Type] -> a -> List a -> List a
     = @ ? _, [] -> []
         ? x, List:Cons (y * ys) -> List:Cons (x * init_of y ys)
     ;
 ;
 
 export partition
-let partition a : (a -> Bool) -> List a -> (List a * List a)
+let partition : [a : Type] -> (a -> Bool) -> List a -> (List a * List a)
     = @ p, xs -> (filter p xs * filter (not ~ p) xs) ;
 ;
 
 export unzip
-let unzip a b : List (a * b) -> (List a * List b)
+let unzip : [a : Type] -> [b : Type] -> List (a * b) -> (List a * List b)
     = @ xs -> (map fst xs * map rst xs) ;
 ;
 
 export intersperse
-let intersperse a : a -> List a -> List a
+let intersperse : [a : Type] -> a -> List a -> List a
     = @ ? _, [] -> []
         ? sep, List:Cons (x * xs) -> List:Cons (x * prepend_sep sep xs)
     ;
-& prepend_sep a : a -> List a -> List a
+& prepend_sep : [a : Type] -> a -> List a -> List a
     = @ ? _, [] -> []
         ? sep, List:Cons (x * xs) -> List:Cons (sep * List:Cons (x * prepend_sep sep xs))
     ;
 ;
 
 export intercalate
-let intercalate a : List a -> List (List a) -> List a
+let intercalate : [a : Type] -> List a -> List (List a) -> List a
     = @ sep -> flatten ~ intersperse sep ;
 ;
 
 export drop_while
-let drop_while a : (a -> Bool) -> List a -> List a
+let drop_while : [a : Type] -> (a -> Bool) -> List a -> List a
     = @ ? _, [] -> []
         ? p, List:Cons (x * xs) -> cond (p x) (drop_while p xs) (List:Cons (x * xs))
     ;
 ;
 
 export concat_map
-let concat_map a b : (a -> List b) -> List a -> List b
+let concat_map : [a : Type] -> [b : Type] -> (a -> List b) -> List a -> List b
     = @ f -> flatten ~ map f ;
 ;
 
 export take
-let take a : Int -> List a -> List a
+let take : [a : Type] -> Int -> List a -> List a
     = @ ? _, [] -> []
         ? n, List:Cons (x * xs) ->
             cond (lse n 0) []
@@ -379,7 +400,7 @@ let take a : Int -> List a -> List a
 ;
 
 export drop
-let drop a : Int -> List a -> List a
+let drop : [a : Type] -> Int -> List a -> List a
     = @ ? _, [] -> []
         ? n, List:Cons (x * xs) ->
             cond (lse n 0)
@@ -389,7 +410,7 @@ let drop a : Int -> List a -> List a
 ;
 
 export take_while
-let take_while a : (a -> Bool) -> List a -> List a
+let take_while : [a : Type] -> (a -> Bool) -> List a -> List a
     = @ ? _, [] -> []
         ? p, List:Cons (x * xs) ->
             cond (p x)
@@ -399,12 +420,12 @@ let take_while a : (a -> Bool) -> List a -> List a
 ;
 
 export zip
-let zip a b : List a -> List b -> List (a * b)
+let zip : [a : Type] -> [b : Type] -> List a -> List b -> List (a * b)
     = zip_with pair
 ;
 
 export zip_with
-let zip_with a b c : (a -> b -> c) -> List a -> List b -> List c
+let zip_with : [a : Type] -> [b : Type] -> [c : Type] -> (a -> b -> c) -> List a -> List b -> List c
     = @ ? _, [], _ -> []
         ? _, _, [] -> []
         ? f, List:Cons (x * xs), List:Cons (y * ys) ->
@@ -413,23 +434,23 @@ let zip_with a b c : (a -> b -> c) -> List a -> List b -> List c
 ;
 
 export head
-let head a : List a -> Maybe a
+let head : [a : Type] -> List a -> Maybe a
     = @ ? [] -> Maybe:Nil
         ? List:Cons (x * _) -> Maybe:Val x
     ;
 ;
 
 export tail
-let tail a : List a -> Maybe (List a)
+let tail : [a : Type] -> List a -> Maybe (List a)
     = @ ? [] -> Maybe:Nil
         ? List:Cons (_ * xs) -> Maybe:Val xs
     ;
 ;
 
 export index_of
-let index_of (a : Eqable) : List a -> a -> Maybe Int
+let index_of : [a : Eqable] -> List a -> a -> Maybe Int
     = flip (flip ~ index_of_from) 0
-& index_of_from (a : Eqable) : List a -> a -> Int -> Maybe Int
+& index_of_from : [a : Eqable] -> List a -> a -> Int -> Maybe Int
     = @ ? [], _, _ -> Maybe:Nil
         ? List:Cons (y * ys), x, i ->
             cond (eq y x)
@@ -440,12 +461,12 @@ let index_of (a : Eqable) : List a -> a -> Maybe Int
 ;
 
 export repeat
-let repeat a : Int -> List a -> List a
+let repeat : [a : Type] -> Int -> List a -> List a
     = @n, s -> cond (lse n 0) [] (append s (repeat (pred n) s));
 ;
 
 export flatten
-let flatten a : List (List a) -> List a
+let flatten : [a : Type] -> List (List a) -> List a
     = foldr append []
 ;
 
@@ -456,21 +477,21 @@ let flatten a : List (List a) -> List a
 # ============================================================
 
 export get_right
-let get_right a b : Either a b -> Maybe b
+let get_right : [a : Type] -> [b : Type] -> Either a b -> Maybe b
     = @ ? Either:Right x -> Maybe:Val x
         ? Either:Left _  -> Maybe:Nil
     ;
 ;
 
 export map_nil
-let map_nil a b : a -> Maybe b -> Either a b
+let map_nil : [a : Type] -> [b : Type] -> a -> Maybe b -> Either a b
     = @ ? _, Maybe:Val x -> Either:Right x
         ? d, Maybe:Nil -> Either:Left d
     ;
 ;
 
 export or_else
-let or_else a : a -> Maybe a -> a
+let or_else : [a : Type] -> a -> Maybe a -> a
     = @ ? _, Maybe:Val x -> x
         ? d, Maybe:Nil -> d
     ;
@@ -483,27 +504,27 @@ let or_else a : a -> Maybe a -> a
 # ============================================================
 
 export range
-let range (a : Successable, Orderable) : a -> a -> List a
+let range : [a : Successable, Orderable] -> a -> a -> List a
     = to ~ from
 ;
 
 export range_inc
-let range_inc (a : Successable, Orderable) : a -> a -> List a
+let range_inc : [a : Successable, Orderable] -> a -> a -> List a
     = to_inc ~ from
 ;
 
 export from
-let from (a : Successable) : a -> List a
+let from : [a : Successable] -> a -> List a
     = List:Cons ~ (ap pair < from ~ succ)
 ;
 
 export to
-let to (a : Orderable) : List a -> a -> List a
+let to : [a : Orderable] -> List a -> a -> List a
     = flip < take_while ~ gr
 ;
 
 export to_inc
-let to_inc (a : Orderable) : List a -> a -> List a
+let to_inc : [a : Orderable] -> List a -> a -> List a
     = flip < take_while ~ gre
 ;
 
@@ -524,16 +545,16 @@ let putstrln : String -> IO Unit = _;
 let getln : IO String = _;
 
 export print
-let print (a : Showable) : a -> IO Unit
+let print : [a : Showable] -> a -> IO Unit
     = putstr ~ show
 ;
 
 export println
-let println (a : Showable) : a -> IO Unit
+let println : [a : Showable] -> a -> IO Unit
     = putstrln ~ show
 ;
 
-let input (a : Parseable) : IO (Maybe a)
+let input : [a : Parseable] -> IO (Maybe a)
     = map parse getln
 ;
 
@@ -577,32 +598,32 @@ class Orderable a |=
     let lse : a -> a -> Bool;
 ;
 
-let pick a : (a -> a -> Bool) -> a -> a -> a
+let pick : [a : Type] -> (a -> a -> Bool) -> a -> a -> a
     = @f, x, y -> cond (f x y) x y;
 ;
 
 export max
-let max (a : Orderable) : a -> a -> a
+let max : [a : Orderable] -> a -> a -> a
     = pick gr
 ;
 
 export min
-let min (a : Orderable) : a -> a -> a
+let min : [a : Orderable] -> a -> a -> a
     = pick ls
 ;
 
 export clamp
-let clamp (a : Orderable) : a -> a -> a -> a
+let clamp : [a : Orderable] -> a -> a -> a -> a
     = @lo, hi -> max lo ~ min hi;
 ;
 
 export abs
-let abs (a : Orderable, Addable, Subable, Zero) : a -> a
+let abs : [a : Orderable, Addable, Subable, Zero] -> a -> a
     = join < fork cond (gr zero) neg
 ;
 
 export neg
-let neg (a : Subable, Zero) : a -> a
+let neg : [a : Subable, Zero] -> a -> a
     = sub zero
 ;
 
@@ -627,42 +648,42 @@ class Parseable a |=
 # class needs an instance of each of its superclasses at the same type.
 export Functor
 class Functor f |=
-    let map a b : (a -> b) -> f a -> f b;
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> f a -> f b;
 ;
 
 # `pure x` is the action that does nothing and gives `x`; `apply fs xs` runs `fs` and then
 # `xs` and applies the function to the value.
 export Applicative
 class Applicative (f : Functor) |=
-    let pure a : a -> f a;
+    let pure : [a : Type] -> a -> f a;
 
-    let apply a b : f (a -> b) -> f a -> f b;
+    let apply : [a : Type] -> [b : Type] -> f (a -> b) -> f a -> f b;
 ;
 
 export Monad
 class Monad (m : Applicative) |=
-    let bind a b : (a -> m b) -> m a -> m b;
+    let bind : [a : Type] -> [b : Type] -> (a -> m b) -> m a -> m b;
 ;
 
 # `return` is `pure`, under the name a `Monad` is usually written in.
 export return
-let return (m : Applicative) a : a -> m a
+let return : [m : Applicative] -> [a : Type] -> a -> m a
     = pure
 ;
 
 # `a > then b` runs `a`, then `b` (pipe order): `then b a`.
 export then
-let then (m : Monad) a b : m b -> m a -> m b
+let then : [m : Monad] -> [a : Type] -> [b : Type] -> m b -> m a -> m b
     = fork2 bind const id
 ;
 
 export flat_map
-let flat_map (m : Monad) a b : (a -> m b) -> m a -> m b = bind;
+let flat_map : [m : Monad] -> [a : Type] -> [b : Type] -> (a -> m b) -> m a -> m b = bind;
 
 # `FnA f [a1, ..., an] b` is `f a1 -> ... -> f an -> f b`: `Fn`, with every argument and the
 # result inside the applicative `f`.
 export FnA
-let FnA n : (Type -> Type) -> Vec n Type -> Type -> Type
+let FnA : [n : Nat] -> (Type -> Type) -> Vec n Type -> Type -> Type
     = @ ? f, Vec:Nil,              b -> f b
         ? f, Vec:Cons (a * rest),  b -> f a -> FnA f rest b
     ;
@@ -678,13 +699,13 @@ let FnA n : (Type -> Type) -> Vec n Type -> Type -> Type
 # the type of `g` (a function `a1 -> ... -> an -> b`) or from how many actions follow, and it is
 # unrolled at elaboration time when it is known.
 export lift
-let lift (n : Nat) (as : Vec n Type) (f : Applicative) b : Fn as b -> FnA f as b
+let lift : [n : Nat] -> [as : Vec n Type] -> [f : Applicative] -> [b : Type] -> Fn as b -> FnA f as b
     = lift_start as
-& lift_start (f : Applicative) b n : (as : Vec n Type) -> Fn as b -> FnA f as b
+& lift_start : [f : Applicative] -> [b : Type] -> [n : Nat] -> (as : Vec n Type) -> Fn as b -> FnA f as b
     = @ ? Vec:Nil,              g -> pure g
         ? Vec:Cons (a * rest),  g -> @x -> lift_step rest (map g x);
     ;
-& lift_step (f : Applicative) b n : (as : Vec n Type) -> f (Fn as b) -> FnA f as b
+& lift_step : [f : Applicative] -> [b : Type] -> [n : Nat] -> (as : Vec n Type) -> f (Fn as b) -> FnA f as b
     = @ ? Vec:Nil,              acc -> acc
         ? Vec:Cons (a * rest),  acc -> @x -> lift_step rest (apply acc x);
     ;
@@ -692,29 +713,29 @@ let lift (n : Nat) (as : Vec n Type) (f : Applicative) b : Fn as b -> FnA f as b
 
 # runs both, keeps the result of the second (`*>`); `ap_left` keeps the first (`<*`)
 export ap_right
-let ap_right (f : Applicative) a b : f a -> f b -> f b
+let ap_right : [f : Applicative] -> [a : Type] -> [b : Type] -> f a -> f b -> f b
     = @ x, y -> apply (map (const id) x) y ;
 ;
 
 export ap_left
-let ap_left (f : Applicative) a b : f a -> f b -> f a
+let ap_left : [f : Applicative] -> [a : Type] -> [b : Type] -> f a -> f b -> f a
     = @ x, y -> apply (map const x) y ;
 ;
 
 export void
-let void (f : Functor) a : f a -> f Unit
+let void : [f : Functor] -> [a : Type] -> f a -> f Unit
     = map (const unit)
 ;
 
 export when
-let when (f : Applicative) : Bool -> f Unit -> f Unit
+let when : [f : Applicative] -> Bool -> f Unit -> f Unit
     = @ ? Bool:True, m  -> m
         ? Bool:False, _ -> pure unit
     ;
 ;
 
 export unless
-let unless (f : Applicative) : Bool -> f Unit -> f Unit
+let unless : [f : Applicative] -> Bool -> f Unit -> f Unit
     = @c -> when (not c);
 ;
 
@@ -723,69 +744,69 @@ let unless (f : Applicative) : Bool -> f Unit -> f Unit
 # written with `foldr` and `foldl`.
 export Foldable
 class Foldable t |=
-    let foldr a b : (a -> b -> b) -> b -> t a -> b;
-    let foldl a b : (b -> a -> b) -> b -> t a -> b;
+    let foldr : [a : Type] -> [b : Type] -> (a -> b -> b) -> b -> t a -> b;
+    let foldl : [a : Type] -> [b : Type] -> (b -> a -> b) -> b -> t a -> b;
 ;
 
 export to_list
-let to_list (t : Foldable) a : t a -> List a
+let to_list : [t : Foldable] -> [a : Type] -> t a -> List a
     = foldr cons []
 ;
 
 export len
-let len (t : Foldable) a : t a -> Int
+let len : [t : Foldable] -> [a : Type] -> t a -> Int
     = foldl (@? n, _ -> succ n;) 0
 ;
 
 export is_empty
-let is_empty (t : Foldable) a : t a -> Bool
+let is_empty : [t : Foldable] -> [a : Type] -> t a -> Bool
     = foldr (@? _, _ -> Bool:False;) Bool:True
 ;
 
 export sum
-let sum (t : Foldable) (a : Addable, Zero) : t a -> a
+let sum : [t : Foldable] -> [a : Addable, Zero] -> t a -> a
     = foldl add zero
 ;
 
 export product
-let product (t : Foldable) (a : Mulable, One) : t a -> a
+let product : [t : Foldable] -> [a : Mulable, One] -> t a -> a
     = foldl mul one
 ;
 
 export any
-let any (t : Foldable) a : (a -> Bool) -> t a -> Bool
+let any : [t : Foldable] -> [a : Type] -> (a -> Bool) -> t a -> Bool
     = @p -> foldr (@x, r -> or (p x) r;) Bool:False;
 ;
 
 export all
-let all (t : Foldable) a : (a -> Bool) -> t a -> Bool
+let all : [t : Foldable] -> [a : Type] -> (a -> Bool) -> t a -> Bool
     = @p -> foldr (@x, r -> and (p x) r;) Bool:True;
 ;
 
 export elem
-let elem (t : Foldable) (a : Eqable) : a -> t a -> Bool
+let elem : [t : Foldable] -> [a : Eqable] -> a -> t a -> Bool
     = @x -> any (eq x);
 ;
 
 export find
-let find (t : Foldable) a : (a -> Bool) -> t a -> Maybe a
+let find : [t : Foldable] -> [a : Type] -> (a -> Bool) -> t a -> Maybe a
     = @p -> foldr (@x, r -> cond (p x) (Maybe:Val x) r;) Maybe:Nil;
 ;
 
 export count_if
-let count_if (t : Foldable) a : (a -> Bool) -> t a -> Int
+let count_if : [t : Foldable] -> [a : Type] -> (a -> Bool) -> t a -> Int
     = @p -> foldl (@n, x -> cond (p x) (succ n) n;) 0;
 ;
 
 export maximum
-let maximum (t : Foldable) (a : Orderable) : t a -> Maybe a
+let maximum : [t : Foldable] -> [a : Orderable] -> t a -> Maybe a
     = foldl (@ ? Maybe:Nil, x   -> Maybe:Val x
                ? Maybe:Val m, x -> Maybe:Val (max m x)
              ;) Maybe:Nil
 ;
 
 export minimum
-let minimum (t : Foldable) (a : Orderable) : t a -> Maybe a
+let minimum : [t : Foldable] -> [a : Orderable] -> t a -> Maybe a
     = foldl (@ ? Maybe:Nil, x   -> Maybe:Val x
                ? Maybe:Val m, x -> Maybe:Val (min m x)
              ;) Maybe:Nil
@@ -793,18 +814,18 @@ let minimum (t : Foldable) (a : Orderable) : t a -> Maybe a
 
 # `fold_map f` maps every element to a `Monoid` and combines the results in order.
 export fold_map
-let fold_map (t : Foldable) (m : Monoid) a : (a -> m) -> t a -> m
+let fold_map : [t : Foldable] -> [m : Monoid] -> [a : Type] -> (a -> m) -> t a -> m
     = @f -> foldr (@x, r -> combine (f x) r;) neutral;
 ;
 
 export fold
-let fold (t : Foldable) (m : Monoid) : t m -> m
+let fold : [t : Foldable] -> [m : Monoid] -> t m -> m
     = fold_map id
 ;
 
 # runs an action for each element, in order, and drops the results
 export for_each
-let for_each (t : Foldable) (m : Applicative) a b : (a -> m b) -> t a -> m Unit
+let for_each : [t : Foldable] -> [m : Applicative] -> [a : Type] -> [b : Type] -> (a -> m b) -> t a -> m Unit
     = @f -> foldr (@x, r -> ap_right (f x) r;) (pure unit);
 ;
 
@@ -812,16 +833,16 @@ let for_each (t : Foldable) (m : Applicative) a b : (a -> m b) -> t a -> m Unit
 # and collect the actions' results, in the same shape.
 export Traversable
 class Traversable (t : Functor, Foldable) |=
-    let traverse (g : Applicative) a b : (a -> g b) -> t a -> g (t b);
+    let traverse : [g : Applicative] -> [a : Type] -> [b : Type] -> (a -> g b) -> t a -> g (t b);
 ;
 
 export sequence
-let sequence (t : Traversable) (g : Applicative) a : t (g a) -> g (t a)
+let sequence : [t : Traversable] -> [g : Applicative] -> [a : Type] -> t (g a) -> g (t a)
     = traverse id
 ;
 
 export map_m
-let map_m (t : Traversable) (g : Applicative) a b : (a -> g b) -> t a -> g (t b)
+let map_m : [t : Traversable] -> [g : Applicative] -> [a : Type] -> [b : Type] -> (a -> g b) -> t a -> g (t b)
     = traverse
 ;
 
@@ -845,7 +866,7 @@ export unit
 let unit : Unit = Unit:Unit;
 
 export either_map
-let either_map a b c : (b -> c) -> Either a b -> Either a c
+let either_map : [a : Type] -> [b : Type] -> [c : Type] -> (b -> c) -> Either a b -> Either a c
     = map
 ;
 
@@ -856,7 +877,7 @@ class Zero a |=
 ;
 
 export is_zero
-let is_zero (a : Zero) : a -> Bool
+let is_zero : [a : Zero] -> a -> Bool
     = eq zero
 ;
 
@@ -956,7 +977,7 @@ instance Parseable Int |=
 ;
 
 instance Functor List |=
-    let map a b : (a -> b) -> List a -> List b
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> List a -> List b
         = @ ? _, []                 -> []
             ? f, List:Cons (x * xs) -> List:Cons (f x * map f xs)
         ;
@@ -964,7 +985,7 @@ instance Functor List |=
 ;
 
 instance Functor Maybe |=
-    let map a b : (a -> b) -> Maybe a -> Maybe b
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b
         = @ ? _, Maybe:Nil -> Maybe:Nil
             ? f, Maybe:Val x -> Maybe:Val (f x)
         ;
@@ -972,11 +993,11 @@ instance Functor Maybe |=
 ;
 
 instance Applicative Maybe |=
-    let pure a : a -> Maybe a
+    let pure : [a : Type] -> a -> Maybe a
         = Maybe:Val
     ;
 
-    let apply a b : Maybe (a -> b) -> Maybe a -> Maybe b
+    let apply : [a : Type] -> [b : Type] -> Maybe (a -> b) -> Maybe a -> Maybe b
         = @ ? Maybe:Nil, _ -> Maybe:Nil
             ? Maybe:Val f, m -> map f m
         ;
@@ -984,13 +1005,13 @@ instance Applicative Maybe |=
 ;
 
 instance Foldable Maybe |=
-    let foldr a b : (a -> b -> b) -> b -> Maybe a -> b
+    let foldr : [a : Type] -> [b : Type] -> (a -> b -> b) -> b -> Maybe a -> b
         = @ ? _, z, Maybe:Nil -> z
             ? f, z, Maybe:Val x -> f x z
         ;
     ;
 
-    let foldl a b : (b -> a -> b) -> b -> Maybe a -> b
+    let foldl : [a : Type] -> [b : Type] -> (b -> a -> b) -> b -> Maybe a -> b
         = @ ? _, z, Maybe:Nil -> z
             ? f, z, Maybe:Val x -> f z x
         ;
@@ -998,7 +1019,7 @@ instance Foldable Maybe |=
 ;
 
 instance Traversable Maybe |=
-    let traverse (g : Applicative) a b : (a -> g b) -> Maybe a -> g (Maybe b)
+    let traverse : [g : Applicative] -> [a : Type] -> [b : Type] -> (a -> g b) -> Maybe a -> g (Maybe b)
         = @ ? _, Maybe:Nil -> pure Maybe:Nil
             ? f, Maybe:Val x -> map Maybe:Val (f x)
         ;
@@ -1006,7 +1027,7 @@ instance Traversable Maybe |=
 ;
 
 instance Monad Maybe |=
-    let bind a b : (a -> Maybe b) -> Maybe a -> Maybe b
+    let bind : [a : Type] -> [b : Type] -> (a -> Maybe b) -> Maybe a -> Maybe b
         = @ ? _, Maybe:Nil -> Maybe:Nil
             ? f, Maybe:Val x -> f x
         ;
@@ -1015,19 +1036,19 @@ instance Monad Maybe |=
 
 # the same two primitives, for the `Functor` and `Applicative` instances: a superclass
 # instance cannot be defined with its subclass's methods
-let io_pure_raw a : a -> IO a = _;
-let io_bind_raw a b : (a -> IO b) -> IO a -> IO b = _;
+let io_pure_raw : [a : Type] -> a -> IO a = _;
+let io_bind_raw : [a : Type] -> [b : Type] -> (a -> IO b) -> IO a -> IO b = _;
 
 instance Applicative IO |=
-    let pure a : a -> IO a = _;
+    let pure : [a : Type] -> a -> IO a = _;
 
-    let apply a b : IO (a -> b) -> IO a -> IO b
+    let apply : [a : Type] -> [b : Type] -> IO (a -> b) -> IO a -> IO b
         = @ mf, mx -> io_bind_raw (@ f -> io_bind_raw (@ x -> io_pure_raw (f x) ;) mx ;) mf ;
     ;
 ;
 
 instance Monad IO |=
-    let bind a b : (a -> IO b) -> IO a -> IO b = _;
+    let bind : [a : Type] -> [b : Type] -> (a -> IO b) -> IO a -> IO b = _;
 ;
 
 # ---- linear IO: sequencing an action whose result must be used exactly once ----
@@ -1035,12 +1056,12 @@ instance Monad IO |=
 # exactly-once use of its argument (linear.rs), and `lreturn` is a legal consumer of one.
 
 export lreturn
-let lreturn a : (1 x : a) -> IO a
+let lreturn : [a : Type] -> (1 x : a) -> IO a
     = io_pure_raw
 ;
 
 export lbind
-let lbind a b : ((1 x : a) -> IO b) -> IO a -> IO b
+let lbind : [a : Type] -> [b : Type] -> ((1 x : a) -> IO b) -> IO a -> IO b
     = io_bind_raw
 ;
 
@@ -1129,7 +1150,7 @@ let float_digit : Int -> Float
 # ---- Addable / Subable / Mulable / Divable ----
 
 instance Addable (List a) |=
-    let add a : List a -> List a -> List a
+    let add : [a : Type] -> List a -> List a -> List a
         = append
     ;
 ;
@@ -1215,61 +1236,59 @@ instance Eqable Nat |=
 ;
 
 instance Eqable (Maybe a) |=
-    let eq (a : Eqable)
-        : Maybe a -> Maybe a -> Bool
+    let eq : [a : Eqable] -> Maybe a -> Maybe a -> Bool
         = @
             ? Maybe:Nil, Maybe:Nil       -> Bool:True
             ? Maybe:Val x, Maybe:Val y   -> eq x y
             ? _, _                       -> Bool:False
         ;
     ;
-    let neq (a : Eqable)
-        : Maybe a -> Maybe a -> Bool
+    let neq : [a : Eqable] -> Maybe a -> Maybe a -> Bool
         = not ~ eq
     ;
 ;
 
 instance Eqable (List a) |=
-    let eq (a : Eqable) : List a -> List a -> Bool
+    let eq : [a : Eqable] -> List a -> List a -> Bool
         = @ ? [], []                                 -> Bool:True
             ? List:Cons (x * xs), List:Cons (y * ys) -> and (eq x y) (eq xs ys)
             ? _, _                                   -> Bool:False
         ;
     ;
-    let neq (a : Eqable) : List a -> List a -> Bool
+    let neq : [a : Eqable] -> List a -> List a -> Bool
         = not ~ eq
     ;
 ;
 
 instance Eqable (Either a b) |=
-    let eq (a : Eqable) (b : Eqable) : Either a b -> Either a b -> Bool
+    let eq : [a : Eqable] -> [b : Eqable] -> Either a b -> Either a b -> Bool
         = @ ? Either:Left x, Either:Left y     -> eq x y
             ? Either:Right x, Either:Right y   -> eq x y
             ? _, _                             -> Bool:False
         ;
     ;
-    let neq (a : Eqable) (b : Eqable) : Either a b -> Either a b -> Bool
+    let neq : [a : Eqable] -> [b : Eqable] -> Either a b -> Either a b -> Bool
         = not ~ eq
     ;
 ;
 
 instance Eqable (a * b) |=
-    let eq (a : Eqable) (b : Eqable) : (a * b) -> (a * b) -> Bool
+    let eq : [a : Eqable] -> [b : Eqable] -> (a * b) -> (a * b) -> Bool
         = @? (x * y), (z * w) -> and (eq x z) (eq y w);
     ;
-    let neq (a : Eqable) (b : Eqable) : (a * b) -> (a * b) -> Bool
+    let neq : [a : Eqable] -> [b : Eqable] -> (a * b) -> (a * b) -> Bool
         = not ~ eq
     ;
 ;
 
 instance Eqable (a + b) |=
-    let eq (a : Eqable) (b : Eqable) : (a + b) -> (a + b) -> Bool
+    let eq : [a : Eqable] -> [b : Eqable] -> (a + b) -> (a + b) -> Bool
         = @ ? (x +), (y +) -> eq x y
             ? (+ x), (+ y) -> eq x y
             ? _, _         -> Bool:False
         ;
     ;
-    let neq (a : Eqable) (b : Eqable) : (a + b) -> (a + b) -> Bool
+    let neq : [a : Eqable] -> [b : Eqable] -> (a + b) -> (a + b) -> Bool
         = not ~ eq
     ;
 ;
@@ -1332,60 +1351,60 @@ instance Orderable Nat |=
 ;
 
 instance Orderable (Maybe a) |=
-    let gr (a : Orderable) : Maybe a -> Maybe a -> Bool
+    let gr : [a : Orderable] -> Maybe a -> Maybe a -> Bool
         = @ ? Maybe:Val x, Maybe:Val y -> gr x y
             ? Maybe:Val _, Maybe:Nil   -> Bool:True
             ? _, _                     -> Bool:False
         ;
     ;
-    let gre (a : Orderable) : Maybe a -> Maybe a -> Bool
+    let gre : [a : Orderable] -> Maybe a -> Maybe a -> Bool
         = @ ? Maybe:Val x, Maybe:Val y -> gre x y
             ? Maybe:Nil, Maybe:Val _   -> Bool:False
             ? _, _                     -> Bool:True
         ;
     ;
-    let ls (a : Orderable) : Maybe a -> Maybe a -> Bool
+    let ls : [a : Orderable] -> Maybe a -> Maybe a -> Bool
         = flip gr
     ;
-    let lse (a : Orderable) : Maybe a -> Maybe a -> Bool
+    let lse : [a : Orderable] -> Maybe a -> Maybe a -> Bool
         = flip gre
     ;
 ;
 
 instance Orderable (List a) |=
-    let gr (a : Orderable, Eqable) : List a -> List a -> Bool
+    let gr : [a : Orderable, Eqable] -> List a -> List a -> Bool
         = @ ? List:Cons (x * xs), List:Cons (y * ys) ->
                 cond (eq x y) (gr xs ys) (gr x y)
             ? List:Cons _, [] -> Bool:True
             ? _, _            -> Bool:False
         ;
     ;
-    let gre (a : Orderable, Eqable) : List a -> List a -> Bool
+    let gre : [a : Orderable, Eqable] -> List a -> List a -> Bool
         = @ ? List:Cons (x * xs), List:Cons (y * ys) ->
                 cond (eq x y) (gre xs ys) (gr x y)
             ? [], List:Cons _ -> Bool:False
             ? _, _            -> Bool:True
         ;
     ;
-    let ls (a : Orderable, Eqable) : List a -> List a -> Bool
+    let ls : [a : Orderable, Eqable] -> List a -> List a -> Bool
         = flip gr
     ;
-    let lse (a : Orderable, Eqable) : List a -> List a -> Bool
+    let lse : [a : Orderable, Eqable] -> List a -> List a -> Bool
         = flip gre
     ;
 ;
 
 instance Orderable (a * b) |=
-    let gr (a : Orderable, Eqable) (b : Orderable) : (a * b) -> (a * b) -> Bool
+    let gr : [a : Orderable, Eqable] -> [b : Orderable] -> (a * b) -> (a * b) -> Bool
         = @? (x * y), (z * w) -> cond (eq x z) (gr y w) (gr x z);
     ;
-    let gre (a : Orderable, Eqable) (b : Orderable) : (a * b) -> (a * b) -> Bool
+    let gre : [a : Orderable, Eqable] -> [b : Orderable] -> (a * b) -> (a * b) -> Bool
         = @? (x * y), (z * w) -> cond (eq x z) (gre y w) (gr x z);
     ;
-    let ls (a : Orderable, Eqable) (b : Orderable) : (a * b) -> (a * b) -> Bool
+    let ls : [a : Orderable, Eqable] -> [b : Orderable] -> (a * b) -> (a * b) -> Bool
         = flip gr
     ;
-    let lse (a : Orderable, Eqable) (b : Orderable) : (a * b) -> (a * b) -> Bool
+    let lse : [a : Orderable, Eqable] -> [b : Orderable] -> (a * b) -> (a * b) -> Bool
         = flip gre
     ;
 ;
@@ -1420,7 +1439,7 @@ instance Showable Nat |=
 
 # `[1, 2, 3]`; strings use the more specific `Showable String` instance
 export show_items
-let show_items (a : Showable) : List a -> String
+let show_items : [a : Showable] -> List a -> String
     = @ ? []                 -> ""
         ? List:Cons (x * []) -> show x
         ? List:Cons (x * xs) -> concat (show x) (concat ", " (show_items xs))
@@ -1428,13 +1447,13 @@ let show_items (a : Showable) : List a -> String
 ;
 
 instance Showable (List a) |=
-    let show (a : Showable) : List a -> String
+    let show : [a : Showable] -> List a -> String
         = @? xs -> concat "[" (concat (show_items xs) "]");
     ;
 ;
 
 instance Showable (Maybe a) |=
-    let show (a : Showable) : Maybe a -> String
+    let show : [a : Showable] -> Maybe a -> String
         = @ ? Maybe:Nil   -> "Nil"
             ? Maybe:Val x -> concat "Val " (show x)
         ;
@@ -1442,7 +1461,7 @@ instance Showable (Maybe a) |=
 ;
 
 instance Showable (Either a b) |=
-    let show (a : Showable) (b : Showable) : Either a b -> String
+    let show : [a : Showable] -> [b : Showable] -> Either a b -> String
         = @ ? Either:Left x  -> concat "Left " (show x)
             ? Either:Right x -> concat "Right " (show x)
         ;
@@ -1450,13 +1469,13 @@ instance Showable (Either a b) |=
 ;
 
 instance Showable (a * b) |=
-    let show (a : Showable) (b : Showable) : (a * b) -> String
+    let show : [a : Showable] -> [b : Showable] -> (a * b) -> String
         = @? (x * y) -> concat "(" (concat (show x) (concat ", " (concat (show y) ")")));
     ;
 ;
 
 instance Showable (a + b) |=
-    let show (a : Showable) (b : Showable) : (a + b) -> String
+    let show : [a : Showable] -> [b : Showable] -> (a + b) -> String
         = @ ? (x +) -> concat "left " (show x)
             ? (+ y) -> concat "right " (show y)
         ;
@@ -1550,15 +1569,13 @@ instance Parseable Float |=
 # ---- Functor / Monad ----
 
 instance Functor IO |=
-    let map a b
-        : (a -> b) -> IO a -> IO b
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> IO a -> IO b
         = @ f, m -> io_bind_raw (@ x -> io_pure_raw (f x) ;) m ;
     ;
 ;
 
 instance Functor (Either e) |=
-    let map a b
-        : (a -> b) -> Either e a -> Either e b
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> Either e a -> Either e b
         = @
             ? _, Either:Left x -> Either:Left x
             ? f, Either:Right x -> Either:Right (f x)
@@ -1567,12 +1584,10 @@ instance Functor (Either e) |=
 ;
 
 instance Applicative (Either e) |=
-    let pure a
-        : a -> Either e a
+    let pure : [a : Type] -> a -> Either e a
         = Either:Right
     ;
-    let apply a b
-        : Either e (a -> b) -> Either e a -> Either e b
+    let apply : [a : Type] -> [b : Type] -> Either e (a -> b) -> Either e a -> Either e b
         = @
             ? Either:Left x, _  -> Either:Left x
             ? Either:Right f, m -> map f m
@@ -1581,12 +1596,12 @@ instance Applicative (Either e) |=
 ;
 
 instance Foldable (Either e) |=
-    let foldr a b : (a -> b -> b) -> b -> Either e a -> b
+    let foldr : [a : Type] -> [b : Type] -> (a -> b -> b) -> b -> Either e a -> b
         = @ ? _, z, Either:Left _ -> z
             ? f, z, Either:Right x -> f x z
         ;
     ;
-    let foldl a b : (b -> a -> b) -> b -> Either e a -> b
+    let foldl : [a : Type] -> [b : Type] -> (b -> a -> b) -> b -> Either e a -> b
         = @ ? _, z, Either:Left _ -> z
             ? f, z, Either:Right x -> f z x
         ;
@@ -1594,7 +1609,7 @@ instance Foldable (Either e) |=
 ;
 
 instance Traversable (Either e) |=
-    let traverse (g : Applicative) a b : (a -> g b) -> Either e a -> g (Either e b)
+    let traverse : [g : Applicative] -> [a : Type] -> [b : Type] -> (a -> g b) -> Either e a -> g (Either e b)
         = @ ? _, Either:Left x -> pure (Either:Left x)
             ? f, Either:Right x -> map Either:Right (f x)
         ;
@@ -1602,8 +1617,7 @@ instance Traversable (Either e) |=
 ;
 
 instance Monad (Either e) |=
-    let bind a b
-        : (a -> Either e b) -> Either e a -> Either e b
+    let bind : [a : Type] -> [b : Type] -> (a -> Either e b) -> Either e a -> Either e b
         = @
             ? _, Either:Left x  -> Either:Left x
             ? f, Either:Right x -> f x
@@ -1614,31 +1628,32 @@ instance Monad (Either e) |=
 # two of a thing. A type with its own constructor, not an alias of `(a * a)`: an instance is
 # found by the head of a type, and an alias leaves it none
 export Pair
-type Pair a = Pair (a * a);
+let Pair : (a : Type) -> Type
+    = Pair
+& Pair : (a * a) -> Pair a
+;
 
 instance Functor Pair |=
-    let map a b : (a -> b) -> Pair a -> Pair b =
-        @? f, Pair (ax * ay) -> Pair (f ax * f ay);
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> Pair a -> Pair b =
+        @? f, :Pair (ax * ay) -> :Pair (f ax * f ay);
     ;
 ;
 
 instance Applicative Pair |=
-    let pure x : x -> Pair x
-        = @x -> Pair (x * x);
+    let pure : [x : Type] -> x -> Pair x
+        = @x -> :Pair (x * x);
     ;
 
-    let apply a b : Pair (a -> b) -> Pair a -> Pair b
-        = @? Pair (f * g), Pair (x * y) -> Pair (f x * g y);
+    let apply : [a : Type] -> [b : Type] -> Pair (a -> b) -> Pair a -> Pair b
+        = @? :Pair (f * g), :Pair (x * y) -> :Pair (f x * g y);
     ;
 ;
 
 instance Applicative List |=
-    let pure a
-        : a -> List a
+    let pure : [a : Type] -> a -> List a
         = @ x -> [x] ;
     ;
-    let apply a b
-        : List (a -> b) -> List a -> List b
+    let apply : [a : Type] -> [b : Type] -> List (a -> b) -> List a -> List b
         = @ ? [], _ -> []
             ? List:Cons (f * fs), xs -> append (map f xs) (apply fs xs)
         ;
@@ -1646,12 +1661,12 @@ instance Applicative List |=
 ;
 
 instance Foldable List |=
-    let foldr a b : (a -> b -> b) -> b -> List a -> b
+    let foldr : [a : Type] -> [b : Type] -> (a -> b -> b) -> b -> List a -> b
         = @ ? _, z, [] -> z
             ? f, z, List:Cons (x * xs) -> f x (foldr f z xs)
         ;
     ;
-    let foldl a b : (b -> a -> b) -> b -> List a -> b
+    let foldl : [a : Type] -> [b : Type] -> (b -> a -> b) -> b -> List a -> b
         = @ ? _, c, [] -> c
             ? f, c, List:Cons (x * xs) -> foldl f (f c x) xs
         ;
@@ -1659,7 +1674,7 @@ instance Foldable List |=
 ;
 
 instance Traversable List |=
-    let traverse (g : Applicative) a b : (a -> g b) -> List a -> g (List b)
+    let traverse : [g : Applicative] -> [a : Type] -> [b : Type] -> (a -> g b) -> List a -> g (List b)
         = @ ? _, [] -> pure []
             ? f, List:Cons (x * xs) -> lift cons (f x) (traverse f xs)
         ;
@@ -1667,16 +1682,15 @@ instance Traversable List |=
 ;
 
 instance Semigroup (List a) |=
-    let combine a : List a -> List a -> List a = append;
+    let combine : [a : Type] -> List a -> List a -> List a = append;
 ;
 
 instance Monoid (List a) |=
-    let neutral a : List a = [];
+    let neutral : [a : Type] -> List a = [];
 ;
 
 instance Monad List |=
-    let bind a b
-        : (a -> List b) -> List a -> List b
+    let bind : [a : Type] -> [b : Type] -> (a -> List b) -> List a -> List b
         = flip foldr [] ~ (append ~)
     ;
 ;
@@ -1687,7 +1701,7 @@ instance Semigroup Unit |= let combine : Unit -> Unit -> Unit = @ ? _, _ -> unit
 instance Monoid Unit |= let neutral : Unit = unit ; ;
 
 instance Semigroup (Maybe a) |=
-    let combine (a : Semigroup) : Maybe a -> Maybe a -> Maybe a
+    let combine : [a : Semigroup] -> Maybe a -> Maybe a -> Maybe a
         = @ ? Maybe:Nil, m -> m
             ? m, Maybe:Nil -> m
             ? Maybe:Val x, Maybe:Val y -> Maybe:Val (combine x y)
@@ -1696,17 +1710,17 @@ instance Semigroup (Maybe a) |=
 ;
 
 instance Monoid (Maybe a) |=
-    let neutral (a : Semigroup) : Maybe a = Maybe:Nil ;
+    let neutral : [a : Semigroup] -> Maybe a = Maybe:Nil ;
 ;
 
 instance Semigroup (a * b) |=
-    let combine (a : Semigroup) (b : Semigroup) : (a * b) -> (a * b) -> (a * b)
+    let combine : [a : Semigroup] -> [b : Semigroup] -> (a * b) -> (a * b) -> (a * b)
         = @ ? (x1 * y1), (x2 * y2) -> (combine x1 x2 * combine y1 y2) ;
     ;
 ;
 
 instance Monoid (a * b) |=
-    let neutral (a : Monoid) (b : Monoid) : (a * b) = (neutral * neutral) ;
+    let neutral : [a : Monoid] -> [b : Monoid] -> (a * b) = (neutral * neutral) ;
 ;
 
 instance One Int   |= let one : Int = 1 ; ;
@@ -1720,8 +1734,7 @@ instance Zero Char |= let zero : Char = ' ' ; ;
 instance Zero Nat |= let zero : Nat = Nat:Zero ; ;
 
 instance Zero (a * b) |=
-    let zero (a : Zero) (b : Zero)
-        : (a * b)
+    let zero : [a : Zero] -> [b : Zero] -> (a * b)
         = (zero * zero)
     ;
 ;
@@ -1733,19 +1746,16 @@ instance Zero (a * b) |=
 # ============================================================
 
 export left
-let left a b
-    : a -> (a + b)
+let left : [a : Type] -> [b : Type] -> a -> (a + b)
     = _
 ;
 
 export right
-let right a b
-    : b -> (a + b)
+let right : [a : Type] -> [b : Type] -> b -> (a + b)
     = _
 ;
 
-let sum_case a b c
-    : (a -> c) -> (b -> c) -> (a + b) -> c
+let sum_case : [a : Type] -> [b : Type] -> [c : Type] -> (a -> c) -> (b -> c) -> (a + b) -> c
     = @
         ? f, _, (x +) -> f x
         ? _, g, (+ y) -> g y
@@ -1856,15 +1866,17 @@ instance Successable Char |=
 
 export IOError
 let IOError : Type
-    = NotFound String
-    + PermissionDenied String
-    + AlreadyExists String
-    + IsADirectory String
-    + NotADirectory String
-    + DirectoryNotEmpty String
-    + InvalidInput String
-    + OtherError String
-    + UnexpectedEof String
+    = NotFound + PermissionDenied + AlreadyExists + IsADirectory + NotADirectory
+    + DirectoryNotEmpty + InvalidInput + OtherError + UnexpectedEof
+& NotFound : String -> IOError
+& PermissionDenied : String -> IOError
+& AlreadyExists : String -> IOError
+& IsADirectory : String -> IOError
+& NotADirectory : String -> IOError
+& DirectoryNotEmpty : String -> IOError
+& InvalidInput : String -> IOError
+& OtherError : String -> IOError
+& UnexpectedEof : String -> IOError
 ;
 
 let io_error_message
@@ -2061,8 +2073,7 @@ let prim_sys_args
 
 # never returns, so its result can be any type
 export prim_sys_exit
-let prim_sys_exit a
-    : Int -> IO a
+let prim_sys_exit : [a : Type] -> Int -> IO a
     = _
 ;
 
@@ -2132,8 +2143,7 @@ let args
 # Runs the rest of the program only after `main` has been given the arguments: the compiler
 # wraps an entry point of type `List String -> IO a` with this.
 export with_args
-let with_args a
-    : (List String -> IO a) -> IO a
+let with_args : [a : Type] -> (List String -> IO a) -> IO a
     = @ f -> bind f args ;
 ;
 
@@ -2167,14 +2177,12 @@ let eputstrln
 ;
 
 export eprint
-let eprint (a : Showable)
-    : a -> IO Unit
+let eprint : [a : Showable] -> a -> IO Unit
     = eputstr ~ show
 ;
 
 export eprintln
-let eprintln (a : Showable)
-    : a -> IO Unit
+let eprintln : [a : Showable] -> a -> IO Unit
     = eputstrln ~ show
 ;
 
@@ -2283,15 +2291,13 @@ instance Hashable Float |=
 ;
 
 instance Hashable (List a) |=
-    let hash (a : Hashable)
-        : List a -> Int
+    let hash : [a : Hashable] -> List a -> Int
         = @ xs -> hash_mix (foldl (@ acc, x -> hash_combine acc < hash x ;) 7 xs) ;
     ;
 ;
 
 instance Hashable (Maybe a) |=
-    let hash (a : Hashable)
-        : Maybe a -> Int
+    let hash : [a : Hashable] -> Maybe a -> Int
         = @
             ? Maybe:Nil   -> 11
             ? Maybe:Val x -> hash_combine 13 < hash x
@@ -2300,8 +2306,7 @@ instance Hashable (Maybe a) |=
 ;
 
 instance Hashable (a * b) |=
-    let hash (a : Hashable) (b : Hashable)
-        : (a * b) -> Int
+    let hash : [a : Hashable] -> [b : Hashable] -> (a * b) -> Int
         = @
             ? (x * y) -> hash_mix < hash_combine (hash x) (hash y)
         ;
@@ -2309,8 +2314,7 @@ instance Hashable (a * b) |=
 ;
 
 instance Hashable (Either a b) |=
-    let hash (a : Hashable) (b : Hashable)
-        : Either a b -> Int
+    let hash : [a : Hashable] -> [b : Hashable] -> Either a b -> Int
         = @
             ? Either:Left x  -> hash_combine 17 (hash x)
             ? Either:Right y -> hash_combine 19 (hash y)
@@ -2323,8 +2327,7 @@ instance Hashable (Either a b) |=
 #
 #     read_file "in.txt" > io_and_then (fn text -> write_file "out.txt" text end)
 export io_and_then
-let io_and_then a b e
-    : (a -> IO (Either e b)) -> IO (Either e a) -> IO (Either e b)
+let io_and_then : [a : Type] -> [b : Type] -> [e : Type] -> (a -> IO (Either e b)) -> IO (Either e a) -> IO (Either e b)
     = @ f -> bind (@
         ? Either:Left x  -> return (Either:Left x)
         ? Either:Right v -> f v
@@ -2344,50 +2347,50 @@ let io_and_then a b e
 # instance method cannot ask for one. Use `vec_replicate` for that.
 
 export vec_head
-let vec_head a n : Vec (Nat:Succ n) a -> a
+let vec_head : [a : Type] -> [n : Nat] -> Vec (Nat:Succ n) a -> a
     = @ ? Vec:Cons (x * _) -> x ;
 ;
 
 export vec_tail
-let vec_tail a n : Vec (Nat:Succ n) a -> Vec n a
+let vec_tail : [a : Type] -> [n : Nat] -> Vec (Nat:Succ n) a -> Vec n a
     = @ ? Vec:Cons (_ * xs) -> xs ;
 ;
 
 export vec_map
-let vec_map a b n : (a -> b) -> Vec n a -> Vec n b
+let vec_map : [a : Type] -> [b : Type] -> [0 n : Nat] -> (a -> b) -> Vec n a -> Vec n b
     = @ ? _, Vec:Nil              -> Vec:Nil
         ? f, Vec:Cons (x * xs)    -> Vec:Cons (f x * vec_map f xs)
     ;
 ;
 
 export vec_zip_with
-let vec_zip_with a b c n : (a -> b -> c) -> Vec n a -> Vec n b -> Vec n c
+let vec_zip_with : [a : Type] -> [b : Type] -> [c : Type] -> [n : Nat] -> (a -> b -> c) -> Vec n a -> Vec n b -> Vec n c
     = @ ? _, Vec:Nil, Vec:Nil                          -> Vec:Nil
         ? f, Vec:Cons (x * xs), Vec:Cons (y * ys)      -> Vec:Cons (f x y * vec_zip_with f xs ys)
     ;
 ;
 
 export vec_zip
-let vec_zip a b n : Vec n a -> Vec n b -> Vec n (a * b)
+let vec_zip : [a : Type] -> [b : Type] -> [n : Nat] -> Vec n a -> Vec n b -> Vec n (a * b)
     = vec_zip_with (@ x, y -> (x * y) ;)
 ;
 
 export vec_foldr
-let vec_foldr a b n : (a -> b -> b) -> b -> Vec n a -> b
+let vec_foldr : [a : Type] -> [b : Type] -> [0 n : Nat] -> (a -> b -> b) -> b -> Vec n a -> b
     = @ ? _, z, Vec:Nil              -> z
         ? f, z, Vec:Cons (x * xs)    -> f x (vec_foldr f z xs)
     ;
 ;
 
 export vec_foldl
-let vec_foldl a b n : (b -> a -> b) -> b -> Vec n a -> b
+let vec_foldl : [a : Type] -> [b : Type] -> [0 n : Nat] -> (b -> a -> b) -> b -> Vec n a -> b
     = @ ? _, z, Vec:Nil              -> z
         ? f, z, Vec:Cons (x * xs)    -> vec_foldl f (f z x) xs
     ;
 ;
 
 export vec_to_list
-let vec_to_list a n : Vec n a -> List a
+let vec_to_list : [a : Type] -> [0 n : Nat] -> Vec n a -> List a
     = vec_foldr (@ x, xs -> List:Cons (x * xs) ;) []
 ;
 
@@ -2400,14 +2403,14 @@ let nat_add : Nat -> Nat -> Nat
 ;
 
 export vec_append
-let vec_append a n m : Vec n a -> Vec m a -> Vec (nat_add n m) a
+let vec_append : [a : Type] -> [n : Nat] -> [m : Nat] -> Vec n a -> Vec m a -> Vec (nat_add n m) a
     = @ ? Vec:Nil, ys              -> ys
         ? Vec:Cons (x * xs), ys    -> Vec:Cons (x * vec_append xs ys)
     ;
 ;
 
 export vec_replicate_n
-let vec_replicate_n a : (n : Nat) -> a -> Vec n a
+let vec_replicate_n : [a : Type] -> (n : Nat) -> a -> Vec n a
     = @ ? Nat:Zero, _      -> Vec:Nil
         ? Nat:Succ k, x    -> Vec:Cons (x * vec_replicate_n k x)
     ;
@@ -2415,25 +2418,26 @@ let vec_replicate_n a : (n : Nat) -> a -> Vec n a
 
 # `vec_replicate 7 : Vec 5 Int` is five sevens
 export vec_replicate
-let vec_replicate a : [n : Nat] -> a -> Vec n a
+let vec_replicate : [a : Type] -> [n : Nat] -> a -> Vec n a
     = @ x -> vec_replicate_n n x ;
 ;
 
 # `Fin n` is a number below `n`, so `vec_index v i` cannot be out of bounds
 export Fin
-let Fin (n : Nat) : Type
-    = Here : Fin (Nat:Succ k)
-    + There (Fin k) : Fin (Nat:Succ k)
+let Fin : (n : Nat) -> Type
+    = Here + There
+& Here : Fin (Nat:Succ k)
+& There : Fin k -> Fin (Nat:Succ k)
 ;
 
-let vec_at a n : Fin n -> Vec n a -> a
+let vec_at : [a : Type] -> [n : Nat] -> Fin n -> Vec n a -> a
     = @ ? Fin:Here, Vec:Cons (x * _)       -> x
         ? Fin:There i, Vec:Cons (_ * xs)   -> vec_at i xs
     ;
 ;
 
 export vec_index
-let vec_index a n : Vec n a -> Fin n -> a
+let vec_index : [a : Type] -> [n : Nat] -> Vec n a -> Fin n -> a
     = @ v, i -> vec_at i v ;
 ;
 
@@ -2450,31 +2454,31 @@ let vec_indices : [n : Nat] -> Vec n (Fin n)
 ;
 
 export vec_dot
-let vec_dot (a : Addable, Mulable, Zero) n : Vec n a -> Vec n a -> a
+let vec_dot : [a : Addable, Mulable, Zero] -> [n : Nat] -> Vec n a -> Vec n a -> a
     = @ xs, ys -> vec_foldl add zero (vec_zip_with mul xs ys) ;
 ;
 
 export vec_add
-let vec_add (a : Addable) n : Vec n a -> Vec n a -> Vec n a
+let vec_add : [a : Addable] -> [n : Nat] -> Vec n a -> Vec n a -> Vec n a
     = vec_zip_with add
 ;
 
 export vec_scale
-let vec_scale (a : Mulable) n : a -> Vec n a -> Vec n a
+let vec_scale : [a : Mulable] -> [n : Nat] -> a -> Vec n a -> Vec n a
     = @ k -> vec_map (mul k) ;
 ;
 
 instance Functor (Vec n) |=
-    let map a b : (a -> b) -> Vec n a -> Vec n b = vec_map;
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> Vec n a -> Vec n b = vec_map;
 ;
 
 instance Foldable (Vec n) |=
-    let foldr a b : (a -> b -> b) -> b -> Vec n a -> b = vec_foldr;
-    let foldl a b : (b -> a -> b) -> b -> Vec n a -> b = vec_foldl;
+    let foldr : [a : Type] -> [b : Type] -> (a -> b -> b) -> b -> Vec n a -> b = vec_foldr;
+    let foldl : [a : Type] -> [b : Type] -> (b -> a -> b) -> b -> Vec n a -> b = vec_foldl;
 ;
 
 instance Showable (Vec n a) |=
-    let show (a : Showable) : Vec n a -> String
+    let show : [a : Showable] -> Vec n a -> String
         = @ v -> show (vec_to_list v) ;
     ;
 ;
@@ -2482,34 +2486,36 @@ instance Showable (Vec n a) |=
 # ---- Matrix: `Matrix r c a` has `r` rows of `c` columns ----
 
 export Matrix
-let Matrix (r : Nat) (c : Nat) a : Type = Vec r (Vec c a);
+let Matrix : (r : Nat) -> (c : Nat) -> (a : Type) -> Type
+    = @r, c, a -> Vec r (Vec c a);
+;
 
 export mat_map
-let mat_map a b r c : (a -> b) -> Matrix r c a -> Matrix r c b
+let mat_map : [a : Type] -> [b : Type] -> [r : Nat] -> [c : Nat] -> (a -> b) -> Matrix r c a -> Matrix r c b
     = @ f -> vec_map (vec_map f) ;
 ;
 
 export mat_zip_with
-let mat_zip_with a b d r c : (a -> b -> d) -> Matrix r c a -> Matrix r c b -> Matrix r c d
+let mat_zip_with : [a : Type] -> [b : Type] -> [d : Type] -> [r : Nat] -> [c : Nat] -> (a -> b -> d) -> Matrix r c a -> Matrix r c b -> Matrix r c d
     = @ f -> vec_zip_with (vec_zip_with f) ;
 ;
 
 export mat_add
-let mat_add (a : Addable) r c : Matrix r c a -> Matrix r c a -> Matrix r c a
+let mat_add : [a : Addable] -> [r : Nat] -> [c : Nat] -> Matrix r c a -> Matrix r c a -> Matrix r c a
     = mat_zip_with add
 ;
 
 export mat_scale
-let mat_scale (a : Mulable) r c : a -> Matrix r c a -> Matrix r c a
+let mat_scale : [a : Mulable] -> [r : Nat] -> [c : Nat] -> a -> Matrix r c a -> Matrix r c a
     = @ k -> mat_map (mul k) ;
 ;
 
 export mat_to_lists
-let mat_to_lists a r c : Matrix r c a -> List (List a)
+let mat_to_lists : [a : Type] -> [r : Nat] -> [c : Nat] -> Matrix r c a -> List (List a)
     = @ m -> vec_to_list (vec_map vec_to_list m) ;
 ;
 
-let transpose_n a r : (c : Nat) -> Matrix r c a -> Matrix c r a
+let transpose_n : [a : Type] -> [r : Nat] -> (c : Nat) -> Matrix r c a -> Matrix c r a
     = @ ? c, Vec:Nil                -> vec_replicate_n c Vec:Nil
         ? c, Vec:Cons (row * rows)  ->
             vec_zip_with (@ x, ys -> Vec:Cons (x * ys) ;) row (transpose_n c rows)
@@ -2517,27 +2523,27 @@ let transpose_n a r : (c : Nat) -> Matrix r c a -> Matrix c r a
 ;
 
 export transpose
-let transpose a r : [c : Nat] -> Matrix r c a -> Matrix c r a
+let transpose : [a : Type] -> [r : Nat] -> [c : Nat] -> Matrix r c a -> Matrix c r a
     = @ m -> transpose_n c m ;
 ;
 
 # row `i` of the product is the row `i` of `a` against every column of `b`
 export mat_mul
-let mat_mul (a : Addable, Mulable, Zero) r k : [c : Nat] -> Matrix r k a -> Matrix k c a -> Matrix r c a
+let mat_mul : [a : Addable, Mulable, Zero] -> [r : Nat] -> [k : Nat] -> [c : Nat] -> Matrix r k a -> Matrix k c a -> Matrix r c a
     = @ x, y -> mat_mul_t x (transpose y) ;
 ;
 
-let mat_mul_t (a : Addable, Mulable, Zero) r k c : Matrix r k a -> Matrix c k a -> Matrix r c a
+let mat_mul_t : [a : Addable, Mulable, Zero] -> [r : Nat] -> [k : Nat] -> [c : Nat] -> Matrix r k a -> Matrix c k a -> Matrix r c a
     = @ x, yt -> vec_map (@ row -> vec_map (vec_dot row) yt ;) x ;
 ;
 
 export mat_vec
-let mat_vec (a : Addable, Mulable, Zero) r c : Matrix r c a -> Vec c a -> Vec r a
+let mat_vec : [a : Addable, Mulable, Zero] -> [r : Nat] -> [c : Nat] -> Matrix r c a -> Vec c a -> Vec r a
     = @ m, v -> vec_map (@ row -> vec_dot row v ;) m ;
 ;
 
 # the identity of size n+1 is a 1 above a row of zeros, next to the identity of size n
-let identity_n a : (n : Nat) -> a -> a -> Matrix n n a
+let identity_n : [a : Type] -> (n : Nat) -> a -> a -> Matrix n n a
     = @ ? Nat:Zero, _, _      -> Vec:Nil
         ? Nat:Succ k, o, z    ->
             Vec:Cons (Vec:Cons (o * vec_replicate_n k z)
@@ -2546,35 +2552,36 @@ let identity_n a : (n : Nat) -> a -> a -> Matrix n n a
 ;
 
 export identity
-let identity (a : One, Zero) : [n : Nat] -> Matrix n n a
+let identity : [a : One, Zero] -> [n : Nat] -> Matrix n n a
     = identity_n n one zero
 ;
 
 export diag
-let diag a : [n : Nat] -> Matrix n n a -> Vec n a
+let diag : [a : Type] -> [n : Nat] -> Matrix n n a -> Vec n a
     = @ m -> vec_zip_with vec_index m (vec_indices_n n) ;
 ;
 
 export trace
-let trace (a : Addable, Zero) : [n : Nat] -> Matrix n n a -> a
+let trace : [a : Addable, Zero] -> [n : Nat] -> Matrix n n a -> a
     = @ m -> vec_foldl add zero (diag m) ;
 ;
 
 # ---- Tensor: a nested vector of any rank, indexed by its shape ----
 #
-# `Tensor (Dim (2 * Dim (3 * Scalar))) a` is a 2x3 matrix; `Scalar` is rank 0. (`List Nat` cannot
-# be an index, so the shape has its own type.) The `Cons`/`Nil` constructors build the outermost
-# dimension, so a tensor is read the same way as a `Vec` of sub-tensors.
+# `Tensor [2, 3] a` is a 2x3 matrix; `Scalar` is rank 0. The shape is a `List Nat`.
+# The `Cons`/`Nil` constructors build the outermost dimension, so a tensor is read the same way
+# as a `Vec` of sub-tensors.
 
 export Tensor
-let Tensor (s : List Nat) a : Type
-    = Scalar a : Tensor [] a
-    + Nil : Tensor (cons 0 ds) a
-    + Cons (Tensor ds a * Tensor (cons d ds) a) : Tensor (cons (succ d) ds) a
+let Tensor : (s : List Nat) -> (a : Type) -> Type
+    = Scalar + Nil + Cons
+& Scalar : a -> Tensor [] a
+& Nil : Tensor (cons 0 ds) a
+& Cons : (Tensor ds a * Tensor (cons d ds) a) -> Tensor (cons (succ d) ds) a
 ;
 
 export tensor_map
-let tensor_map a b s : (a -> b) -> Tensor s a -> Tensor s b
+let tensor_map : [a : Type] -> [b : Type] -> [0 s : List Nat] -> (a -> b) -> Tensor s a -> Tensor s b
     = @ ? f, Tensor:Scalar x         -> Tensor:Scalar (f x)
         ? _, Tensor:Nil              -> Tensor:Nil
         ? f, Tensor:Cons (t * rest)  -> Tensor:Cons (tensor_map f t * tensor_map f rest)
@@ -2582,7 +2589,7 @@ let tensor_map a b s : (a -> b) -> Tensor s a -> Tensor s b
 ;
 
 export tensor_zip_with
-let tensor_zip_with a b c s : (a -> b -> c) -> Tensor s a -> Tensor s b -> Tensor s c
+let tensor_zip_with : [a : Type] -> [b : Type] -> [c : Type] -> [s : List Nat] -> (a -> b -> c) -> Tensor s a -> Tensor s b -> Tensor s c
     = @ ? f, Tensor:Scalar x, Tensor:Scalar y         -> Tensor:Scalar (f x y)
         ? _, Tensor:Nil, Tensor:Nil                   -> Tensor:Nil
         ? f, Tensor:Cons (t * ts), Tensor:Cons (u * us) ->
@@ -2591,7 +2598,7 @@ let tensor_zip_with a b c s : (a -> b -> c) -> Tensor s a -> Tensor s b -> Tenso
 ;
 
 export tensor_foldr
-let tensor_foldr a b s : (a -> b -> b) -> b -> Tensor s a -> b
+let tensor_foldr : [a : Type] -> [b : Type] -> [0 s : List Nat] -> (a -> b -> b) -> b -> Tensor s a -> b
     = @ ? f, z, Tensor:Scalar x         -> f x z
         ? _, z, Tensor:Nil              -> z
         ? f, z, Tensor:Cons (t * rest)  -> tensor_foldr f (tensor_foldr f z rest) t
@@ -2600,33 +2607,33 @@ let tensor_foldr a b s : (a -> b -> b) -> b -> Tensor s a -> b
 
 # all the elements, row-major
 export tensor_to_list
-let tensor_to_list a s : Tensor s a -> List a
+let tensor_to_list : [a : Type] -> [s : List Nat] -> Tensor s a -> List a
     = tensor_foldr (@ x, xs -> List:Cons (x * xs) ;) []
 ;
 
 export tensor_sum
-let tensor_sum (a : Addable, Zero) s : Tensor s a -> a
+let tensor_sum : [a : Addable, Zero] -> [s : List Nat] -> Tensor s a -> a
     = tensor_foldr add zero
 ;
 
 export tensor_add
-let tensor_add (a : Addable) s : Tensor s a -> Tensor s a -> Tensor s a
+let tensor_add : [a : Addable] -> [s : List Nat] -> Tensor s a -> Tensor s a -> Tensor s a
     = tensor_zip_with add
 ;
 
 export tensor_scale
-let tensor_scale (a : Mulable) s : a -> Tensor s a -> Tensor s a
+let tensor_scale : [a : Mulable] -> [s : List Nat] -> a -> Tensor s a -> Tensor s a
     = @ k -> tensor_map (mul k) ;
 ;
 
 # the number of elements
 export tensor_size
-let tensor_size a s : Tensor s a -> Nat
+let tensor_size : [a : Type] -> [s : List Nat] -> Tensor s a -> Nat
     = tensor_foldr (@ x, n -> succ n ;) 0
 ;
 
 # a tensor of the given shape with every element `x`; the shape is read off the expected type
-let tensor_fill_s a : (s : List Nat) -> a -> Tensor s a
+let tensor_fill_s : [a : Type] -> (s : List Nat) -> a -> Tensor s a
     = @ ? List:Nil, x                  -> Tensor:Scalar x
         ? List:Cons (Nat:Zero * _), _      -> Tensor:Nil
         ? List:Cons (Nat:Succ d * ds), x   -> Tensor:Cons (tensor_fill_s ds x * tensor_fill_s (cons d ds) x)
@@ -2634,27 +2641,27 @@ let tensor_fill_s a : (s : List Nat) -> a -> Tensor s a
 ;
 
 export tensor_fill
-let tensor_fill a : [s : List Nat] -> a -> Tensor s a
+let tensor_fill : [a : Type] -> [s : List Nat] -> a -> Tensor s a
     = @ x -> tensor_fill_s s x ;
 ;
 
 export zeros
-let zeros (a : Zero) : [s : List Nat] -> Tensor s a
+let zeros : [a : Zero] -> [s : List Nat] -> Tensor s a
     = tensor_fill_s s zero
 ;
 
 export ones
-let ones (a : One) : [s : List Nat] -> Tensor s a
+let ones : [a : One] -> [s : List Nat] -> Tensor s a
     = tensor_fill_s s one
 ;
 
 instance Functor (Tensor s) |=
-    let map a b : (a -> b) -> Tensor s a -> Tensor s b = tensor_map;
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> Tensor s a -> Tensor s b = tensor_map;
 ;
 
 instance Foldable (Tensor s) |=
-    let foldr a b : (a -> b -> b) -> b -> Tensor s a -> b = tensor_foldr;
-    let foldl a b : (b -> a -> b) -> b -> Tensor s a -> b
+    let foldr : [a : Type] -> [b : Type] -> (a -> b -> b) -> b -> Tensor s a -> b = tensor_foldr;
+    let foldl : [a : Type] -> [b : Type] -> (b -> a -> b) -> b -> Tensor s a -> b
         = @ f, z, t -> foldr (@ x, k -> @ acc -> k (f acc x) ; ;) id t z ;
     ;
 ;

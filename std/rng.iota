@@ -6,11 +6,11 @@ module Rng |=
 #
 #     import std/rng.iota
 #
-#     let rolls : List Int = Rng:take_ints 3 1 7 (Rng:seed 42) end
+#     let rolls : List Int = Rng:take_ints 3 1 7 (Rng:seed 42)
 #
 # For a different sequence on every run, start from the operating system's entropy:
 #
-#     bind (fn g -> ... end) Rng:from_os
+#     bind (@ g -> ... ;) Rng:from_os
 #
 # The algorithm is mulberry32: 32 bits of state, passes common statistical tests, and is
 # NOT suitable for cryptography.
@@ -24,7 +24,10 @@ let prim_seed
 
 # the state of a generator
 export Gen
-type Gen = G Int + GNever
+let Gen : Type
+    = G + GNever
+& G : Int -> Gen
+& GNever : Gen
 ;
 
 let seed
@@ -131,8 +134,8 @@ let split_from
 
 # `choose xs g` picks one element; `Nil` for an empty list.
 export choose
-let choose a
-    : List a -> Gen -> (Maybe a * Gen)
+let choose
+    : [a : Type] -> List a -> Gen -> (Maybe a * Gen)
     = @ xs, g ->
         cond (eq (len xs) 0)
             (Maybe:Nil * g)
@@ -140,13 +143,13 @@ let choose a
     ;
 ;
 
-let pick_at a
-    : List a -> (Int * Gen) -> (Maybe a * Gen)
+let pick_at
+    : [a : Type] -> List a -> (Int * Gen) -> (Maybe a * Gen)
     = @ xs, r -> (first (drop (fst r) xs) * rst r) ;
 ;
 
-let first a
-    : List a -> Maybe a
+let first
+    : [a : Type] -> List a -> Maybe a
     = @
         ? []                 -> Maybe:Nil
         ? List:Cons (x * _)  -> Maybe:Val x
@@ -155,33 +158,33 @@ let first a
 
 # A uniformly shuffled copy of the list.
 export shuffle
-let shuffle a
-    : List a -> Gen -> (List a * Gen)
+let shuffle
+    : [a : Type] -> List a -> Gen -> (List a * Gen)
     = shuffled ~ zip_keys
 ;
 
 # pairs every element with a random key and returns the final generator too
 export zip_keys
-let zip_keys a
-    : List a -> Gen -> (List (Int * a) * Gen)
+let zip_keys
+    : [a : Type] -> List a -> Gen -> (List (Int * a) * Gen)
     = @
         ? [], g                 -> ([] * g)
         ? List:Cons (x * xs), g -> cons_key x (next g) xs
     ;
 ;
 
-let cons_key a
-    : a -> (Int * Gen) -> List a -> (List (Int * a) * Gen)
+let cons_key
+    : [a : Type] -> a -> (Int * Gen) -> List a -> (List (Int * a) * Gen)
     = @ x, r, xs -> consed (fst r) x (zip_keys xs (rst r)) ;
 ;
 
-let consed a
-    : Int -> a -> (List (Int * a) * Gen) -> (List (Int * a) * Gen)
+let consed
+    : [a : Type] -> Int -> a -> (List (Int * a) * Gen) -> (List (Int * a) * Gen)
     = @ k, x, rest -> (List:Cons ((k * x) * fst rest) * rst rest) ;
 ;
 
-let shuffled a
-    : (List (Int * a) * Gen) -> (List a * Gen)
+let shuffled
+    : [a : Type] -> (List (Int * a) * Gen) -> (List a * Gen)
     = @ r -> (map rst (Sort:sort_on fst (fst r)) * rst r) ;
 ;
 
@@ -205,43 +208,46 @@ let take_ints
 ;
 
 export Rand
-type Rand a = Rand (Gen -> (a * Gen));
-
-export run_rand
-let run_rand a : Rand a -> Gen -> (a * Gen)
-    = @? Rand f, g -> f g;
+let Rand : (a : Type) -> Type
+    = Rand
+& Rand : (Gen -> (a * Gen)) -> Rand a
 ;
 
-let map_rand a b : (a -> b) -> (a * Gen) -> (b * Gen)
+export run_rand
+let run_rand : [a : Type] -> Rand a -> Gen -> (a * Gen)
+    = @? :Rand f, g -> f g;
+;
+
+let map_rand : [a : Type] -> [b : Type] -> (a -> b) -> (a * Gen) -> (b * Gen)
     = @? f, (x * g) -> (f x * g);
 ;
 
-let apply_rand a b : (Gen -> (a * Gen)) -> ((a -> b) * Gen) -> (b * Gen)
+let apply_rand : [a : Type] -> [b : Type] -> (Gen -> (a * Gen)) -> ((a -> b) * Gen) -> (b * Gen)
     = @? mx, (f * g) -> map_rand f (mx g);
 ;
 
-let bind_rand a b : (a -> Rand b) -> (a * Gen) -> (b * Gen)
+let bind_rand : [a : Type] -> [b : Type] -> (a -> Rand b) -> (a * Gen) -> (b * Gen)
     = @? k, (x * g) -> run_rand (k x) g;
 ;
 
 instance Functor Rand |=
-    let map a b : (a -> b) -> Rand a -> Rand b
-        = @? f, Rand m -> Rand (@g -> map_rand f (m g););
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> Rand a -> Rand b
+        = @? f, :Rand m -> :Rand (@g -> map_rand f (m g););
     ;
 ;
 
 instance Applicative Rand |=
-    let pure a : a -> Rand a
-        = @x -> Rand (@g -> (x * g););
+    let pure : [a : Type] -> a -> Rand a
+        = @x -> :Rand (@g -> (x * g););
     ;
 
-    let apply a b : Rand (a -> b) -> Rand a -> Rand b
-        = @? Rand mf, Rand mx -> Rand (@g -> apply_rand mx (mf g););
+    let apply : [a : Type] -> [b : Type] -> Rand (a -> b) -> Rand a -> Rand b
+        = @? :Rand mf, :Rand mx -> :Rand (@g -> apply_rand mx (mf g););
     ;
 ;
 
 instance Monad Rand |=
-    let bind a b : (a -> Rand b) -> Rand a -> Rand b
-        = @? k, Rand m -> Rand (@g -> bind_rand k (m g););
+    let bind : [a : Type] -> [b : Type] -> (a -> Rand b) -> Rand a -> Rand b
+        = @? k, :Rand m -> :Rand (@g -> bind_rand k (m g););
     ;
 ;

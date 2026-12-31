@@ -1,8 +1,8 @@
 module Main |=
 
-type Op = String * (Float -> Float -> Float);
+let Op : Type = String * (Float -> Float -> Float);
 
-type OpTable = List Op;
+let OpTable : Type = List Op;
 
 let add_op : Op
     = "+" * add;

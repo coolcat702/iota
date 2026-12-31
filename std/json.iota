@@ -4,13 +4,13 @@ module Json |=
 #
 #     import std/json.iota
 #
-#     Json:parse "{\"a\": [1, 2.5, null]}"      # Right (JObj [("a", JArr [...])])
+#     Json:parse "{\"a\": [1, 2.5, null]}"      # Right (Json:JObj [("a", Json:JArr [...])])
 #     Json:stringify value                       # compact text
 #     Json:pretty value                          # indented text
 #
 # A document is a `Json` value:
 #
-#     JNull | JBool Bool | JNum Float | JStr String | JArr (List Json) | JObj (List (String * Json))
+#     Json:JNull | Json:JBool Bool | Json:JNum Float | Json:JStr String | Json:JArr (List Json) | Json:JObj (List (String * Json))
 #
 # Numbers are `Float`s (so whole numbers up to 2^53 are exact); `as_int` gives an Int back.
 # Objects keep their members in source order, and a repeated key stays repeated. `parse` is
@@ -23,17 +23,24 @@ module Json |=
 import std/str.iota
 
 export Json
-type Json = JNull + JBool Bool + JNum Float + JStr String + JArr (List Json) + JObj (List (String * Json))
+let Json : Type
+    = JNull + JBool + JNum + JStr + JArr + JObj
+& JNull : Json
+& JBool : Bool -> Json
+& JNum : Float -> Json
+& JStr : String -> Json
+& JArr : List Json -> Json
+& JObj : List (String * Json) -> Json
 ;
 
 # the result of parsing a value: an error (message, characters left unread) or the value and
 # the text after it
 export Parsed
-type Parsed = Either (String * Int) (Json * String)
+let Parsed : Type = Either (String * Int) (Json * String)
 ;
 
 export StrParsed
-type StrParsed = Either (String * Int) (String * String)
+let StrParsed : Type = Either (String * Int) (String * String)
 ;
 
 # ---- building ----
@@ -120,8 +127,8 @@ let at
     ;
 ;
 
-let first a
-    : List a -> Maybe a
+let first
+    : [a : Type] -> List a -> Maybe a
     = @
         ? []                -> Maybe:Nil
         ? List:Cons (x * _) -> Maybe:Val x
@@ -241,8 +248,8 @@ let skip_ws
     = Str:drop_while is_ws
 ;
 
-let err a
-    : String -> String -> Either (String * Int) a
+let err
+    : [a : Type] -> String -> String -> Either (String * Int) a
     = @ msg, at -> Either:Left (msg * len at) ;
 ;
 

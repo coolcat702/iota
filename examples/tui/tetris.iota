@@ -35,24 +35,30 @@ import std/math.iota
 let Cell : Type = Int * Int;
 
 let Kind : Type
-  = KI
-  + KO
-  + KT
-  + KS
-  + KZ
-  + KJ
-  + KL;
+  = KI + KO + KT + KS + KZ + KJ + KL
+& KI : Kind
+& KO : Kind
+& KT : Kind
+& KS : Kind
+& KZ : Kind
+& KJ : Kind
+& KL : Kind
+;
 
 let Rot : Type
-  = North
-  + East
-  + South
-  + West;
+  = North + East + South + West
+& North : Rot
+& East : Rot
+& South : Rot
+& West : Rot
+;
 
 let Turn : Type
-  = Cw
-  + Half
-  + Ccw;
+  = Cw + Half + Ccw
+& Cw : Turn
+& Half : Turn
+& Ccw : Turn
+;
 
 # equality on the piece kinds and rotations, through their position in the declaration
 let kind_index : Kind -> Int
@@ -87,8 +93,10 @@ instance Eqable Rot |=
 ;
 
 let Square : Type
-  = Vacant
-  + Filled Kind;
+  = Vacant + Filled
+& Vacant : Square
+& Filled : Kind -> Square
+;
 
 let Board : Type = Matrix 23 10 Square;
 
@@ -101,16 +109,24 @@ let Piece : Type
   * Cell; # top left of bounding box
 
 let Preview : Type
-  = Hidden
-  + Lit Kind
-  + Dimmed Kind;
+  = Hidden + Lit + Dimmed
+& Hidden : Preview
+& Lit : Kind -> Preview
+& Dimmed : Kind -> Preview
+;
 
 let Held : Type
-  = NoHold
-  + Ready Kind
-  + Spent Kind;
+  = NoHold + Ready + Spent
+& NoHold : Held
+& Ready : Kind -> Held
+& Spent : Kind -> Held
+;
 
-let Status : Type = Playing + Over;
+let Status : Type
+  = Playing + Over
+& Playing : Status
+& Over : Status
+;
 
 let Bag : Type = List Kind * Gen;
 
@@ -119,8 +135,10 @@ let Stats : Type
   * Int; # lines
 
 let Spawned : Type
-  = Placed Piece
-  + Blocked Piece;
+  = Placed + Blocked
+& Placed : Piece -> Spawned
+& Blocked : Piece -> Spawned
+;
 
 let Game : Type
   = Board
@@ -131,31 +149,40 @@ let Game : Type
   * Status;
 
 let Act : Type
-  = MoveL
-  + MoveR
-  + Spin Turn
-  + Soft
-  + Hard
-  + Hold
-  + Quit
-  + Restart
-  + Redraw
-  + Ignore;
+  = MoveL + MoveR + Spin + Soft + Hard + Hold + Quit + Restart + Redraw + Ignore
+& MoveL : Act
+& MoveR : Act
+& Spin : Turn -> Act
+& Soft : Act
+& Hard : Act
+& Hold : Act
+& Quit : Act
+& Restart : Act
+& Redraw : Act
+& Ignore : Act
+;
 
 # The timers of a running game.
 # A piece that can still fall has only its next gravity step to wait for,
 # a piece resting on something also has a lock deadline.
-let CState : Type = Falling + Resting;
+let CState : Type
+  = Falling + Resting
+& Falling : CState
+& Resting : CState
+;
 
-let Clock s : Type
-  = Falling Int         : Clock CState:Falling # gravity due
-  + Resting (Int * Int) : Clock CState:Resting # gravity due, lock due
+let Clock : (s : CState) -> Type
+  = Falling + Resting
+& Falling : Int -> Clock CState:Falling # gravity due
+& Resting : (Int * Int) -> Clock CState:Resting # gravity due, lock due
 ;
 
 # A game together with a clock of the right kind. `settle` is the only place that decides which.
 let Settled : Type
-  = Falling (Game * Clock CState:Falling)
-  + Resting (Game * Clock CState:Resting);
+  = Falling + Resting
+& Falling : (Game * Clock CState:Falling) -> Settled
+& Resting : (Game * Clock CState:Resting) -> Settled
+;
 
 let width : Int = 10;
 
@@ -174,33 +201,33 @@ let spaces : Int -> String
     = flip repeat " ";
 
 # the element at a runtime index, or a default outside the vector
-let vec_nth_or a n : Int -> a -> Vec n a -> a
+let vec_nth_or : [a : Type] -> [n : Nat] -> Int -> a -> Vec n a -> a
     = @ ? _, d, Vec:Nil              -> d
         ? i, d, Vec:Cons (x * xs)    -> cond (eq i 0) x (vec_nth_or (pred i) d xs);
 ;
 
 # changes the element at a runtime index; any other index leaves the vector alone
-let vec_update a n : Int -> (a -> a) -> Vec n a -> Vec n a
+let vec_update : [a : Type] -> [n : Nat] -> Int -> (a -> a) -> Vec n a -> Vec n a
     = @ ? _, _, Vec:Nil              -> Vec:Nil
         ? i, f, Vec:Cons (x * xs)    -> Vec:Cons (cond (eq i 0) (f x) x * vec_update (pred i) f xs);
 ;
 
 # the first `n` elements of a list, padded with `d` if it is short
-let vec_from_list_n a : (n : Nat) -> a -> List a -> Vec n a
+let vec_from_list_n : [a : Type] -> (n : Nat) -> a -> List a -> Vec n a
     = @ ? Nat:Zero, _, _             -> Vec:Nil
         ? Nat:Succ k, d, []          -> Vec:Cons (d * vec_from_list_n k d [])
         ? Nat:Succ k, d, List:Cons (x * xs) -> Vec:Cons (x * vec_from_list_n k d xs);
 ;
 
-let vec_from_list a (n : Nat) : a -> List a -> Vec n a
+let vec_from_list : [a : Type] -> [n : Nat] -> a -> List a -> Vec n a
     = @d, xs -> vec_from_list_n n d xs;
 ;
 
-let quad a : a -> a -> a -> a -> Vec 4 a
+let quad : [a : Type] -> a -> a -> a -> a -> Vec 4 a
     = @w, x, y, z -> Vec:Cons (w * Vec:Cons (x * Vec:Cons (y * Vec:Cons (z * Vec:Nil))));
 ;
 
-let iter a : Int -> (a -> a) -> a -> a
+let iter : [a : Type] -> Int -> (a -> a) -> a -> a
     = @n, f, x -> cond (lse n 0) x (iter (pred n) f (f x));
 ;
 
@@ -396,7 +423,7 @@ let turned : Turn -> Board -> Piece -> Piece
 # Game state
 # ======================================================================================
 
-let with_game a : (Board -> Piece -> Held -> Bag -> Stats -> Status -> a) -> Game -> a
+let with_game : [a : Type] -> (Board -> Piece -> Held -> Bag -> Stats -> Status -> a) -> Game -> a
     = @? f, (b * p * h * q * s * o) -> f b p h q s o;
 ;
 
@@ -904,25 +931,25 @@ let now_ms : Float -> IO Int
 # ---- the clock ----
 
 # when the next gravity step is due
-let due a : Clock a -> Int
+let due : [a : CState] -> Clock a -> Int
     = @ ? Clock:Falling dl       -> dl
         ? Clock:Resting (dl * _) -> dl;
 ;
 
 # the next time anything is due
-let wake a : Clock a -> Int
+let wake : [a : CState] -> Clock a -> Int
     = @ ? Clock:Falling dl        -> dl
         ? Clock:Resting (dl * ld) -> min dl ld;
 ;
 
 # has the lock deadline passed? An airborne piece has none.
-let expired a : Clock a -> Int -> Bool
+let expired : [a : CState] -> Clock a -> Int -> Bool
     = @ ? Clock:Falling _, _          -> Bool:False
         ? Clock:Resting (_ * ld), now -> gre now ld;
 ;
 
 # the lock deadline, if the piece is resting
-let lock_deadline a : Clock a -> Maybe Int
+let lock_deadline : [a : CState] -> Clock a -> Maybe Int
     = @ ? Clock:Falling _        -> Maybe:Nil
         ? Clock:Resting (_ * ld) -> Maybe:Val ld;
 ;
@@ -941,11 +968,11 @@ let arrive : Int -> Game -> Settled
 # ---- the loop ----
 
 # draw, then wait for a key, for gravity or for the lock timer, whichever comes first
-let loop a : Float -> Game -> Clock a -> IO Unit
+let loop : [a : CState] -> Float -> Game -> Clock a -> IO Unit
     = @t0, g, c -> draw g > then < wait t0 g c;
 ;
 
-let wait a : Float -> Game -> Clock a -> IO Unit
+let wait : [a : CState] -> Float -> Game -> Clock a -> IO Unit
     = @t0, g, c ->
         now_ms t0 > bind @now ->
             cond (expired c now) (fresh t0 (hard_drop g))
@@ -955,19 +982,19 @@ let wait a : Float -> Game -> Clock a -> IO Unit
 ;
 
 # gravity: every step that is due, at once
-let tick a : Float -> Int -> Game -> Clock a -> IO Unit
+let tick : [a : CState] -> Float -> Int -> Game -> Clock a -> IO Unit
     = @t0, now, g, c ->
         ticked t0 now (interval_of g) (succ < div (sub now (due c)) (interval_of g)) g c;
 ;
 
-let ticked a : Float -> Int -> Int -> Int -> Game -> Clock a -> IO Unit
+let ticked : [a : CState] -> Float -> Int -> Int -> Int -> Game -> Clock a -> IO Unit
     = @t0, now, iv, n, g, c ->
         advance t0 now g c (gravity_n n g) (add (due c) (mul n iv));
 ;
 
 # carry on with the game `g2` that followed from `g`, with gravity next due at `dl`. Whether
 # the piece now rests decides which kind of clock goes with the new game.
-let advance a : Float -> Int -> Game -> Clock a -> Game -> Int -> IO Unit
+let advance : [a : CState] -> Float -> Int -> Game -> Clock a -> Game -> Int -> IO Unit
     = @t0, now, g, c, g2, dl ->
         proceed t0 (settle dl (relock now (lock_deadline c) g g2) g2);
 ;
@@ -977,7 +1004,7 @@ let proceed : Float -> Settled -> IO Unit
         ? t0, Settled:Falling (g * c) -> loop t0 g c;
 ;
 
-let step a : Float -> Game -> Clock a -> Act -> IO Unit
+let step : [a : CState] -> Float -> Game -> Clock a -> Act -> IO Unit
     = @t0, g, c ->
       @ ? Act:Quit    -> return Unit:Unit
         ? Act:Ignore  -> wait t0 g c

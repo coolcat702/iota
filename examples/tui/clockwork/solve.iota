@@ -50,28 +50,31 @@ let action_char
 
 # two independent 32-bit hashes of a state, so two different states aren't mistaken for each other
 let key_of
-    : CwState -> (Int * Int)
+    : Engine:CwState -> (Int * Int)
     = @ st -> (hash (Engine:state_key st) * hash (reverse < Engine:state_key st)) ;
 ;
 
 # states seen, states to try
-type Search = Searching (HashSet (Int * Int) * List (CwState * String)) + Solved String
+let Search : Type
+    = Searching + Solved
+& Searching : (HashSet (Int * Int) * List (Engine:CwState * String)) -> Search
+& Solved : String -> Search
 ;
 
 let expand
-    : CwLevel -> List CwAction -> Search -> (CwState * String) -> Search
+    : Engine:CwLevel -> List CwAction -> Search -> (Engine:CwState * String) -> Search
     = @ lv, acts, srch, node -> foldl (try_action lv node) srch acts ;
 ;
 
 let try_action
-    : CwLevel -> (CwState * String) -> Search -> CwAction -> Search
+    : Engine:CwLevel -> (Engine:CwState * String) -> Search -> CwAction -> Search
     = @ lv, node, srch, a ->
         outcome (Engine:play lv (fst node) a) (append (rst node) [action_char a]) srch
     ;
 ;
 
 let outcome
-    : Maybe CwState -> String -> Search -> Search
+    : Maybe Engine:CwState -> String -> Search -> Search
     = @
         ? Maybe:Nil, _, srch       -> srch
         ? Maybe:Val st, path, srch -> consider st path srch
@@ -79,7 +82,7 @@ let outcome
 ;
 
 let consider
-    : CwState -> String -> Search -> Search
+    : Engine:CwState -> String -> Search -> Search
     = @ st, path, srch -> @
         ? Search:Solved p                 -> Search:Solved p
         ? Search:Searching (seen * next)  -> classify st path seen next
@@ -88,7 +91,7 @@ let consider
 ;
 
 let classify
-    : CwState -> String -> HashSet (Int * Int) -> List (CwState * String) -> Search
+    : Engine:CwState -> String -> HashSet (Int * Int) -> List (Engine:CwState * String) -> Search
     = @ st, path, seen, next ->
         cond (Engine:is_won st)
             (Search:Solved path)
@@ -102,9 +105,9 @@ let classify
 
 # (the solution or "" if there is none within the limit, how many states were seen)
 let bfs
-    : CwLevel -> List CwAction -> Int -> HashSet (Int * Int) -> List (CwState * String) -> (String * Int)
+    : Engine:CwLevel -> List CwAction -> Int -> HashSet (Int * Int) -> List (Engine:CwState * String) -> (String * Int)
     = @ lv, acts, limit, seen, frontier ->
-        cond (is_zero frontier)
+        cond (eq (len frontier) 0)
             ("" * HashSet:size seen)
       < cond (gr (HashSet:size seen) limit)
             ("limit" * HashSet:size seen)
@@ -113,7 +116,7 @@ let bfs
 ;
 
 let next_depth
-    : CwLevel -> List CwAction -> Int -> Search -> (String * Int)
+    : Engine:CwLevel -> List CwAction -> Int -> Search -> (String * Int)
     = @ lv, acts, limit -> @
         ? Search:Solved p                -> (p * 0)
         ? Search:Searching (seen * next) -> bfs lv acts limit seen next
@@ -121,7 +124,7 @@ let next_depth
 ;
 
 let solve
-    : CwLevel -> Bool -> (String * Int)
+    : Engine:CwLevel -> Bool -> (String * Int)
     = @ lv, dashing ->
         bfs lv (cond dashing (append move_actions dash_actions) move_actions) 200000
             (HashSet:singleton (key_of (Engine:init lv))) [Engine:init lv * ""]
@@ -129,7 +132,7 @@ let solve
 ;
 
 let describe
-    : Int -> CwDef -> Bool -> IO Bool
+    : Int -> Engine:CwDef -> Bool -> IO Bool
     = @ n, d, dashing -> Time:monotonic
         > bind < @ t0 ->
             return (solve (Engine:build d) dashing)
@@ -141,7 +144,7 @@ let describe
     ;
 ;
 
-let report : Int -> CwDef -> Bool -> (String * Int) -> Float -> IO Bool
+let report : Int -> Engine:CwDef -> Bool -> (String * Int) -> Float -> IO Bool
     = @? n, d $ (name * _ * par * _), dashing, (r * _), secs ->
         cond (is_solution r)
             (println (flatten [show n, ". ", name, cond dashing "" " [no dash]", ": ", show (len r), " turns (par ", show par, cond (par_ok par dashing (len r)) ")" ") PAR IS WRONG", ", ", show secs, " s  ", r]) > then flush > then < return < par_ok par dashing < len r)
@@ -158,19 +161,19 @@ let is_solution
 ;
 
 let nth_def
-    : Int -> CwDef
+    : Int -> Engine:CwDef
     = @ n -> Engine:nth_or (Engine:first_of ("" * ("" * (0 * ([] * []))))  Levels:all) (pred n) Levels:all;
 ;
 
 let run_all
-    : Int -> List CwDef -> Bool -> IO Bool
+    : Int -> List Engine:CwDef -> Bool -> IO Bool
     = @ ? _, [], _                       -> return Bool:True
         ? n, List:Cons (d * ds), dashing ->
             bind (@ok -> bind (return ~ and ok) (run_all (succ n) ds dashing);) (describe n d dashing);
 ;
 
 # the same level with every character that `gone` accepts turned into plain floor
-let without : (Char -> Bool) -> CwDef -> CwDef
+let without : (Char -> Bool) -> Engine:CwDef -> Engine:CwDef
     = @? gone, (name * hint * par * rows * turs) ->
     (name * hint * par * (map (map (@c -> cond (gone c) '.' c;))) rows * turs);
 ;
@@ -192,12 +195,12 @@ let is_spike
 
 # turns to finish, or -1
 let turns_of
-    : CwDef -> Int
+    : Engine:CwDef -> Int
     = ((solution_turns ~ fst) ~ flip solve Bool:True) ~ Engine:build
 ;
 
 let turns_of_nodash
-    : CwDef -> Int
+    : Engine:CwDef -> Int
     = ((solution_turns ~ fst) ~ flip solve Bool:False) ~ Engine:build
 ;
 
@@ -212,11 +215,11 @@ let effect
     = @base, other -> cond (ls other 0) "impossible" (show other);
 ;
 
-let check_level : Int -> CwDef -> IO Bool
+let check_level : Int -> Engine:CwDef -> IO Bool
     = @ n, d -> check_with n d < turns_of d ;
 ;
 
-let check_with : Int -> CwDef -> Int -> IO Bool
+let check_with : Int -> Engine:CwDef -> Int -> IO Bool
     = @? n, d $ (name * _), base ->
         println (flatten [
             Str:pad_left 2 ' ' < show n,
@@ -232,7 +235,7 @@ let check_with : Int -> CwDef -> Int -> IO Bool
 ;
 
 let check_all
-    : Int -> List CwDef -> IO Bool
+    : Int -> List Engine:CwDef -> IO Bool
     = @ n -> @
         ? []                 -> return Bool:True
         ? List:Cons (d * ds) ->
@@ -285,6 +288,6 @@ let file_level
 ;
 
 let file_def
-    : List String -> CwDef
+    : List String -> Engine:CwDef
     = @ rows -> ("map" * ("" * (0 * (rows * map (const (3 * 1)) (range 0 20))))) ;
 ;

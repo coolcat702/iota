@@ -6,33 +6,36 @@ import std/ansi.iota
 import std/str.iota
 import std/search.iota
 
-type Field a =
-    TextF (String * Int)           : Field String # label, min chars
-  + IntF (String * Int * Int)      : Field Int    # label, min, max
-  + YesNoF String                  : Field Bool   # label
-  + ChoiceF (String * List String) : Field String # label, choices
+let Field : (a : Type) -> Type
+    = TextF + IntF + YesNoF + ChoiceF
+& TextF : (String * Int) -> Field String           # label, min chars
+& IntF : (String * Int * Int) -> Field Int         # label, min, max
+& YesNoF : String -> Field Bool                    # label
+& ChoiceF : (String * List String) -> Field String # label, choices
 ;
 
 # how to ask, how to show an answer
-type Form a = Form (IO a * (a -> List String));
+let Form : (a : Type) -> Type
+    = Form
+& Form : (IO a * (a -> List String)) -> Form a
+;
 
 let print_nl : IO Unit = putstrln "";
 
-let asker a : Form a -> IO a
-    = @? Form (go * _) -> go;
+let asker : [a : Type] -> Form a -> IO a
+    = @? :Form (go * _) -> go;
 ;
 
-let shower a : Form a -> a -> List String
-    = @? Form (_ * show_it) -> show_it;
+let shower : [a : Type] -> Form a -> a -> List String
+    = @? :Form (_ * show_it) -> show_it;
 ;
 
-let leaf a : Field a -> Form a
-    = @f -> Form (ask_field f * (@v -> [describe f v];));
+let leaf : [a : Type] -> Field a -> Form a
+    = @f -> :Form (ask_field f * (@v -> [describe f v];));
 ;
-
 # the answer to `both l r` is the answer to `l` and the answer to `r`
-let both a b : Form a -> Form b -> Form (a * b)
-    = @l, r -> Form (
+let both : [a : Type] -> [b : Type] -> Form a -> Form b -> Form (a * b)
+    = @l, r -> :Form (
         (asker l > bind (@x -> asker r > bind (return ~ pair x);))
       * (fork append (shower l ~ fst) (shower r ~ rst))
     );
@@ -99,7 +102,7 @@ let read_answer : String -> IO String
         read_line > bind got_line;
 ;
 
-let ask_until a : String -> (String -> Either String a) -> IO a
+let ask_until : [a : Type] -> String -> (String -> Either String a) -> IO a
     = @prompt, question ->
         read_answer prompt > bind (@raw ->
             @ ? Either:Right v  -> return v
@@ -169,7 +172,7 @@ let list_options : Int -> List String -> IO Unit
 
 # Asks one question. Each branch returns exactly the type its constructor promises: in the
 # `IntF` branch the checker knows `a` is `Int`, so `ask_until` there has to give an `IO Int`.
-let ask_field a : Field a -> IO a
+let ask_field : [a : Type] -> Field a -> IO a
     = @ ? Field:TextF (label * at_least) ->
             ask_until (question label "") (parse_text at_least)
 
@@ -192,7 +195,7 @@ let row : String -> String -> String
     = @label, value -> flatten ["  ", Str:pad_right 30 ' ' label, Ansi:bold value];
 ;
 
-let describe a : Field a -> a -> String
+let describe : [a : Type] -> Field a -> a -> String
     = @ ? Field:TextF (label * _), v          -> row label v
         ? Field:IntF (label * _), v           -> row label (show v)
         ? Field:YesNoF label, v               -> row label (cond v "yes" "no")

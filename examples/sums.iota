@@ -1,7 +1,7 @@
 module Main |=
 
 let describe : (Int + String) -> String
-    = @ ? (n +) -> concat "number " (snow n)
+    = @ ? (n +) -> concat "number " (show n)
         ? (+ s) -> concat "string " s;
 ;
 

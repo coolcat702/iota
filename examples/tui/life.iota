@@ -21,8 +21,8 @@ module Main |=
 import std/ansi.iota
 import std/term.iota
 
-type Cell = Int * Int;
-type World = List Cell;
+let Cell : Type = Int * Int;
+let World : Type = List Cell;
 
 let width : Int = 40;
 
@@ -210,7 +210,7 @@ let erase_last : String -> String
 let loop : Int -> World -> Int -> Int -> Int -> Int -> String -> String -> IO Unit
     = @ g, w, vx, vy, cx, cy, input, message ->
         draw g w vx vy cx cy input message > then
-      < Term:read_key > bind @ key->
+      < Term:read_key > bind @key ->
             handle_key g w vx vy cx cy input message key;
     ;
 ;

@@ -17,7 +17,17 @@ module Ansi |=
 import std/str.iota
 
 export Color
-type Color = Black + Red + Green + Yellow + Blue + Magenta + Cyan + White;
+let Color : Type
+    = Black + Red + Green + Yellow + Blue + Magenta + Cyan + White
+& Black : Color
+& Red : Color
+& Green : Color
+& Yellow : Color
+& Blue : Color
+& Magenta : Color
+& Cyan : Color
+& White : Color
+;
 
 let color_index : Color -> Int
     = @ ? Color:Black   -> 0

@@ -6,10 +6,10 @@ module Raylib |=
 import std/ffi.iota
 
 export Color
-type Color = UInt8 * UInt8 * UInt8 * UInt8;
+let Color : Type = FFI:UInt8 * FFI:UInt8 * FFI:UInt8 * FFI:UInt8;
 
 export Vector2
-type Vector2 = Float32 * Float32;
+let Vector2 : Type = FFI:Float32 * FFI:Float32;
 
 export ray_white
 let ray_white : Color = 245 * 245 * 245 * 255;
@@ -22,11 +22,11 @@ let maroon : Color = 190 * 33 * 55 * 255;
 
 export init_window
 extern "raylib" "InitWindow"
-let init_window : Int32 -> Int32 -> String -> IO Unit = _;
+let init_window : FFI:Int32 -> FFI:Int32 -> String -> IO Unit = _;
 
 export set_target_fps
 extern "raylib" "SetTargetFPS"
-let set_target_fps : Int32 -> IO Unit = _;
+let set_target_fps : FFI:Int32 -> IO Unit = _;
 
 export window_should_close
 extern "raylib" "WindowShouldClose"
@@ -46,11 +46,11 @@ let clear_background : Color -> IO Unit = _;
 
 export draw_text
 extern "raylib" "DrawText"
-let draw_text : String -> Int32 -> Int32 -> Int32 -> Color -> IO Unit = _;
+let draw_text : String -> FFI:Int32 -> FFI:Int32 -> FFI:Int32 -> Color -> IO Unit = _;
 
 export draw_circle_v
 extern "raylib" "DrawCircleV"
-let draw_circle_v : Vector2 -> Float32 -> Color -> IO Unit = _;
+let draw_circle_v : Vector2 -> FFI:Float32 -> Color -> IO Unit = _;
 
 export close_window
 extern "raylib" "CloseWindow"
@@ -60,54 +60,54 @@ export light_gray
 let light_gray : Color = 200 * 200 * 200 * 255;
 
 export key_space
-let key_space : Int32 = 32;
+let key_space : FFI:Int32 = 32;
 
 export key_right
-let key_right : Int32 = 262;
+let key_right : FFI:Int32 = 262;
 
 export key_left
-let key_left : Int32 = 263;
+let key_left : FFI:Int32 = 263;
 
 export key_r
-let key_r : Int32 = 82;
+let key_r : FFI:Int32 = 82;
 
 export get_time
 extern "raylib" "GetTime"
-let get_time : IO Float64 = _;
+let get_time : IO FFI:Float64 = _;
 
 export is_key_pressed
 extern "raylib" "IsKeyPressed"
-let is_key_pressed : Int32 -> IO Bool = _;
+let is_key_pressed : FFI:Int32 -> IO Bool = _;
 
 export draw_rectangle
 extern "raylib" "DrawRectangle"
-let draw_rectangle : Int32 -> Int32 -> Int32 -> Int32 -> Color -> IO Unit = _;
+let draw_rectangle : FFI:Int32 -> FFI:Int32 -> FFI:Int32 -> FFI:Int32 -> Color -> IO Unit = _;
 
 export draw_rectangle_lines
 extern "raylib" "DrawRectangleLines"
-let draw_rectangle_lines : Int32 -> Int32 -> Int32 -> Int32 -> Color -> IO Unit = _;
+let draw_rectangle_lines : FFI:Int32 -> FFI:Int32 -> FFI:Int32 -> FFI:Int32 -> Color -> IO Unit = _;
 
 export draw_circle
 extern "raylib" "DrawCircle"
-let draw_circle : Int32 -> Int32 -> Float32 -> Color -> IO Unit = _;
+let draw_circle : FFI:Int32 -> FFI:Int32 -> FFI:Float32 -> Color -> IO Unit = _;
 
 export draw_circle_lines
 extern "raylib" "DrawCircleLines"
-let draw_circle_lines : Int32 -> Int32 -> Float32 -> Color -> IO Unit = _;
+let draw_circle_lines : FFI:Int32 -> FFI:Int32 -> FFI:Float32 -> Color -> IO Unit = _;
 
 export draw_line
 extern "raylib" "DrawLine"
-let draw_line : Int32 -> Int32 -> Int32 -> Int32 -> Color -> IO Unit = _;
+let draw_line : FFI:Int32 -> FFI:Int32 -> FFI:Int32 -> FFI:Int32 -> Color -> IO Unit = _;
 
 # ---- audio ----
 
 # a Wave is (frameCount, sampleRate, sampleSize, channels, data)
 export Wave
-type Wave = UInt32 * UInt32 * UInt32 * UInt32 * Ptr Int16;
+let Wave : Type = FFI:UInt32 * FFI:UInt32 * FFI:UInt32 * FFI:UInt32 * Ptr FFI:Int16;
 
 # a Sound is an AudioStream (buffer, processor, sampleRate, sampleSize, channels) and a frame count
 export Sound
-type Sound = (Ptr Int8 * Ptr Int8 * UInt32 * UInt32 * UInt32) * UInt32;
+let Sound : Type = (Ptr FFI:Int8 * Ptr FFI:Int8 * FFI:UInt32 * FFI:UInt32 * FFI:UInt32) * FFI:UInt32;
 
 export init_audio_device
 extern "raylib" "InitAudioDevice"
@@ -127,27 +127,27 @@ let play_sound : Sound -> IO Unit = _;
 
 export set_sound_volume
 extern "raylib" "SetSoundVolume"
-let set_sound_volume : Sound -> Float32 -> IO Unit = _;
+let set_sound_volume : Sound -> FFI:Float32 -> IO Unit = _;
 
 # ---- window scaling ----
 
 export Camera
-type Camera = (Float32 * Float32) * (Float32 * Float32) * Float32 * Float32;
+let Camera : Type = (FFI:Float32 * FFI:Float32) * (FFI:Float32 * FFI:Float32) * FFI:Float32 * FFI:Float32;
 
 export set_config_flags
 extern "raylib" "SetConfigFlags"
-let set_config_flags : Int32 -> IO Unit = _;
+let set_config_flags : FFI:Int32 -> IO Unit = _;
 
 export flag_window_resizable
-let flag_window_resizable : Int32 = 4;
+let flag_window_resizable : FFI:Int32 = 4;
 
 export get_screen_width
 extern "raylib" "GetScreenWidth"
-let get_screen_width : IO Int32 = _;
+let get_screen_width : IO FFI:Int32 = _;
 
 export get_screen_height
 extern "raylib" "GetScreenHeight"
-let get_screen_height : IO Int32 = _;
+let get_screen_height : IO FFI:Int32 = _;
 
 export begin_mode_2d
 extern "raylib" "BeginMode2D"

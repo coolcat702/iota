@@ -11,16 +11,35 @@ module Main |=
 
 import clockwork/engine.iota
 import clockwork/levels.iota
+import Engine:CwDef as CwDef
+import Engine:CwLevel as CwLevel
+import Engine:CwState as CwState
+import Engine:Pt as Pt
 import std/ansi.iota
 import std/term.iota
 import std/time.iota
 import std/str.iota
 import std/search.iota
 
-type GAct = GMove Int + GDash Int + GWait + GUndo + GRestart + GMenu + GDashMode + GRedraw + GNone;
+let GAct : Type
+    = GMove + GDash + GWait + GUndo + GRestart + GMenu + GDashMode + GRedraw + GNone
+& GMove : Int -> GAct
+& GDash : Int -> GAct
+& GWait : GAct
+& GUndo : GAct
+& GRestart : GAct
+& GMenu : GAct
+& GDashMode : GAct
+& GRedraw : GAct
+& GNone : GAct
+;
 
 # won is (state, undos)
-type Outcome = LevelWon (CwState * Int) + LevelQuit;
+let Outcome : Type
+    = LevelWon + LevelQuit
+& LevelWon : (CwState * Int) -> Outcome
+& LevelQuit : Outcome
+;
 
 # ======================================================================================
 # Colors
@@ -525,7 +544,7 @@ let is_eof : Key -> Bool
 ;
 
 # best turns so far for each level, 0 for one not finished yet
-let update_nth a : Int -> (a -> a) -> List a -> List a
+let update_nth : [a : Type] -> Int -> (a -> a) -> List a -> List a
     = @ ? _, _, []                 -> []
         ? 0, f, List:Cons (x * xs) -> List:Cons (f x * xs)
         ? i, f, List:Cons (x * xs) -> List:Cons (x * update_nth (pred i) f xs);
@@ -543,7 +562,16 @@ let first_unfinished : List Int -> Int
 # Menus
 # ======================================================================================
 
-type MAct = MPrev + MNext + MAccept + MPick Int + MLeave + MRedraw + MIgnore;
+let MAct : Type
+    = MPrev + MNext + MAccept + MPick + MLeave + MRedraw + MIgnore
+& MPrev : MAct
+& MNext : MAct
+& MAccept : MAct
+& MPick : Int -> MAct
+& MLeave : MAct
+& MRedraw : MAct
+& MIgnore : MAct
+;
 
 let menu_char : Char -> MAct
     = @ ? 'i' -> MAct:MPrev

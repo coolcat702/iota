@@ -2,6 +2,7 @@ module Audio |=
 
 import balls.iota
 import raylib.iota
+import Raylib:Sound as Sound
 import std/ffi.iota
 import std/math.iota
 import std/search.iota
@@ -9,13 +10,13 @@ import std/search.iota
 let rate : Int = 22050;
 
 extern "iota" "alloc"
-let alloc_i16 : Int -> IO (Ptr Int16) = _;
+let alloc_i16 : Int -> IO (Ptr FFI:Int16) = _;
 
 extern "iota" "offset"
-let offset_i16 : Ptr Int16 -> Int -> IO (Ptr Int16) = _;
+let offset_i16 : Ptr FFI:Int16 -> Int -> IO (Ptr FFI:Int16) = _;
 
 extern "iota" "store"
-let store_i16 : Ptr Int16 -> Int16 -> IO Unit = _;
+let store_i16 : Ptr FFI:Int16 -> FFI:Int16 -> IO Unit = _;
 
 # a sample is a number in -32000 to 32000
 
@@ -82,7 +83,7 @@ let thud : Int -> Float
 
 # ---- turning a waveform into a Sound ----
 
-let fill : Ptr Int16 -> Int -> Int -> (Int -> Float) -> IO Unit
+let fill : Ptr FFI:Int16 -> Int -> Int -> (Int -> Float) -> IO Unit
     = @buf, i, n, f -> cond (gre i n) (return unit)
         < bind (@q -> store_i16 q (clamp (sub 0 32000) 32000 (float_to_int (f i))) > then < fill buf (succ i) n f;)
             (offset_i16 buf i);
@@ -105,22 +106,29 @@ let all_sounds : List (IO Sound) -> IO (List Sound)
 
 # the three bass notes of the loop, in C minor: C, Ab and Bb
 export Chord
-type Chord = Tonic + Sixth + Seventh;
+let Chord : Type
+    = Tonic + Sixth + Seventh
+& Tonic : Chord
+& Sixth : Chord
+& Seventh : Chord
+;
 
 export Voice
-type Voice
-    = Note Ball      # each ball plays its own note on its lit beats
-    + Chime          # something collected
-    + Thud           # something hurt
-    + Kick
-    + Hat
-    + Clap
-    + Bass Chord;
+let Voice : Type
+    = Note + Chime + Thud + Kick + Hat + Clap + Bass
+& Note : Ball -> Voice             # each ball plays its own note on its lit beats
+& Chime : Voice                    # something collected
+& Thud : Voice                     # something hurt
+& Kick : Voice
+& Hat : Voice
+& Clap : Voice
+& Bass : Chord -> Voice
+;
 
 export Bank
-type Bank = Voice -> Sound;
+let Bank : Type = Voice -> Sound;
 
-let with_sound a : Float -> Int -> (Int -> Float) -> (Sound -> IO a) -> IO a
+let with_sound : [a : Type] -> Float -> Int -> (Int -> Float) -> (Sound -> IO a) -> IO a
     = @vol, n, f, k -> bind k (load vol n f);
 ;
 

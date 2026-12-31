@@ -4,6 +4,7 @@ module Levels |=
 # (period, turns until the first shot) for each turret in reading order.
 
 import engine.iota
+import Engine:CwDef as CwDef
 
 let level
     : String -> String -> Int -> List String -> List (Int * Int) -> CwDef

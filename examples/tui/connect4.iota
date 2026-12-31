@@ -9,15 +9,33 @@ import std/time.iota
 import std/str.iota
 import std/search.iota
 
-type Level = Easy + Medium + Hard;
+let Level : Type
+    = Easy + Medium + Hard
+& Easy : Level
+& Medium : Level
+& Hard : Level
+;
 
-type Opp = Human + Bot Level;
+let Opp : Type
+    = Human + Bot
+& Human : Opp
+& Bot : Level -> Opp
+;
 
 # what a key press means
-type Act = GoPrev + GoNext + Accept + PickNum Int + Leave + Redraw + Ignore;
+let Act : Type
+    = GoPrev + GoNext + Accept + PickNum + Leave + Redraw + Ignore
+& GoPrev : Act
+& GoNext : Act
+& Accept : Act
+& PickNum : Int -> Act
+& Leave : Act
+& Redraw : Act
+& Ignore : Act
+;
 
 # 1 is red, 2 is yellow
-type Board = List (List Int);
+let Board : Type = List (List Int);
 
 # small helpers
 
@@ -29,17 +47,17 @@ let fill : Int -> Int -> List Int
 ;
 
 # `sliding 4 [1,2,3,4,5]` is [[1,2,3,4], [2,3,4,5]]
-let sliding a : Int -> List a -> List (List a)
+let sliding : [a : Type] -> Int -> List a -> List (List a)
     = @n, xs -> cond (ls (len xs) n) [] (List:Cons (take n xs * sliding n (drop 1 xs)));
 ;
 
-let nth_or a : a -> Int -> List a -> a
+let nth_or : [a : Type] -> a -> Int -> List a -> a
     = @ ? d, _, []                 -> d
         ? _, 0, List:Cons (x * _)  -> x
         ? d, i, List:Cons (_ * xs) -> nth_or d (pred i) xs;
 ;
 
-let update_nth a : Int -> (a -> a) -> List a -> List a
+let update_nth : [a : Type] -> Int -> (a -> a) -> List a -> List a
     = @ ? _, _, []                 -> []
         ? 0, f, List:Cons (x * xs) -> List:Cons (f x * xs)
         ? i, f, List:Cons (x * xs) -> List:Cons (x * update_nth (pred i) f xs);
@@ -111,7 +129,8 @@ let zip4 : List Int -> List Int -> List Int -> List Int -> List (List Int)
 ;
 
 let count_of : Int -> List Int -> Int
-    = len ~ filter ~ eq;
+    = @n, xs -> len (filter (eq n) xs);
+;
 
 # 1 or 2 if that player has four in a row, else 0
 let winner_of : List (List Int) -> Int
@@ -648,7 +667,7 @@ let slide : Board -> Int -> Int -> Int -> String -> IO Unit
     = @b, p, f, t, status ->
         cond (eq f t) (return Unit:Unit)
       < redraw b p (step_toward f t) [] [] status help_game > then
-          < Time:sleep_ms 70) > then
+          < Time:sleep_ms 70 > then
           < slide b p (step_toward f t) t status;
 ;
 

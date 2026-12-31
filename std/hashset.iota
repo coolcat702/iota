@@ -5,7 +5,7 @@ module HashSet |=
 #
 #     import std/hashset.iota
 #
-#     let s : HashSet Int = HashSet:from_list [3, 1, 2, 3] end
+#     let s : HashSet Int = HashSet:from_list [3, 1, 2, 3];
 #     HashSet:member 2 s          # True
 #     HashSet:size s              # 3
 #
@@ -14,120 +14,122 @@ module HashSet |=
 import std/hashmap.iota
 
 export HashSet
-type HashSet a = HS (HashMap a Unit)
+let HashSet : (a : Type) -> Type
+    = HS
+& HS : (HashMap a Unit) -> HashSet a
 ;
 
 export empty
-let empty a
-    : HashSet a
+let empty
+    : [a : Type] -> HashSet a
     = HashSet:HS HashMap:empty
 ;
 
 export inner
-let inner a
-    : HashSet a -> HashMap a Unit
+let inner
+    : [a : Type] -> HashSet a -> HashMap a Unit
     = @
         ? HashSet:HS m -> m
     ;
 ;
 
 export singleton
-let singleton (a : Hashable, Eqable)
-    : a -> HashSet a
+let singleton
+    : [a : Hashable, Eqable] -> a -> HashSet a
     = flip insert empty
 ;
 
 export from_list
-let from_list (a : Hashable, Eqable)
-    : List a -> HashSet a
+let from_list
+    : [a : Hashable, Eqable] -> List a -> HashSet a
     = foldl (flip insert) empty
 ;
 
 export size
-let size a
-    : HashSet a -> Int
+let size
+    : [a : Type] -> HashSet a -> Int
     = HashMap:size ~ inner
 ;
 
 export is_empty
-let is_empty a
-    : HashSet a -> Bool
+let is_empty
+    : [a : Type] -> HashSet a -> Bool
     = HashMap:is_empty ~ inner
 ;
 
 export member
-let member (a : Hashable, Eqable)
-    : a -> HashSet a -> Bool
+let member
+    : [a : Hashable, Eqable] -> a -> HashSet a -> Bool
     = (~ inner) ~ HashMap:member
 ;
 
 export insert
-let insert (a : Hashable, Eqable)
-    : a -> HashSet a -> HashSet a
+let insert
+    : [a : Hashable, Eqable] -> a -> HashSet a -> HashSet a
     = flip (comp ~ (HashSet:HS ~) ~ (flip HashMap:insert unit)) inner
 ;
 
 export remove
-let remove (a : Hashable, Eqable)
-    : a -> HashSet a -> HashSet a
+let remove
+    : [a : Hashable, Eqable] -> a -> HashSet a -> HashSet a
     = @ x, s -> HashSet:HS (HashMap:remove x (inner s)) ;
 ;
 
 # `fold f acc s` calls `f acc x` for every element.
 export fold
-let fold a b
-    : (b -> a -> b) -> b -> HashSet a -> b
+let fold
+    : [a : Type] -> [b : Type] -> (b -> a -> b) -> b -> HashSet a -> b
     = @ f, acc, s -> HashMap:fold (@ r, x, u -> f r x ;) acc (inner s) ;
 ;
 
 export to_list
-let to_list a
-    : HashSet a -> List a
+let to_list
+    : [a : Type] -> HashSet a -> List a
     = HashMap:keys ~ inner
 ;
 
 export filter
-let filter (a : Hashable, Eqable)
-    : (a -> Bool) -> HashSet a -> HashSet a
+let filter
+    : [a : Hashable, Eqable] -> (a -> Bool) -> HashSet a -> HashSet a
     = @ p, s -> HashSet:HS (HashMap:filter (@ x, u -> p x ;) (inner s)) ;
 ;
 
 export union
-let union (a : Hashable, Eqable)
-    : HashSet a -> HashSet a -> HashSet a
+let union
+    : [a : Hashable, Eqable] -> HashSet a -> HashSet a -> HashSet a
     = fold (flip insert)
 ;
 
 # the elements of both sets
 export intersection
-let intersection (a : Hashable, Eqable)
-    : HashSet a -> HashSet a -> HashSet a
+let intersection
+    : [a : Hashable, Eqable] -> HashSet a -> HashSet a -> HashSet a
     = flip < filter ~ flip member
 ;
 
 # the elements of the first set that are not in the second
 export difference
-let difference (a : Hashable, Eqable)
-    : HashSet a -> HashSet a -> HashSet a
+let difference
+    : [a : Hashable, Eqable] -> HashSet a -> HashSet a -> HashSet a
     = flip < filter ~ (not ~) ~ (flip member)
 ;
 
 # every element of the first set is in the second
 export is_subset
-let is_subset (a : Hashable, Eqable)
-    : HashSet a -> HashSet a -> Bool
+let is_subset
+    : [a : Hashable, Eqable] -> HashSet a -> HashSet a -> Bool
     = @ x, y -> fold (flip < and ~ flip member y) Bool:True x ;
 ;
 
 instance Showable (HashSet a) |=
-    let show (a : Showable)
-        : HashSet a -> String
+    let show
+        : [a : Showable] -> HashSet a -> String
         = @ s -> concat "{" (concat (HashSet:show_items (HashSet:to_list s)) "}") ;
     ;
 ;
 
-let show_items (a : Showable)
-    : List a -> String
+let show_items
+    : [a : Showable] -> List a -> String
     = @
         ? []                  -> []
         ? List:Cons (x * [])  -> show x

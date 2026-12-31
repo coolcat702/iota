@@ -7,8 +7,8 @@ module Search |=
 # Predicates come first and the list last, so they pipe: `xs > Search:find even`.
 
 export find
-let find a
-    : (a -> Bool) -> List a -> Maybe a
+let find
+    : [a : Type] -> (a -> Bool) -> List a -> Maybe a
     = @
         ? _, []                 -> Maybe:Nil
         ? p, List:Cons (x * xs) -> cond (p x) (Maybe:Val x) (find p xs)
@@ -17,13 +17,13 @@ let find a
 
 # Position of the first element satisfying the predicate.
 export find_index
-let find_index a
-    : (a -> Bool) -> List a -> Maybe Int
+let find_index
+    : [a : Type] -> (a -> Bool) -> List a -> Maybe Int
     = @ p, xs -> find_index_from p 0 xs ;
 ;
 
-let find_index_from a
-    : (a -> Bool) -> Int -> List a -> Maybe Int
+let find_index_from
+    : [a : Type] -> (a -> Bool) -> Int -> List a -> Maybe Int
     = @
         ? _, _, []                 -> Maybe:Nil
         ? p, i, List:Cons (x * xs) -> cond (p x) (Maybe:Val i) (find_index_from p (succ i) xs)
@@ -32,13 +32,13 @@ let find_index_from a
 
 # Every position whose element satisfies the predicate.
 export find_indices
-let find_indices a
-    : (a -> Bool) -> List a -> List Int
+let find_indices
+    : [a : Type] -> (a -> Bool) -> List a -> List Int
     = flip find_indices_from 0
 ;
 
-let find_indices_from a
-    : (a -> Bool) -> Int -> List a -> List Int
+let find_indices_from
+    : [a : Type] -> (a -> Bool) -> Int -> List a -> List Int
     = @
         ? _, _, []                 -> []
         ? p, i, List:Cons (x * xs) ->
@@ -50,8 +50,8 @@ let find_indices_from a
 ;
 
 export any
-let any a
-    : (a -> Bool) -> List a -> Bool
+let any
+    : [a : Type] -> (a -> Bool) -> List a -> Bool
     = @
         ? _, []                 -> Bool:False
         ? p, List:Cons (x * xs) -> or (p x) (any p xs)
@@ -59,8 +59,8 @@ let any a
 ;
 
 export all
-let all a
-    : (a -> Bool) -> List a -> Bool
+let all
+    : [a : Type] -> (a -> Bool) -> List a -> Bool
     = @
         ? _, []                 -> Bool:True
         ? p, List:Cons (x * xs) -> and (p x) (all p xs)
@@ -68,21 +68,21 @@ let all a
 ;
 
 export count
-let count a
-    : (a -> Bool) -> List a -> Int
+let count
+    : [a : Type] -> (a -> Bool) -> List a -> Int
     = len ~ filter
 ;
 
 # `contains x xs`
 export contains
-let contains (a : Eqable)
-    : a -> List a -> Bool
+let contains
+    : [a : Eqable] -> a -> List a -> Bool
     = any ~ eq
 ;
 
 export last
-let last a
-    : List a -> Maybe a
+let last
+    : [a : Type] -> List a -> Maybe a
     = @
         ? []                  -> Maybe:Nil
         ? List:Cons (x * [])  -> Maybe:Val x
@@ -92,8 +92,8 @@ let last a
 
 # Everything but the last element.
 export init
-let init a
-    : List a -> List a
+let init
+    : [a : Type] -> List a -> List a
     = @
         ? []                  -> []
         ? List:Cons (_ * [])  -> []
@@ -102,8 +102,8 @@ let init a
 ;
 
 export drop_while
-let drop_while a
-    : (a -> Bool) -> List a -> List a
+let drop_while
+    : [a : Type] -> (a -> Bool) -> List a -> List a
     = @
         ? _, []                 -> []
         ? p, List:Cons (x * xs) -> cond (p x) (drop_while p xs) (List:Cons (x * xs))
@@ -112,41 +112,41 @@ let drop_while a
 
 # `partition p xs` is (the elements satisfying p, the rest), each in order.
 export partition
-let partition a
-    : (a -> Bool) -> List a -> (List a * List a)
+let partition
+    : [a : Type] -> (a -> Bool) -> List a -> (List a * List a)
     = @ p, xs -> (filter p xs * filter (not ~ p) xs) ;
 ;
 
 # The smallest / largest element, `Nil` for an empty list.
 export minimum
-let minimum (a : Orderable)
-    : List a -> Maybe a
+let minimum
+    : [a : Orderable] -> List a -> Maybe a
     = pick ls
 ;
 
 export maximum
-let maximum (a : Orderable)
-    : List a -> Maybe a
+let maximum
+    : [a : Orderable] -> List a -> Maybe a
     = pick gr
 ;
 
 # the element for which `key` is smallest (the first one on ties)
 export minimum_on
-let minimum_on a (k : Orderable)
-    : (a -> k) -> List a -> Maybe a
+let minimum_on
+    : [a : Type] -> [k : Orderable] -> (a -> k) -> List a -> Maybe a
     = pick ~ over ls
 ;
 
 export maximum_on
-let maximum_on a (k : Orderable)
-    : (a -> k) -> List a -> Maybe a
+let maximum_on
+    : [a : Type] -> [k : Orderable] -> (a -> k) -> List a -> Maybe a
     = pick ~ over gr
 ;
 
 # keeps the winner of `better x y` ("x beats y") over the whole list
 export pick
-let pick a
-    : (a -> a -> Bool) -> List a -> Maybe a
+let pick
+    : [a : Type] -> (a -> a -> Bool) -> List a -> Maybe a
     = @
         ? _, []                 -> Maybe:Nil
         ? b, List:Cons (x * xs) -> Maybe:Val (foldl (@ best, y -> cond (b y best) y best ;) x xs)
@@ -156,8 +156,8 @@ let pick a
 # Removes every duplicate, keeping first occurrences (O(n^2); use Sort:sort_unique or a
 # HashSet for big lists).
 export unique
-let unique (a : Eqable)
-    : List a -> List a
+let unique
+    : [a : Eqable] -> List a -> List a
     = @
         ? []                 -> []
         ? List:Cons (x * xs) -> List:Cons (x * unique (filter (neq x) xs))
@@ -179,21 +179,21 @@ let partition_point
 ;
 
 export nth_or
-let nth_or a
-    : Int -> a -> List a -> a
+let nth_or
+    : [a : Type] -> Int -> a -> List a -> a
     = @ i, d, xs -> or_else d (idx xs i) ;
 ;
 
 export idx
-let idx a
-    : List a -> Int -> Maybe a
+let idx
+    : [a : Type] -> List a -> Int -> Maybe a
     = @ xs -> 
         @ n ->
             cond (ls n 0) Maybe:Nil (go xs n)
         ;
     ;
-& go a
-    : List a -> Int -> Maybe a
+& go
+    : [a : Type] -> List a -> Int -> Maybe a
     = @
         ? [], _ -> Maybe:Nil
         ? List:Cons(x * _), 0 -> Maybe:Val x
@@ -202,8 +202,8 @@ let idx a
 ;
 
 export wrapping_idx
-let wrapping_idx a
-    : List a -> Int -> Maybe a
+let wrapping_idx
+    : [a : Type] -> List a -> Int -> Maybe a
     = @ xs -> 
         @ n ->
             idx xs (mod n (len xs))
