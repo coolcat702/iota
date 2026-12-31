@@ -1,0 +1,155 @@
+module TermUtil |=
+
+# Operations on kernel terms that the elaborator needs (`src/elab/termutil.rs`): shifting,
+# substitution, mapping over universe levels, and the structural traversal they share.
+#
+# `Arity` is a function `Name -> Int -> Int`: the number of fields of constructor `i` of data
+# type `d`, so a branch body knows how many binders it sits under. The elaborator passes the
+# kernel's `field_count`.
+#
+# Differences from the Rust module:
+#
+#   - A callback is an ordinary Iota function taking the child and its binder depth.
+#   - `levels_of` is a direct traversal that collects levels in the same order as `map_levels`,
+#     so it does not need a mutable list.
+
+import ../dtt/level.iota
+import ../dtt/term.iota
+
+# Rebuild `t` with `f` applied to each child (with the binder depth at that child).
+export map_children
+let map_children : Term -> Int -> (Terms:Name -> Int -> Int) -> (Term -> Int -> Term) -> Term
+    = @ ? t $ Term:TVar _, _, _, _ -> t
+        ? t $ Term:TGlobal _, _, _, _ -> t
+        ? t $ Term:TType _, _, _, _ -> t
+        ? t $ Term:TLit _, _, _, _ -> t
+        ? t $ Term:TData _, _, _, _ -> t
+        ? t $ Term:TCon _, _, _, _ -> t
+        ? t $ Term:TPrim _, _, _, _ -> t
+        ? t $ Term:TMeta _, _, _, _ -> t
+        ? t $ Term:TStuck _, _, _, _ -> t
+        ? Term:TPi (q * x * a * b), depth, fc, f ->
+            Term:TPi (q * x * f a depth * f b (add depth 1))
+        ? Term:TSigma (q * x * a * b), depth, fc, f ->
+            Term:TSigma (q * x * f a depth * f b (add depth 1))
+        ? Term:TLam (q * x * b), depth, fc, f ->
+            Term:TLam (q * x * f b (add depth 1))
+        ? Term:TApp (a * b), depth, fc, f ->
+            Term:TApp (f a depth * f b depth)
+        ? Term:TPair (a * b), depth, fc, f ->
+            Term:TPair (f a depth * f b depth)
+        ? Term:TFst a, depth, fc, f -> Term:TFst (f a depth)
+        ? Term:TSnd a, depth, fc, f -> Term:TSnd (f a depth)
+        ? Term:TLet (x * a * v * b), depth, fc, f ->
+            Term:TLet (x * f a depth * f v depth * f b (add depth 1))
+        ? Term:TUsing (e * hs), depth, fc, f ->
+            Term:TUsing (f e depth * map (@h -> f h depth ;) hs)
+        ? Term:TCase (data * scrut * motive * branches), depth, fc, f ->
+            Term:TCase (data * f scrut depth * f motive depth * map_branches branches data depth fc f)
+        ? Term:TSplit (data * v * branches), depth, fc, f ->
+            Term:TSplit (data * v * map_branches branches data depth fc f)
+    ;
+;
+
+let map_branches : List (Int * Term) -> Terms:Name -> Int -> (Terms:Name -> Int -> Int) -> (Term -> Int -> Term) -> List (Int * Term)
+    = @bs, data, depth, fc, f ->
+        map (@b -> (fst b * f (rst b) (add depth (fc data (fst b)))) ;) bs ;
+;
+
+# Shift the free variables of `t` (those at or above `cutoff`) by `d`.
+export shift
+let shift : Term -> Int -> Int -> (Terms:Name -> Int -> Int) -> Term
+    = @t, d, cutoff, fc -> cond (eq d 0) t (shift_step t d cutoff fc) ;
+;
+
+let shift_step : Term -> Int -> Int -> (Terms:Name -> Int -> Int) -> Term
+    = @ ? Term:TVar i, d, cutoff, fc ->
+            cond (gre i cutoff) (Term:TVar (add i d)) (Term:TVar i)
+        ? Term:TSplit (data * v * branches), d, cutoff, fc ->
+            Term:TSplit (data * cond (gre v cutoff) (add v d) v * shift_branches branches data d cutoff fc)
+        ? t, d, cutoff, fc -> map_children t cutoff fc (@c, depth -> shift c d depth fc;)
+    ;
+;
+
+let shift_branches : List (Int * Term) -> Terms:Name -> Int -> Int -> (Terms:Name -> Int -> Int) -> List (Int * Term)
+    = @bs, data, d, cutoff, fc ->
+        map (@b -> (fst b * shift (rst b) d (add cutoff (fc data (fst b))) fc) ;) bs ;
+;
+
+# Replace variable `j` (counted from the outside of `t`) by `r` and lower the variables above
+# it by one: the body of a binder applied to `r`. `r` lives in the context of `t` without the
+# binder.
+export subst
+let subst : Term -> Int -> Term -> (Terms:Name -> Int -> Int) -> Term
+    = @t, j, r, fc -> subst_go t j r 0 fc ;
+;
+
+let subst_go : Term -> Int -> Term -> Int -> (Terms:Name -> Int -> Int) -> Term
+    = @ ? Term:TVar i, j, r, depth, fc ->
+            cond (ls i (add depth j)) (Term:TVar i)
+          < cond (eq i (add depth j)) (shift r depth 0 fc) (Term:TVar (sub i 1))
+        ? Term:TSplit (data * v * branches), j, r, depth, fc ->
+            Term:TSplit (data * subst_var v j r depth fc * subst_branches branches data j r depth fc)
+        ? t, j, r, depth, fc -> map_children t depth fc (@c, d -> subst_go c j r d fc;)
+    ;
+;
+
+let subst_var : Int -> Int -> Term -> Int -> (Terms:Name -> Int -> Int) -> Int
+    = @v, j, r, depth, fc ->
+        cond (ls v (add depth j)) v
+      < cond (eq v (add depth j)) (replacement_var (shift r depth 0 fc) v) (sub v 1)
+    ;
+;
+
+let replacement_var : Term -> Int -> Int
+    = @ ? Term:TVar v, _ -> v
+        ? _, old -> old
+    ;
+;
+
+let subst_branches : List (Int * Term) -> Terms:Name -> Int -> Term -> Int -> (Terms:Name -> Int -> Int) -> List (Int * Term)
+    = @bs, data, j, r, depth, fc ->
+        map (@b -> (fst b * subst_go (rst b) j r (add depth (fc data (fst b))) fc) ;) bs ;
+;
+
+# Apply `f` to every universe level in the term.
+export map_levels
+let map_levels : Term -> (Terms:Name -> Int -> Int) -> (Level -> Level) -> Term
+    = @ ? Term:TType l, fc, f -> Term:TType (f l)
+        ? Term:TGlobal (n * lv), fc, f -> Term:TGlobal (n * map f lv)
+        ? Term:TData (n * lv), fc, f -> Term:TData (n * map f lv)
+        ? Term:TCon (n * i * lv), fc, f -> Term:TCon (n * i * map f lv)
+        ? t, fc, f -> map_children t 0 fc (@c, d -> map_levels c fc f;)
+    ;
+;
+
+# Every universe level mentioned in the term, in the order `map_levels` visits them.
+export levels_of
+let levels_of : Term -> (Terms:Name -> Int -> Int) -> List Level
+    = @ ? Term:TVar _, _ -> []
+        ? Term:TGlobal (_ * lv), _ -> lv
+        ? Term:TType l, _ -> [l]
+        ? Term:TPi (_ * _ * a * b), fc -> append (levels_of a fc) (levels_of b fc)
+        ? Term:TSigma (_ * _ * a * b), fc -> append (levels_of a fc) (levels_of b fc)
+        ? Term:TLam (_ * _ * b), fc -> levels_of b fc
+        ? Term:TApp (a * b), fc -> append (levels_of a fc) (levels_of b fc)
+        ? Term:TPair (a * b), fc -> append (levels_of a fc) (levels_of b fc)
+        ? Term:TFst a, fc -> levels_of a fc
+        ? Term:TSnd a, fc -> levels_of a fc
+        ? Term:TLit _, _ -> []
+        ? Term:TData (_ * lv), _ -> lv
+        ? Term:TCon (_ * _ * lv), _ -> lv
+        ? Term:TPrim _, _ -> []
+        ? Term:TCase (_ * scrut * motive * branches), fc ->
+            append (levels_of scrut fc) (append (levels_of motive fc) (branch_levels branches fc))
+        ? Term:TSplit (_ * _ * branches), fc -> branch_levels branches fc
+        ? Term:TLet (_ * a * v * b), fc -> append (levels_of a fc) (append (levels_of v fc) (levels_of b fc))
+        ? Term:TUsing (e * hs), fc -> append (levels_of e fc) (concat_map (@h -> levels_of h fc ;) hs)
+        ? Term:TMeta _, _ -> []
+        ? Term:TStuck _, _ -> []
+    ;
+;
+
+let branch_levels : List (Int * Term) -> (Terms:Name -> Int -> Int) -> List Level
+    = @bs, fc -> concat_map (@b -> levels_of (rst b) fc ;) bs ;
+;

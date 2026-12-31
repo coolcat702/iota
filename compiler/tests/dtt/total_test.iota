@@ -1,0 +1,208 @@
+# out: True
+# out: False
+# out: True
+# out: False
+# out: True
+# out: 0
+# out: `bad_self` must be total, but its recursive calls do not decrease one argument structurally (pass a field bound by a pattern on that argument)
+# out: `bad_succ` must be total, but its recursive calls do not decrease one argument structurally (pass a field bound by a pattern on that argument)
+# out: `bad_erased` must be total, but its recursive calls do not decrease one argument structurally (pass a field bound by a pattern on that argument)
+# out: 2
+# out: True
+# out: `mut_a` must be total, but it is mutually recursive with another proof: only self-recursion is checked
+module Main |=
+
+# Tests for compiler/src/dtt/total.iota. These port the `totality` cases of `src/elab/tests.rs` to
+# kernel terms: proof families, must_be_total (including erased value binders), structural
+# recursion through a split, non-decreasing calls, and mutual recursion between proofs.
+
+import ../../src/dtt/total.iota
+import ../../src/dtt/data.iota
+import ../../src/dtt/kernel.iota
+import ../../src/dtt/term.iota
+import ../../src/dtt/level.iota
+import ../../src/dtt/namemap.iota
+import std/str.iota
+
+let ty0 : Term = Terms:ty Levels:zero;
+let nat : Term = Terms:data "Nat" [];
+let v : Int -> Term = @ i -> Terms:var i ;;
+
+let pi : Terms:Name -> Term -> Term -> Term
+    = @ x, a, b -> Terms:pi x a b ;
+;
+
+let app : Term -> List Term -> Term
+    = @ f, args -> Terms:app_all f args ;
+;
+
+let g : Terms:Name -> Term
+    = @ n -> Terms:global n [] ;
+;
+
+let lit : Int -> Term
+    = @ n -> Terms:nat n ;
+;
+
+let eq3 : Term -> Term -> Term -> Term
+    = @ a, b, c -> app (Terms:data "Equal" []) [a, b, c] ;
+;
+
+let split : Terms:Name -> Int -> List (Int * Term) -> Term
+    = @ data, x, branches -> Term:TSplit (data * x * branches) ;
+;
+
+let refl : Term = Term:TCon ("Equal" * 0 * []) ;
+
+let decl : Terms:Name -> Term -> List Bool -> List CtorDecl -> DataDecl
+    = @ n, sig, mask, ctors ->
+        DataDecl:DataDecl (n * 0 * sig * mask * ctors * Levels:zero) ;
+;
+
+let ctor : Terms:Name -> Term -> Int -> Int -> CtorDecl
+    = @ n, ty, np, nf -> CtorDecl:CtorDecl (n * ty * np * nf) ;
+;
+
+let def : Term -> Maybe Term -> Bool -> GlobalDef
+    = @ ty, body, dict ->
+        GlobalDef:GlobalDef (0 * ty * body * 0 * Bool:False * dict) ;
+;
+
+# ---- data types ----
+
+let nat_decl : DataDecl
+    = decl "Nat" ty0 []
+        [ ctor "Zero" nat 0 0
+        , ctor "Succ" (pi "_" nat nat) 0 1
+        ]
+;
+
+# Equal A a b, with parameters A and a and index b; Refl : Equal A a a
+let equal_sig : Term
+    = pi "A" ty0 (pi "a" (v 0) (pi "b" (v 1) ty0))
+;
+
+let refl_ty : Term
+    = pi "A" ty0 (pi "a" (v 0) (eq3 (v 1) (v 0) (v 0)))
+;
+
+let equal_decl : DataDecl
+    = decl "Equal" equal_sig [Bool:True, Bool:True, Bool:False]
+        [ctor "Refl" refl_ty 2 0]
+;
+
+let the_datas : NameMap DataDecl
+    = Names:from_list [("Nat" * nat_decl), ("Equal" * equal_decl)]
+;
+
+# ---- definitions ----
+
+# z : Nat -> Equal Nat 0 0 = \n. split n { 0 -> Refl ; Succ k -> z k }
+let z_ty : Term
+    = pi "n" nat (eq3 nat (lit 0) (lit 0))
+;
+
+let z_body : Term
+    = Terms:lam "n"
+        (split "Nat" 0
+            [ (0 * refl)
+            , (1 * app (g "z") [v 0])
+            ])
+;
+
+# spin : Nat -> Nat = \n. spin n (not a proof, so it may loop)
+let spin_ty : Term = pi "n" nat nat;
+let spin_body : Term = Terms:lam "n" (app (g "spin") [v 0]);
+
+# bad_self : Nat -> Equal Nat 0 0 = \n. bad_self n
+let bad_self_ty : Term = pi "n" nat (eq3 nat (lit 0) (lit 0));
+let bad_self_body : Term = Terms:lam "n" (app (g "bad_self") [v 0]);
+
+# bad_succ : Nat -> Equal Nat 0 0 = \n. bad_succ (Succ n)
+let bad_succ_ty : Term = pi "n" nat (eq3 nat (lit 0) (lit 0));
+let bad_succ_body : Term
+    = Terms:lam "n" (app (g "bad_succ") [app (Terms:con "Nat" 1 []) [v 0]])
+;
+
+# bad_erased : (0 n : Nat) -> Nat = \n. bad_erased n
+let bad_erased_ty : Term = Terms:pi0 "n" nat nat;
+let bad_erased_body : Term = Terms:lam0 "n" (app (g "bad_erased") [v 0]);
+
+# erased_ok : (0 n : Nat) -> Nat = \n. 0 (an erased binder over a value, no recursion)
+let erased_ok_ty : Term = Terms:pi0 "n" nat nat;
+let erased_ok_body : Term = Terms:lam0 "n" (lit 0);
+
+# two proof-returning functions that call each other
+let mut_a_ty : Term = pi "n" nat (eq3 nat (lit 0) (lit 0));
+let mut_b_ty : Term = pi "n" nat (eq3 nat (lit 0) (lit 0));
+let mut_a_body : Term = Terms:lam "n" (app (g "mut_b") [v 0]);
+let mut_b_body : Term = Terms:lam "n" (app (g "mut_a") [v 0]);
+
+let the_globals : NameMap GlobalDef
+    = Names:from_list
+        [ ("z" * def z_ty (Maybe:Val z_body) Bool:False)
+        , ("spin" * def spin_ty (Maybe:Val spin_body) Bool:False)
+        , ("bad_self" * def bad_self_ty (Maybe:Val bad_self_body) Bool:False)
+        , ("bad_succ" * def bad_succ_ty (Maybe:Val bad_succ_body) Bool:False)
+        , ("bad_erased" * def bad_erased_ty (Maybe:Val bad_erased_body) Bool:False)
+        , ("erased_ok" * def erased_ok_ty (Maybe:Val erased_ok_body) Bool:False)
+        , ("mut_a" * def mut_a_ty (Maybe:Val mut_a_body) Bool:False)
+        , ("mut_b" * def mut_b_ty (Maybe:Val mut_b_body) Bool:False)
+        ]
+;
+
+# ---- reporting ----
+
+let yes_no : Bool -> String
+    = @ b -> cond b "True" "False" ;
+;
+
+let first_msg : List (Terms:Name * String) -> String
+    = @ ? []                  -> ""
+        ? List:Cons (e * _)   -> rst e
+    ;
+;
+
+let t1 : List String
+    = [ yes_no (Total:is_proof_family "Equal" the_datas)
+      , yes_no (Total:is_proof_family "Nat" the_datas)
+      ] ;
+
+let t2 : List String
+    = [ yes_no (Total:must_be_total "z" the_globals the_datas)
+      , yes_no (Total:must_be_total "spin" the_globals the_datas)
+      , yes_no (Total:must_be_total "erased_ok" the_globals the_datas)
+      ] ;
+
+let t3 : List String
+    = [ show (len (Total:check_totality ["z", "spin", "erased_ok"] the_globals the_datas)) ] ;
+
+let t4 : List String
+    = [ first_msg (Total:check_totality ["bad_self"] the_globals the_datas) ] ;
+
+let t5 : List String
+    = [ first_msg (Total:check_totality ["bad_succ"] the_globals the_datas) ] ;
+
+let t6 : List String
+    = [ first_msg (Total:check_totality ["bad_erased"] the_globals the_datas) ] ;
+
+let t7 : List String
+    = [ show (len (Total:check_totality ["mut_a", "mut_b"] the_globals the_datas))
+      , yes_no (Str:contains "mutually recursive"
+            (first_msg (Total:check_totality ["mut_a", "mut_b"] the_globals the_datas)))
+      ] ;
+
+let t8 : List String
+    = [ first_msg (Total:check_totality ["mut_a", "mut_b"] the_globals the_datas) ] ;
+
+let print_all : List String -> IO Unit
+    = @ ? []                  -> return unit
+        ? List:Cons (l * ls)  -> println l > then (print_all ls)
+    ;
+;
+
+let main : IO Unit
+    = print_all t1 > then (print_all t2) > then (print_all t3) > then (print_all t4)
+      > then (print_all t5) > then (print_all t6) > then (print_all t7) > then (print_all t8)
+      > then (return unit)
+;

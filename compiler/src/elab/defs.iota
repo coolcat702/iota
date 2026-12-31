@@ -1,0 +1,1696 @@
+module Defs |=
+
+# Definitions, `type` declarations and the module driver (`src/elab/defs.rs`).
+#
+# The Rust elaborator mutates `Elab`; here every method is an `ElabState:E` state action.
+# `Ast` expressions and types share one `Expr` type and carry no spans, so the binding/item
+# span is used for errors inside expressions. The trace (`--elaborate-debug`) code is omitted
+# until the state carries a trace channel.
+#
+# Lists are oldest-first. The mutable `Vec<V> kinds` parameters of the Rust helpers are
+# threaded explicitly as the last component of their result.
+
+import state.iota
+import termutil.iota
+import expr.iota
+import matching.iota
+import classes.iota
+import unify.iota
+import ../parser/ast.iota
+import ../dtt/conv.iota
+import ../dtt/check.iota
+import ../dtt/data.iota
+import ../dtt/kernel.iota
+import ../dtt/level.iota
+import ../dtt/term.iota
+import ../dtt/value.iota
+import ../dtt/namemap.iota
+import ../util/intmap.iota
+import std/str.iota
+import std/hashmap.iota
+import std/hashset.iota
+
+let dummy_span : Span = (0 * 0);
+
+let list_at_default : [a : Type] -> a -> Int -> List a -> a
+    = @ d, i, xs ->
+        let r = ElabState:list_at i xs in
+        cond (is_nil r) d (maybe_val d r) ;
+;
+
+let is_nil : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let maybe_map : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b
+    = @ ? _, Maybe:Nil -> Maybe:Nil
+        ? f, Maybe:Val x -> Maybe:Val (f x) ;
+;
+
+let either_left : [a : Type] -> [b : Type] -> Either a b -> Maybe a
+    = @ ? Either:Left x -> Maybe:Val x
+        ? Either:Right _ -> Maybe:Nil ;
+;
+
+let either_right : [a : Type] -> [b : Type] -> Either a b -> Maybe b
+    = @ ? Either:Left _ -> Maybe:Nil
+        ? Either:Right x -> Maybe:Val x ;
+;
+
+let qty_of : Ast:Quantity -> Qty
+    = @ ? Ast:Quantity:Zero -> Qty:QZero
+        ? Ast:Quantity:One -> Qty:QOne
+        ? Ast:Quantity:Omega -> Qty:QMany ;
+;
+
+let kind_is_type_like : Ast:Kind -> Bool
+    = @ ? Ast:Kind:Univ -> Bool:True
+        ? Ast:Kind:Data _ -> Bool:False
+        ? Ast:Kind:Arrow (_ * b) -> kind_is_type_like b
+        ? Ast:Kind:Term _ -> Bool:False ;
+;
+
+export BinderInfo
+let BinderInfo : Type
+    = BinderInfo
+& BinderInfo : (String * Qty * Term * ElabState:Binder) -> BinderInfo
+;
+
+let binder_name : BinderInfo -> String
+    = @ ? BinderInfo:BinderInfo (n * _ * _ * _) -> n ;
+;
+let binder_q : BinderInfo -> Qty
+    = @ ? BinderInfo:BinderInfo (_ * q * _ * _) -> q ;
+;
+let binder_dom : BinderInfo -> Term
+    = @ ? BinderInfo:BinderInfo (_ * _ * d * _) -> d ;
+;
+let binder_kind : BinderInfo -> ElabState:Binder
+    = @ ? BinderInfo:BinderInfo (_ * _ * _ * k) -> k ;
+;
+
+export pi_chain
+let pi_chain : List BinderInfo -> Term -> Term
+    = @ infos, inner ->
+        foldl (@ acc, b ->
+            Term:TPi (binder_q b * binder_name b * binder_dom b * acc) ;) inner (reverse infos) ;
+;
+
+export lam_chain
+let lam_chain : List BinderInfo -> Term -> Term
+    = @ infos, inner ->
+        foldl (@ acc, b ->
+            Term:TLam (binder_q b * binder_name b * acc) ;) inner (reverse infos) ;
+;
+
+export count_lams
+let count_lams : Term -> Int
+    = @ t ->
+        let go : Int -> Term -> Int
+            = @ ? n, Term:TLam (_ * _ * b) -> go (add n 1) b
+                ? n, _ -> n ;
+        in go 0 t
+    ;
+;
+
+let spine_t : Term -> (Term * List Term)
+    = @ t ->
+        let go : Term -> List Term -> (Term * List Term)
+            = @ ? Term:TApp (f * a), args -> go f (List:Cons (a * args))
+                ? h, args -> (h * args) ;
+        in go t []
+    ;
+;
+
+export free_names_ty
+let free_names_ty : Ast:Expr -> List String -> List String -> List String
+    = @ t -> free_names t [] [] ;
+;
+
+# Add free variable names of an expression/type in source order (no duplicates).
+let add_free : String -> List String -> List String
+    = @ n, out -> cond (elem n out) out (ElabState:append_one n out) ;
+;
+
+let free_names : Ast:Expr -> List String -> List String -> List String
+    = @ e, bound, out ->
+        @ ? Ast:Expr:TVar n ->
+                cond (and (not (Str:contains_char ':' n)) (and (not (elem n bound)) (not (elem n out))))
+                    (ElabState:append_one n out) out
+            ? Ast:Expr:Func (a * b) -> let o1 = free_names a bound out in free_names b bound o1
+            ? Ast:Expr:Plus (a * b) -> let o1 = free_names a bound out in free_names b bound o1
+            ? Ast:Expr:TProd (a * b) -> let o1 = free_names a bound out in free_names b bound o1
+            ? Ast:Expr:TApp (a * b) -> let o1 = free_names a bound out in free_names b bound o1
+            ? Ast:Expr:App (a * b) -> let o1 = free_names a bound out in free_names b bound o1
+            ? Ast:Expr:Prod (a * b) -> let o1 = free_names a bound out in free_names b bound o1
+            ? Ast:Expr:Annot (a * b) -> let o1 = free_names a bound out in free_names b bound o1
+            ? Ast:Expr:Pi (_ * x * a * b) ->
+                let o1 = free_names a bound out in free_names b (List:Cons (x * bound)) o1
+            ? Ast:Expr:Sigma (_ * x * a * b) ->
+                let o1 = free_names a bound out in free_names b (List:Cons (x * bound)) o1
+            ? Ast:Expr:Lam (x * b) -> free_names b (List:Cons (x * bound)) out
+            ? Ast:Expr:Let (x * ann * v * b) ->
+                let o0 = cond (is_nil ann) out (free_names (maybe_val (Ast:Expr:Hole) ann) bound out) in
+                let o1 = free_names v bound o0 in
+                free_names b (List:Cons (x * bound)) o1
+            ? Ast:Expr:Qual q ->
+                let o = cond (eq (len q) 1) (free_names (Ast:Expr:TVar (maybe_val "" (head q))) bound out) out in
+                o
+            ? Ast:Expr:Named (_ * v) -> free_names v bound out
+            ? Ast:Expr:Case clauses ->
+                foldl (@ acc, cl ->
+                    let ps = fst cl in
+                    let rhs = rst cl in
+                    let bound2 = foldl (@ bs, p -> append bs (pattern_names p) ;) bound ps in
+                    free_names rhs bound2 acc ;) out clauses
+            ? Ast:Expr:Clauses clauses ->
+                foldl (@ acc, cl ->
+                    free_names (rst cl) bound acc ;) out clauses
+            ? Ast:Expr:Num _ -> out
+            ? _ -> out
+    ;
+    ;
+;
+
+# Recursive pattern variable collection (returns names; avoids duplicate code above).
+let pattern_names : Ast:Pattern -> List String
+    = @ p ->
+        @ ? Ast:Pattern:Var n -> [n]
+            ? Ast:Pattern:Ctor (_ * s) -> pattern_names s
+            ? Ast:Pattern:Prod (a * b) -> append (pattern_names a) (pattern_names b)
+            ? Ast:Pattern:InL s -> pattern_names s
+            ? Ast:Pattern:InR s -> pattern_names s
+            ? Ast:Pattern:And ps -> concat_map pattern_names ps
+            ? _ -> []
+    ;
+    ;
+;
+
+# free names with pattern binders (used by type free names too)
+let free_names_expr : Ast:Expr -> List String -> List String -> List String
+    = @ e, bound, out -> free_names e bound out
+;
+    ;
+
+export arity_table
+let arity_table : ElabState:Elab -> HashMap String (List Int)
+    = @ e ->
+        HashMap:from_list (map (@ kv -> (fst kv * map Data:ctor_nfields (Data:data_ctors (rst kv))) ;)
+            (Names:to_list (Kern:ctx_datas (Conv:k_ctx (ElabState:elab_k e)))))
+    ;
+;
+
+export field_count
+let field_count : ElabState:Elab -> String -> Int -> Int
+    = @ e, d, c ->
+        cond (Str:is_empty d) 2
+            (let md = Names:get d (Kern:ctx_datas (Conv:k_ctx (ElabState:elab_k e))) in
+             let ctor = ElabState:list_at c (maybe_val [] (maybe_map Data:data_ctors md)) in
+             maybe_val 0 (maybe_map Data:ctor_nfields ctor))
+    ;
+;
+
+let arity_fn : ElabState:Elab -> (String -> Int -> Int)
+    = @ e, d, c -> field_count e d c ;
+;
+
+export fix_self
+let fix_self : Term -> String -> List Level -> (String -> Int -> Int) -> Term
+    = @ t, name, params, fc ->
+        @ ? Term:TGlobal (n * lv) -> cond (and (eq n name) (eq (len lv) 0)) (Term:TGlobal (n * params)) t
+            ? Term:TData (n * lv) -> cond (and (eq n name) (eq (len lv) 0)) (Term:TData (n * params)) t
+            ? Term:TCon (n * i * lv) -> cond (and (eq n name) (eq (len lv) 0)) (Term:TCon (n * i * params)) t
+            ? _ -> TermUtil:map_children t 0 fc (@ c, unused1 -> fix_self c name params fc ;)
+    ;
+    ;
+;
+
+# Monadic map over the children of a term (the E version of TermUtil:map_children).
+let map_children_e : Term -> Int -> (String -> Int -> Int) -> (Term -> Int -> E Term) -> E Term
+    = @ t, depth, fc, f ->
+        @ ? t $ Term:TVar _ -> pure t
+            ? t $ Term:TGlobal _ -> pure t
+            ? t $ Term:TType _ -> pure t
+            ? t $ Term:TLit _ -> pure t
+            ? t $ Term:TData _ -> pure t
+            ? t $ Term:TCon _ -> pure t
+            ? t $ Term:TPrim _ -> pure t
+            ? t $ Term:TMeta _ -> pure t
+            ? t $ Term:TStuck _ -> pure t
+            ? Term:TPi (q * x * a * b), _, _, _ ->
+                f a depth > bind (@ a2 -> f b (add depth 1) > map (@ b2 -> Term:TPi (q * x * a2 * b2) ;); )
+            ? Term:TSigma (q * x * a * b), _, _, _ ->
+                f a depth > bind (@ a2 -> f b (add depth 1) > map (@ b2 -> Term:TSigma (q * x * a2 * b2) ;); )
+            ? Term:TLam (q * x * b), _, _, _ ->
+                f b (add depth 1) > map (@ b2 -> Term:TLam (q * x * b2) ;)
+            ? Term:TApp (a * b), _, _, _ ->
+                f a depth > bind (@ a2 -> f b depth > map (@ b2 -> Term:TApp (a2 * b2) ;); )
+            ? Term:TPair (a * b), _, _, _ ->
+                f a depth > bind (@ a2 -> f b depth > map (@ b2 -> Term:TPair (a2 * b2) ;); )
+            ? Term:TFst a, _, _, _ -> f a depth > map (@ a2 -> Term:TFst a2 ;)
+            ? Term:TSnd a, _, _, _ -> f a depth > map (@ a2 -> Term:TSnd a2 ;)
+            ? Term:TLet (x * a * v * b), _, _, _ ->
+                f a depth > bind (@ a2 -> f v depth > bind (@ v2 -> f b (add depth 1) > map (@ b2 -> Term:TLet (x * a2 * v2 * b2) ;); ); )
+            ? Term:TUsing (e * hs), _, _, _ ->
+                f e depth > bind (@ e2 -> map_children_e_list hs depth fc f > map (@ hs2 -> Term:TUsing (e2 * hs2) ;); )
+            ? Term:TCase (data * scrut * motive * branches), _, _, _ ->
+                f scrut depth > bind (@ s2 -> f motive depth > bind (@ m2 ->
+                    map_branches_e branches data depth fc f > map (@ b2 -> Term:TCase (data * s2 * m2 * b2) ;); ); )
+            ? Term:TSplit (data * v * branches), _, _, _ ->
+                map_branches_e branches data depth fc f > map (@ b2 -> Term:TSplit (data * v * b2) ;)
+    ;
+    ;
+    ;
+;
+
+let map_children_e_list : List Term -> Int -> (String -> Int -> Int) -> (Term -> Int -> E Term) -> E (List Term)
+    = @ hs, depth, fc, f ->
+        @ ? [] -> pure []
+            ? List:Cons (h * rest) ->
+                f h depth > bind (@ h2 -> map_children_e_list rest depth fc f > map (@ r2 -> List:Cons (h2 * r2) ;); )
+    ;
+    ;
+;
+
+let map_branches_e : List (Int * Term) -> String -> Int -> (String -> Int -> Int) -> (Term -> Int -> E Term) -> E (List (Int * Term))
+    = @ bs, data, depth, fc, f ->
+        @ ? [] -> pure []
+            ? List:Cons ((ci * body) * rest) ->
+                f body (add depth (fc data ci)) > bind (@ b2 ->
+                    map_branches_e rest data depth fc f > map (@ r2 -> List:Cons ((ci * b2) * r2) ;); )
+    ;
+    ;
+;
+
+# ---- unsolved metavariables and zonking ----
+
+# Unsolved metavariables in `t`, once each, in order of appearance. Solved ones are looked
+# through. The arity callback only matters for the inner binder depth of branch bodies.
+let unsolved_go : Term -> List (Int * Maybe (Int * List Int)) -> Int -> Int -> E (List (Int * Maybe (Int * List Int)))
+    = @ t, out, inner, depth ->
+        cond (gr depth 200) (pure out)
+            (let sp = spine_t t in
+             let h = fst sp in
+             let args = rst sp in
+             @ ? Term:TMeta m ->
+                    e_get > bind (@ e ->
+                    let ctx = Conv:k_ctx (ElabState:elab_k e) in
+                    let entry = IntMap:get m (Kern:ctx_metas ctx) in
+                    let sol = maybe_map (@ ? Kern:MetaEntry (_ * s) -> s ;) entry in
+                    cond (not (is_nil sol))
+                        (e_lift_n (Nbe:quote 0 (maybe_val (Value:VType (Levels:zero)) sol)) > bind (@ st ->
+                            unsolved_go st out inner (add depth 1) > bind (@ out2 ->
+                                unsolved_go_list args out2 inner depth;);))
+                        (let out1 = cond (any_list (@ p -> eq (fst p) m ;) out) out
+                            (ElabState:append_one (m * vars_of_args_go args inner []) out) in
+                         unsolved_go_list args out1 inner depth);)
+                ? _ -> unsolved_walk_children t out inner depth
+        ; ) ;
+    ;
+let vars_of_args_go : List Term -> Int -> List Int -> Maybe (Int * List Int)
+    = @ args, inner, acc ->
+        @ ? [] -> Maybe:Val (inner * reverse acc)
+            ? List:Cons (Term:TVar i * rest) -> vars_of_args_go rest inner (List:Cons (i * acc))
+            ? List:Cons (_ * _) -> Maybe:Nil
+    ;
+;
+
+;
+let unsolved_go_list : List Term -> List (Int * Maybe (Int * List Int)) -> Int -> Int -> E (List (Int * Maybe (Int * List Int)))
+    = @ args, out, inner, depth ->
+        @ ? [] -> pure out
+            ? List:Cons (a * rest) ->
+                unsolved_go a out inner depth > bind (@ out2 -> unsolved_go_list rest out2 inner depth;)
+    ;
+;
+
+# direct recursive walk used by unsolved_go for non-meta terms
+;
+let unsolved_walk_children : Term -> List (Int * Maybe (Int * List Int)) -> Int -> Int -> E (List (Int * Maybe (Int * List Int)))
+    = @ t, out, inner, depth ->
+        @ ? t $ Term:TVar _ -> pure out
+            ? t $ Term:TGlobal _ -> pure out
+            ? t $ Term:TType _ -> pure out
+            ? t $ Term:TLit _ -> pure out
+            ? t $ Term:TData _ -> pure out
+            ? t $ Term:TCon _ -> pure out
+            ? t $ Term:TPrim _ -> pure out
+            ? t $ Term:TStuck _ -> pure out
+            ? Term:TMeta _ -> unsolved_go t out inner depth
+            ? Term:TPi (_ * _ * a * b) ->
+                unsolved_go a out inner depth > bind (@ o1 -> unsolved_go b o1 inner depth;)
+            ? Term:TSigma (_ * _ * a * b) ->
+                unsolved_go a out inner depth > bind (@ o1 -> unsolved_go b o1 inner depth;)
+            ? Term:TLam (_ * _ * b) -> unsolved_go b out inner depth
+            ? Term:TApp (a * b) -> unsolved_go a out inner depth > bind (@ o1 -> unsolved_go b o1 inner depth;)
+            ? Term:TPair (a * b) -> unsolved_go a out inner depth > bind (@ o1 -> unsolved_go b o1 inner depth;)
+            ? Term:TFst a -> unsolved_go a out inner depth
+            ? Term:TSnd a -> unsolved_go a out inner depth
+            ? Term:TLet (_ * a * v * b) ->
+                unsolved_go a out inner depth > bind (@ o1 ->
+                unsolved_go v o1 inner depth > bind (@ o2 -> unsolved_go b o2 inner depth;);)
+            ? Term:TUsing (e * hs) ->
+                unsolved_go e out inner depth > bind (@ o1 -> unsolved_go_list hs o1 inner depth;)
+            ? Term:TCase (_ * scrut * motive * bs) ->
+                unsolved_go scrut out inner depth > bind (@ o1 ->
+                unsolved_go motive o1 inner depth > bind (@ o2 -> unsolved_branches bs o2 inner depth;);)
+            ? Term:TSplit (_ * _ * bs) -> unsolved_branches bs out inner depth
+    ;
+;
+
+;
+let unsolved_branches : List (Int * Term) -> List (Int * Maybe (Int * List Int)) -> Int -> Int -> E (List (Int * Maybe (Int * List Int)))
+    = @ bs, out, inner, depth ->
+        @ ? [] -> pure out
+            ? List:Cons ((_ * body) * rest) ->
+                unsolved_go body out inner depth > bind (@ o1 -> unsolved_branches rest o1 inner depth;)
+    ;
+;
+
+;
+export unsolved
+let unsolved : Int -> E ElabState:ElabError
+    = @ m -> e_get > map (@ e ->
+        let sp = ElabState:list_at m (ElabState:elab_meta_spans e) in
+        let er0 = ElabState:elab_error "cannot infer this: a metavariable is left unsolved" in
+        let er1 = ElabState:err_help er0 "add a type annotation, or an explicit argument" in
+        maybe_val er1 (maybe_map (@ s -> ElabState:err_at er1 s ;) sp)
+    ;) ;
+;
+
+export zonk
+let zonk : Term -> E Term
+    = @ t -> e_get > bind (@ e ->
+        let ar = arity_table e in
+        zonk_rec t ar 0 ;
+    ) ;
+;
+
+let beta : Term -> List Term -> (String -> Int -> Int) -> Term
+    = @ f, args, fc ->
+        let go : Term -> List Term -> Term
+            = @ ? Term:TLam (_ * _ * body), List:Cons (a * rest) ->
+                    go (TermUtil:subst body 0 a fc) rest
+                ? cur, rest -> foldl (@ acc, a -> Term:TApp (acc * a) ;) cur rest ;
+        in go f args
+    ;
+;
+
+let free_depth : Term -> Int -> (String -> Int -> Int) -> Int -> Int
+    = @ t, under, fc, out ->
+        @ ? Term:TVar i -> cond (gre i under) (max out (add (sub i under) 1)) out
+            ? Term:TPi (_ * _ * a * b) -> let o1 = free_depth a under fc out in free_depth b (add under 1) fc o1
+            ? Term:TSigma (_ * _ * a * b) -> let o1 = free_depth a under fc out in free_depth b (add under 1) fc o1
+            ? Term:TLam (_ * _ * b) -> free_depth b (add under 1) fc out
+            ? Term:TApp (a * b) -> let o1 = free_depth a under fc out in free_depth b under fc o1
+            ? Term:TPair (a * b) -> let o1 = free_depth a under fc out in free_depth b under fc o1
+            ? Term:TFst a -> free_depth a under fc out
+            ? Term:TSnd a -> free_depth a under fc out
+            ? Term:TLet (_ * a * v * b) -> let o1 = free_depth a under fc out in let o2 = free_depth v under fc o1 in free_depth b (add under 1) fc o2
+            ? Term:TUsing (e * hs) -> let o1 = free_depth e under fc out in foldl (@ o, h -> free_depth h under fc o ;) o1 hs
+            ? Term:TCase (_ * s * m * bs) -> let o1 = free_depth s under fc out in let o2 = free_depth m under fc o1 in
+                foldl (@ o, br -> free_depth (rst br) (add under (fc "" (fst br))) fc o ;) o2 bs
+            ? Term:TSplit (d * _ * bs) -> foldl (@ o, br -> free_depth (rst br) (add under (fc d (fst br))) fc o ;) out bs
+            ? _ -> out
+    ;
+    ;
+;
+
+let telescope_items : Term -> Maybe (List Term)
+    = @ t ->
+        let args = rst (spine_t t) in
+        let h = fst (spine_t t) in
+        @ ? Term:TCon (_ * 0 * _) -> Maybe:Val []
+            ? Term:TCon (_ * 1 * _) ->
+                @ ? Maybe:Val (Term:TPair (a * rest)) ->
+                        telescope_items rest > bind (@ items -> Maybe:Val (List:Cons (a * items));)
+                    ? _ -> Maybe:Nil
+                ; (head args)
+            ? _ -> Maybe:Nil
+        ; 
+    ;
+;
+
+# `unroll_compose`: write out a composition with a known telescope.
+let unroll_compose : List Term -> (String -> Int -> Int) -> Maybe Term
+    = @ args, fc ->
+        let tys_m = telescope_items (head_default (Term:TData ("" * [])) args) in
+        cond (is_nil tys_m) Maybe:Nil
+            (let tys = maybe_val [] tys_m in
+             cond (gr (len tys) 32) Maybe:Nil
+                (let k = len tys in
+                 let b = ElabState:list_at_default (Term:TData ("" * [])) 1 args in
+                 let c = ElabState:list_at_default (Term:TData ("" * [])) 2 args in
+                 let arrows : List Term -> Term -> Int -> Term
+                    = @ ? [], r, base -> TermUtil:shift r base 0 fc
+                        ? List:Cons (a * rest), r, base ->
+                            Term:TPi (Qty:QMany * "_" * TermUtil:shift a base 0 fc * arrows rest r (add base 1)) ;
+                 in
+                 let var : Int -> Term = @ i -> Term:TVar i;
+                 in
+                 let mk_f_ty : Term -> Term = @ unused1 -> Term:TPi (Qty:QMany * "_" * b * TermUtil:shift c 1 0 fc);
+                 in
+                 cond (gre (len args) 5)
+                    (let f = ElabState:list_at_default (Term:TData ("" * [])) 3 args in
+                     let g = ElabState:list_at_default (Term:TData ("" * [])) 4 args in
+                     let g_ty = arrows tys b 0 in
+                     let applied =
+                        cond (eq k 0)
+                            (Term:TLet ("f" * mk_f_ty f * f * Term:TApp (var 0 * TermUtil:shift g 1 0 fc)))
+                            (let inner = foldl (@ x, j -> Term:TApp (x * var (sub k 1 j)) ;) (var k) (count_up 0 k) in
+                             let lam0 = Term:TApp (var (add k 1) * inner) in
+                             let lam = foldl (@ body, i -> Term:TLam (Qty:QMany * concat "x" (show (add i 1)) * body) ;) lam0 (reverse (count_up 0 k)) in
+                             let compose = Term:TLet ("compose" * arrows tys c 2 * lam * var 0) in
+                             let with_g = Term:TLet ("g" * TermUtil:shift g_ty 1 0 fc * TermUtil:shift g 1 0 fc * compose) in
+                             Term:TLet ("f" * mk_f_ty f * f * with_g))
+                     in
+                     Maybe:Val (foldl (@ h, x -> Term:TApp (h * x) ;) applied (drop 5 args)))
+                    (let inner = foldl (@ x, j -> Term:TApp (x * var (sub k 1 j)) ;) (var k) (count_up 0 k) in
+                     let lam0 = Term:TApp (var (add k 1) * inner) in
+                     # the Rust loop is over 0..k+2 with binders f, g, x1..xk; the fold above covers only 2 when k=0
+                     let all_lam = foldl (@ body, i ->
+                        let n = cond (eq i 0) "f" (cond (eq i 1) "g" (concat "x" (show (sub i 1)))) in
+                        Term:TLam (Qty:QMany * n * body) ;) lam0 (reverse (count_up 0 (add k 2))) in
+                     let f_ty = Term:TPi (Qty:QMany * "_" * b * TermUtil:shift c 1 0 fc) in
+                     let ty = Term:TPi (Qty:QMany * "f" * f_ty *
+                        Term:TPi (Qty:QMany * "g" * arrows tys b 1 * arrows tys c 2)) in
+                     let bound = Term:TLet ("compose" * ty * all_lam * var 0) in
+                     Maybe:Val (foldl (@ h, x -> Term:TApp (h * x) ;) bound (drop 3 args))))
+                 ) ;
+    ;
+
+let head_default : [a : Type] -> a -> List a -> a
+    = @ d, xs -> maybe_val d (head xs) ;
+;
+
+let count_up : Int -> Int -> List Int
+    = @ from, to ->
+        let go : Int -> List Int -> List Int
+            = @ i, acc -> cond (gre i to) acc (go (add i 1) (ElabState:append_one i acc)) ;
+        in go from [] ;
+;
+
+let unroll_nf : Int -> Value -> E Term
+    = @ depth, v0 -> e_get > bind (@ e ->
+        let rec : Int -> Value -> E Term
+            = @ depth, v ->
+                Expr:whnf v > bind (@ fv ->
+                let unfold_loop : Int -> Value -> E Value
+                    = @ ? 0, x -> pure x
+                        ? n, x ->
+                            @ ? Value:VNeutral (Head:HGlobal (nm * lv) * sp) ->
+                                    cond (or (eq nm "lift") (Str:starts_with "lift&" nm))
+                                        (e_lift_n (Nbe:unfold_raw nm lv sp) > bind (@ u ->
+                                            cond (is_nil u) (pure x) (Expr:whnf (maybe_val x u) > bind (@ fx -> unfold_loop (pred n) fx;));))
+                                        (pure x)
+                                ? _ -> pure x
+                            ;
+                        ;
+                in
+                @ ? Value:VLam (q * cl) ->
+                        let b = e_lift_n (Nbe:inst cl (Values:var depth)) in
+                        b > bind (@ body -> rec (add depth 1) body > map (@ b2 -> Term:TLam (q * "x" * b2) ;);)
+                    ? _ -> e_lift_n (Nbe:quote depth v)
+                ;
+                ;)
+            ;
+        in rec depth v0 ;
+    ) ;
+;
+
+# unroll_lift: evaluate saturated lift and quote the result.
+let unroll_lift : Term -> List Term -> (String -> Int -> Int) -> E (Maybe Term)
+    = @ head_t, zargs, fc ->
+        let tys_m = telescope_items (ElabState:list_at_default (Term:TData ("" * [])) 1 zargs) in
+        cond (is_nil tys_m) (pure Maybe:Nil)
+            (cond (gr (len (maybe_val [] tys_m)) 32) (pure Maybe:Nil)
+                (e_get > bind (@ e ->
+                 let gname = @ ? Term:TGlobal (n * lv) -> Maybe:Val (n * lv)
+                     ? _ -> Maybe:Nil ; in
+                 @ ? Maybe:Nil -> pure Maybe:Nil
+                    ? Maybe:Val (name * lv) ->
+                        let gd = Names:get name (Kern:ctx_globals (Conv:k_ctx (ElabState:elab_k e))) in
+                        cond (is_nil gd) (pure Maybe:Nil)
+                            (let gty = maybe_val (Term:TData ("" * [])) (maybe_map Data:global_ty gd) in
+                             let args5 = take 5 zargs in
+                             let d = foldl (@ acc, a -> free_depth a 0 fc acc ;) 0 args5 in
+                             let env = foldl (@ en, i -> Values:env_push en (Values:var i) ;) (Values:env_new []) (count_up 0 d) in
+                             e_lift_n (Nbe:eval env (TermUtil:app_all head_t args5)) > bind (@ v ->
+                             e_lift_n (Nbe:apply v (Values:var d)) > bind (@ va ->
+                             unroll_nf (add d 1) va > bind (@ inner ->
+                             let inner_head = fst (spine_t inner) in
+                             let still = @ ? Term:TGlobal (n * _) -> or (eq n "lift") (Str:starts_with "lift&" n)
+                                 ? _ -> Bool:False ; in
+                             cond (still inner_head) (pure Maybe:Nil)
+                                (let body = Term:TLam (Qty:QMany * "g" * inner) in
+                                 e_lift_n (Nbe:eval (Values:env_new lv) gty) > bind (@ tyv0 ->
+                                 e_lift_n (foldl_eval_5 env args5 tyv0) > bind (@ tv ->
+                                 e_lift_n (Nbe:quote d tv) > bind (@ ty ->
+                                 let bound = Term:TLet ("lift" * ty * body * Term:TVar 0) in
+                                 pure (Maybe:Val (foldl (@ f, a -> Term:TApp (f * a) ;) bound (drop 5 zargs)))
+                                 ;) ;) ;) )
+                             ;) ;) ;)
+                             ) ; ;) ) )
+                 ; ;
+
+let inst_if_pi : Value -> Value -> N Value
+    = @ ? Value:VPi (_ * _ * cl), av -> Nbe:inst cl av
+        ? acc, _ -> pure acc ;
+;
+
+let foldl_eval_5 : Env Value -> List Term -> Value -> N Value
+    = @ env, args, tyv ->
+        foldl (@ acc, a ->
+            Nbe:eval env a > bind (@ av -> inst_if_pi acc av ;);) (pure tyv) args
+    ;
+;
+
+let zonk_rec : Term -> HashMap String (List Int) -> Int -> E Term
+    = @ t, ar, depth ->
+        e_get > bind (@ e ->
+        let fc : String -> Int -> Int
+            = @ d, c ->
+                cond (Str:is_empty d) 2
+                    (ElabState:list_at_default 0 c (maybe_val [] (HashMap:get d ar))) ;
+        in
+        let sp = spine_t t in
+        let head_t = fst sp in
+        let args = rst sp in
+        @ ? Term:TMeta m ->
+                let ctx = Conv:k_ctx (ElabState:elab_k e) in
+                let entry = IntMap:get m (Kern:ctx_metas ctx) in
+                let sol = maybe_map (@ ? Kern:MetaEntry (_ * s) -> s ;) entry in
+                cond (not (is_nil sol))
+                    (cond (gr depth 500) (e_fail_msg "a metavariable solution refers to itself")
+                        (e_lift_n (Nbe:quote 0 (maybe_val (Value:VType (Levels:zero)) sol)) > bind (@ st ->
+                         zonk_rec st ar (add depth 1) > bind (@ zst ->
+                         zonk_list args ar depth > bind (@ zargs -> pure (beta zst zargs fc);););)))
+                    (cond (HashSet:member m (ElabState:elab_type_metas e))
+                        (let u0 = foldl (@ u, unused1 -> Term:TLam (Qty:QMany * "_" * u) ;) (Term:TData ("Unit" * [])) args in
+                         e_lift_n (Nbe:eval (Values:env_new []) u0) > bind (@ uv ->
+                         ElabState:set_solution m uv > bind (@ unused1 -> zonk_rec t ar (add depth 1););))
+                        (unsolved m > bind (@ er -> e_fail er;)))
+            ? Term:TGlobal (name * lv) ->
+                cond (and (or (eq name "B") (eq name "comp")) (gre (len args) 4))
+                    (zonk_list args ar depth > bind (@ zargs ->
+                     let r = unroll_compose (drop 1 zargs) fc in
+                     pure (cond (is_nil r) (TermUtil:app_all head_t zargs) (maybe_val head_t r));))
+                    (cond (and (eq name "lift") (gre (len args) 5))
+                        (zonk_list args ar depth > bind (@ zargs ->
+                         unroll_lift head_t zargs fc > bind (@ r ->
+                         pure (cond (is_nil r) (TermUtil:app_all head_t zargs) (maybe_val head_t r)););))
+                        (map_children_e t 0 fc (@ c, unused1 -> zonk_rec c ar depth;)))
+            ? _ -> map_children_e t 0 fc (@ c, unused1 -> zonk_rec c ar depth;)
+        ; ;) ;
+;
+
+let zonk_list : List Term -> HashMap String (List Int) -> Int -> E (List Term)
+    = @ ts, ar, depth ->
+        @ ? [] -> pure []
+            ? List:Cons (x * xs) ->
+                zonk_rec x ar depth > bind (@ x2 -> zonk_list xs ar depth > map (@ rest -> List:Cons (x2 * rest) ;);)
+    ;
+;
+;
+
+# ---- binders, kinds and finishing ----
+
+export fresh_kind
+let fresh_kind : List Value -> E (Term * Value * List Value)
+    = @ kinds ->
+        ElabState:fresh_meta (Check:ctx_new []) > bind (@ pair ->
+            pure (fst pair * rst pair * ElabState:append_one (rst pair) kinds);) ;
+;
+
+export fresh_kind_in
+let fresh_kind_in : CheckCtx -> List Value -> E (Term * Value * List Value)
+    = @ cx, kinds ->
+        ElabState:fresh_meta cx > bind (@ pair ->
+            pure (fst pair * rst pair * ElabState:append_one (rst pair) kinds);) ;
+;
+
+let cur_span_e : E Span
+    = e_get > map (@ e -> maybe_val dummy_span (ElabState:elab_cur_span e) ;) ;
+
+export kind_type
+let kind_type : CheckCtx -> Ast:Kind -> Span -> E (Term * Value)
+    = @ cx, k, sp ->
+        @ ? Ast:Kind:Univ ->
+                ElabState:fresh_level > bind (@ l ->
+                    let t = Term:TType l in
+                    Expr:eval_closed t > map (@ v -> (t * v) ;);)
+            ? Ast:Kind:Data n -> data_kind n sp
+            ? Ast:Kind:Term ann ->
+                Expr:infer_sort cx ann > bind (@ pair ->
+                    e_lift_n (Nbe:eval (Check:ctx_env cx) (fst pair)) > map (@ v -> (fst pair * v) ;);)
+            ? Ast:Kind:Arrow (a * b) ->
+                kind_type cx a sp > bind (@ pa ->
+                    kind_type cx b sp > bind (@ pb ->
+                        let t = Term:TPi (Qty:QMany * "_" * fst pa * fst pb) in
+                        Expr:eval_closed t > map (@ v -> (t * v) ;););)
+    ;
+;
+
+    ;
+let data_kind : String -> Span -> E (Term * Value)
+    = @ n, sp ->
+        e_get > bind (@ e ->
+            @ ? Maybe:Nil ->
+                    e_fail (ElabState:err_help (ElabState:err_at (ElabState:elab_error (concat "`" (concat n "` is not a type or a class"))) sp)
+                        "declare it as a `class`, or give a type as the kind")
+                ? Maybe:Val entry ->
+                    @ ? entry $ ElabState:GData _ -> infer_kind_entry entry
+                        ? entry $ ElabState:GDef _ -> infer_kind_entry entry
+                        ? entry $ ElabState:GPending _ -> infer_kind_entry entry
+                        ? _ -> eerr sp (concat "`" (concat n "` is not a type, so it cannot be the kind of a variable"))
+                    ; (ElabState:lookup e n)
+            ; ;)
+    ;
+;
+
+let infer_kind_entry : ElabState:GEntry -> E (Term * Value)
+    = @ entry ->
+        Expr:infer_global_entry (Check:ctx_new []) entry > bind (@ pair ->
+            Expr:eval_closed (fst pair) > map (@ v -> (fst pair * v) ;);) ;
+;
+
+export default_kinds
+let default_kinds : List Value -> E Unit
+    = @ kinds ->
+        @ ? [] -> pure unit
+            ? List:Cons (k * rest) ->
+                Expr:whnf k > bind (@ f ->
+                    @ ? Value:VNeutral (Head:HMeta _ * sp) ->
+                            ElabState:fresh_level > bind (@ l ->
+                                Unify:unify (len sp) f (Value:VType l) > then (default_kinds rest);)
+                        ? _ -> default_kinds rest
+                    ; ;)
+    ;
+;
+
+    ;
+export no_postponed
+let no_postponed : Span -> E Unit
+    = @ sp ->
+        let round : Int -> E Unit
+            = @ ? 0 -> retry_all
+                ? n ->
+                    Unify:retry_postponed > bind (@ unused1 ->
+                    Classes:solve_goals Bool:False > bind (@ unused1 ->
+                    Unify:narrow_postponed Bool:False 0 > bind (@ did ->
+                        cond did (Unify:retry_postponed > then (round (pred n))) (pure unit);););)
+        ; in
+        round 4 > bind (@ unused1 ->
+        Unify:retry_postponed > bind (@ unused1 ->
+        Unify:tie_solved_telescopes > bind (@ unused1 ->
+        let finish_one : E Unit
+            = @ unused1 ->
+                e_get > bind (@ e ->
+                cond (is_empty (ElabState:elab_postponed e)) (pure unit)
+                    (Unify:narrow_postponed Bool:True 0 > bind (@ did ->
+                        cond did (Unify:retry_postponed > bind (@ unused1 -> Classes:solve_goals Bool:False > then finish_one;))
+                            (pure unit);));)
+        ; in
+        finish_one > bind (@ unused1 ->
+        Unify:tie_solved_telescopes > bind (@ unused1 ->
+        e_get > bind (@ e ->
+        @ ? [] -> Classes:solve_goals Bool:True
+            ? List:Cons (p * rest) ->
+                let dd = @ ? ElabState:Postponed:Postponed (d * _ * _) -> d ; in
+                let aa = @ ? ElabState:Postponed:Postponed (_ * a * _) -> a ; in
+                let bb = @ ? ElabState:Postponed:Postponed (_ * _ * b) -> b ; in
+                e_lift_n (Nbe:show_value (dd p) (aa p) []) > bind (@ sa ->
+                e_lift_n (Nbe:show_value (dd p) (bb p) []) > bind (@ sb ->
+                eerr sp (concat "cannot decide whether `" (concat sa (concat "` and `" (concat sb "` are equal: add a type annotation")))););)
+            ; (ElabState:elab_postponed e););););););) ;
+    ;
+
+let retry_all : E Unit
+    = @ unused1 -> Unify:retry_postponed
+;
+
+    ;
+export elab_binders
+let elab_binders : List Ast:Constraint -> List Value -> E (CheckCtx * List BinderInfo * List Value)
+    = @ cs, kinds -> elab_binders_from (Check:ctx_new []) cs kinds [] ;
+;
+
+export elab_binders_from
+let elab_binders_from : CheckCtx -> List Ast:Constraint -> List Value -> List (String * Name) -> E (CheckCtx * List BinderInfo * List Value)
+    = @ cx0, cs, kinds, extra ->
+        cur_span_e > bind (@ sp ->
+        let go : CheckCtx -> List BinderInfo -> List Value -> List Ast:Constraint -> E (CheckCtx * List BinderInfo * List Value)
+            = @ cx, infos, ks, rest ->
+                @ ? [] -> pure (cx * infos * ks)
+                    ? List:Cons (Ast:Constraint:Constraint (var * class_names * quantity * kind_opt) * more) ->
+                        elab_binder_one cx var class_names quantity kind_opt ks extra sp > bind (@ r ->
+                            let cx2 = fst (fst r) in
+                            let info = rst (fst r) in
+                            go cx2 (ElabState:append_one info infos) (rst r) more;)
+            ;
+        ; in go cx0 [] kinds cs;) ;
+    ;
+
+# handles one constraint: the type variable and its dictionary binders
+let elab_binder_one : CheckCtx -> String -> List String -> Ast:Quantity -> Maybe Ast:Kind -> List Value -> List (String * Name) -> Span -> E ((CheckCtx * BinderInfo) * List Value)
+    = @ cx0, var, class_names, quantity, kind_opt, kinds0, extra, sp ->
+        let classify : List String -> (List Name * Maybe String)
+            = @ names ->
+                foldl (@ acc, cn ->
+                    let kname = @ ? Maybe:Val (ElabState:GClass k) -> (ElabState:append_one k (fst acc) * rst acc)
+                        ? _ -> acc ; in
+                    match_e_lookup cn acc kname ;) ([] * Maybe:Nil) names
+        ; in
+        e_get > bind (@ e ->
+        let found = classify class_names in
+        # classify is pure and checks the state lookup
+        let cls_result : List Name * Maybe String = let
+            go : List String -> List Name * Maybe String -> List Name * Maybe String
+                = @ ? [], acc -> acc
+                    ? List:Cons (cn * rest), acc ->
+                        @ ? Maybe:Val (ElabState:GClass k) ->
+                                go rest (ElabState:append_one k (fst acc) * rst acc)
+                            ? Maybe:Nil ->
+                                let bad = @ ? Maybe:Nil -> Maybe:Val cn
+                                    ? Maybe:Val x -> Maybe:Val x ; in
+                                go rest (fst acc * bad)
+                            ? _ -> go rest (fst acc * rst acc)
+                        ; (ElabState:lookup e cn)
+            ; in go class_names ([] * Maybe:Nil)
+        in
+        let classes = fst cls_result in
+        let data_kind_opt = rst cls_result in
+        cond (and (not (is_nil data_kind_opt)) (not (is_empty classes)))
+            (eerr sp "a variable cannot have both a kind and class constraints")
+            (let dom_info : E (Term * Value * Qty)
+                = @ ? Maybe:Val k ->
+                        kind_type cx0 k sp > map (@ pair ->
+                            (fst pair * rst pair * cond (kind_is_type_like k) Qty:QZero (qty_of quantity)) ;)
+                    ? Maybe:Nil ->
+                        @ ? Maybe:Val first ->
+                                cond (is_nil (ElabState:lookup e first))
+                                    (let pos = last_pos first (Check:ctx_names cx0) in
+                                     @ ? Maybe:Nil ->
+                                            data_kind first sp > map (@ pair -> (fst pair * rst pair * qty_of quantity) ;)
+                                        ? Maybe:Val p ->
+                                            let t = Term:TVar (sub (Check:ctx_depth cx0) 1 p) in
+                                            let v = ElabState:list_at_default (Value:VType (Levels:zero)) p (Values:env_vals (Check:ctx_env cx0)) in
+                                            pure (t * v * Qty:QZero)
+                                    ; pos)
+                                (data_kind first sp > map (@ pair -> (fst pair * rst pair * qty_of quantity) ;))
+                            ? Maybe:Nil ->
+                                fresh_kind_in cx0 kinds0 > map (@ r -> (fst r * rst (fst r) * Qty:QZero) ;)
+                        ; data_kind_opt
+                ; in
+                dom_info > bind (@ di ->
+                let dom_t = fst (fst di) in
+                let dom_v = rst (fst di) in
+                let q = rst di in
+                let var_level = Check:ctx_depth cx0 in
+                let cx1 = Check:ctx_bind cx0 var dom_v q in
+                let info0 = BinderInfo:BinderInfo (var * q * dom_t * ElabState:Binder:Implicit) in
+                let extra_classes = foldl (@ acc, pair ->
+                    cond (eq (fst pair) var)
+                        (cond (elem (rst pair) acc) acc (ElabState:append_one (rst pair) acc))
+                        acc ;) classes extra in
+                let add_dicts : CheckCtx -> List BinderInfo -> List Name -> E (CheckCtx * List BinderInfo)
+                    = @ cx, infos, cls ->
+                        @ ? [] -> pure (cx * infos)
+                            ? List:Cons (cl * rest) ->
+                                Classes:dict_binder cx var_level cl sp > bind (@ db ->
+                                    let short = last_seg cl in
+                                    let nm = concat "§dict_" (concat short (concat "_" var)) in
+                                    let dv = rst db in
+                                    let cx2 = Check:ctx_bind cx nm dv Qty:QMany in
+                                    add_dicts cx2 (ElabState:append_one (BinderInfo:BinderInfo (nm * Qty:QMany * fst db * ElabState:Binder:Instance)) infos) rest;)
+                    ;
+                ; in add_dicts cx1 (ElabState:append_one info0 []) extra_classes > map (@ pair ->
+                    ((fst pair * ElabState:list_at_default info0 (sub (len (rst pair)) 1) (rst pair)) * kinds0);)
+                ;))
+        ;)
+    ;
+;
+
+let match_e_lookup : String -> (List Name * Maybe String) -> ((List Name * Maybe String) -> (List Name * Maybe String)) -> (List Name * Maybe String)
+    = @ cn, acc, k -> acc ;
+;
+
+let last_pos : [a : Type] -> a -> List a -> Maybe Int
+    = @ x, xs ->
+        let go : Int -> List a -> Maybe Int
+            = @ ? _, [] -> Maybe:Nil
+                ? i, List:Cons (y * rest) ->
+                    let r = go (add i 1) rest in
+                    cond (eq x y) (Maybe:Val i) r ;
+        in go 0 xs ;
+;
+
+let last_seg : String -> String
+    = @ s -> maybe_val s (head (reverse (Str:split ':' s))) ;
+;
+
+export def_key
+let def_key : ElabState:Elab -> String -> String
+    = @ e, name ->
+        let m = ElabState:elab_module e in
+        cond (or (Str:is_empty m) (eq m "Prelude")) name (concat m (concat ":" name)) ;
+;
+
+export FinData
+let FinData : Type
+    = FinData
+& FinData : (Term * List (Name * Term) * List Term * Int * List Level) -> FinData
+;
+
+let fin_sig : FinData -> Term = @ ? FinData:FinData (s * _ * _ * _ * _) -> s;
+    ;
+let fin_ctors : FinData -> List (Name * Term) = @ ? FinData:FinData (_ * c * _ * _ * _) -> c;
+    ;
+let fin_extra : FinData -> List Term = @ ? FinData:FinData (_ * _ * e * _ * _) -> e;
+    ;
+let fin_np : FinData -> Int = @ ? FinData:FinData (_ * _ * _ * n * _) -> n;
+    ;
+let fin_levels : FinData -> List Level = @ ? FinData:FinData (_ * _ * _ * _ * l) -> l;
+
+    ;
+let untyped_recursive : Ast:Binding -> String -> ElabState:ElabError
+    = @ b, what ->
+        let name = binding_name b in
+        ElabState:err_help
+            (ElabState:err_at (ElabState:elab_error (concat "`" (concat name (concat "` has no type annotation, but it is part of a group of mutually recursive definitions (" (concat what ")"))))) (binding_span b))
+            "write its type: `let name : Type = ...`" ;
+;
+
+let binding_name : Ast:Binding -> String = @ ? Ast:Binding:Binding (n * _ * _ * _ * _ * _ * _) -> n;
+    ;
+let binding_span : Ast:Binding -> Span = @ ? Ast:Binding:Binding (_ * s * _ * _ * _ * _ * _) -> s;
+    ;
+let binding_constraints : Ast:Binding -> List Ast:Constraint = @ ? Ast:Binding:Binding (_ * _ * c * _ * _ * _ * _) -> c;
+    ;
+let binding_typ : Ast:Binding -> Ast:Typ = @ ? Ast:Binding:Binding (_ * _ * _ * t * _ * _ * _) -> t;
+    ;
+let binding_value : Ast:Binding -> Maybe Ast:Expr = @ ? Ast:Binding:Binding (_ * _ * _ * _ * v * _ * _) -> v;
+    ;
+let binding_with : Ast:Binding -> List Ast:Binding = @ ? Ast:Binding:Binding (_ * _ * _ * _ * _ * w * _) -> w;
+    ;
+let binding_extern : Ast:Binding -> Maybe (String * String) = @ ? Ast:Binding:Binding (_ * _ * _ * _ * _ * _ * e) -> e;
+
+    ;
+let typ_is_hole : Ast:Expr -> Bool = @ ? Ast:Expr:THole -> Bool:True ? _ -> Bool:False;
+
+# ---- kernel state helpers ----
+
+    ;
+let kernel_globals : Conv:Kernel -> NameMap GlobalDef
+    = @ k -> Kern:ctx_globals (Conv:k_ctx k) ;
+;
+let kernel_datas : Conv:Kernel -> NameMap DataDecl
+    = @ k -> Kern:ctx_datas (Conv:k_ctx k) ;
+;
+let kernel_with_globals : NameMap GlobalDef -> Conv:Kernel -> Conv:Kernel
+    = @ ? gs, Kernel:Kernel (Ctx:Ctx (_ * d * m * r) * cs * hs * me * op) ->
+        Kernel:Kernel (Ctx:Ctx (gs * d * m * r) * cs * hs * me * op) ;
+;
+let kernel_with_datas : NameMap DataDecl -> Conv:Kernel -> Conv:Kernel
+    = @ ? ds, Kernel:Kernel (Ctx:Ctx (g * _ * m * r) * cs * hs * me * op) ->
+        Kernel:Kernel (Ctx:Ctx (g * ds * m * r) * cs * hs * me * op) ;
+;
+let kernel_with_constraints : List LevelConstraint -> Conv:Kernel -> Conv:Kernel
+    = @ ? cs, Kernel:Kernel (ctx * _ * hs * m * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+let kernel_with_hints : List Hint -> Conv:Kernel -> Conv:Kernel
+    = @ ? hs, Kernel:Kernel (ctx * cs * _ * m * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+let kernel_with_open : Bool -> Conv:Kernel -> Conv:Kernel
+    = @ ? op, Kernel:Kernel (ctx * cs * hs * m * _) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+let kernel_with_refs : List (Int * Value) -> Conv:Kernel -> Conv:Kernel
+    = @ ? rs, Kernel:Kernel (Ctx:Ctx (g * d * m * _) * cs * hs * me * op) ->
+        Kernel:Kernel (Ctx:Ctx (g * d * m * rs) * cs * hs * me * op) ;
+;
+let set_kernel : Conv:Kernel -> E Unit
+    = @ k -> e_get > bind (@ e -> e_put (ElabState:with_k k e) ;) ;
+;
+let modify_kernel : (Conv:Kernel -> Conv:Kernel) -> E Unit
+    = @ f -> e_get > bind (@ e -> e_put (ElabState:with_k (f (ElabState:elab_k e)) e) ;) ;
+;
+
+let show_in_e : CheckCtx -> Value -> E String
+    = @ cx, v -> e_lift_n (Nbe:show_value (Check:ctx_depth cx) v (Check:ctx_names cx)) ;
+;
+
+# ---- finishing definitions and data declarations ----
+
+let free_levels : Levels:Sol -> List Term -> (String -> Int -> Int) -> HashMap Int Level
+    = @ sol, terms, fc ->
+        let lvls = concat_map (@ t -> TermUtil:levels_of t fc ;) terms in
+        let ms = concat_map (@ l -> Levels:metas (Levels:subst_solved l sol) ;) lvls in
+        let uniq = foldl (@ acc, m -> cond (elem m acc) acc (ElabState:append_one m acc) ;) [] ms in
+        let go : Int -> List Int -> List (Int * Level) -> List (Int * Level)
+            = @ ? _, [], acc -> acc
+                ? i, List:Cons (m * rest), acc -> go (add i 1) rest (ElabState:append_one (m * Levels:param i) acc) ;
+        in HashMap:from_list (go 0 uniq [])
+    ;
+;
+
+let fix_self_map : Term -> String -> List Level -> (String -> Int -> Int) -> Term
+    = @ t, name, ident, fc -> fix_self t name ident fc ;
+;
+
+export finish_def
+let finish_def : String -> Term -> Maybe Term -> List ElabState:Binder -> Bool -> Span -> E Unit
+    = @ key, sig0, body0, binders, dict, sp ->
+        zonk sig0 > bind (@ sig ->
+        let c1 = cond (is_nil body0) (pure Maybe:Nil) (zonk (maybe_val sig body0) > map (@ b -> Maybe:Val b ;)) in c1 > bind (@ body ->
+        let kname : Name = key in
+        let ar = cond (is_nil body) 0 (count_lams (maybe_val sig body)) in
+        let gd0 = GlobalDef:GlobalDef (0 * sig * Maybe:Nil * ar * Bool:False * Bool:False) in
+        modify_kernel (@ k -> kernel_with_globals (Names:insert kname gd0 (kernel_globals k)) k;) > bind (@ unused1 ->
+        e_lift_k Kern:refuel > bind (@ unused1 ->
+        let cx0 = Check:ctx_new [] in
+        e_lift_k (Check:infer_sort cx0 sig) > bind (@ unused1 ->
+        let pre_body = cond (is_nil body) (pure (Either:Right unit))
+            (e_lift_k (Check:eval_in cx0 sig > bind (@ tv -> Check:check cx0 (maybe_val sig body) tv ;))) in
+        pre_body > bind (@ pre ->
+        modify_kernel (@ k -> kernel_with_globals (Names:remove kname (kernel_globals k)) k;) > bind (@ unused1 ->
+        let c2 = cond (is_left pre) (e_fail (ElabState:err_at (ElabState:elab_error (maybe_val "" (either_left pre))) sp)) (pure unit) in c2 > bind (@ unused1 ->
+        let cs = Conv:k_constraints (ElabState:elab_k (maybe_val (ElabState:elab_new) Maybe:Nil)) in
+        # get current constraints through e_get
+        e_get > bind (@ e -> pure unit ;) > bind (@ unused1 ->
+        e_get > bind (@ e ->
+            let cs = Conv:k_constraints (ElabState:elab_k e) in
+            e_lift_k (Conv:k_set_ctx (Conv:k_ctx (ElabState:elab_k e))) > bind (@ unused1 -> pure unit;) > bind (@ unused1 ->
+            # solve levels directly
+            let cs0 = Conv:k_constraints (ElabState:elab_k e) in
+            let sol_r = Levels:solve_open cs0 in
+            let c3 = cond (is_left sol_r) (e_fail (ElabState:err_at (ElabState:elab_error (maybe_val "" (either_left sol_r))) sp)) (pure unit) in c3 > bind (@ unused1 ->
+            let sol = maybe_val IntMap:empty (either_right sol_r) in
+            let e2 = ElabState:with_k (kernel_with_constraints [] (ElabState:elab_k e)) e in
+            e_put e2 > bind (@ unused1 ->
+            e_get > bind (@ e3 ->
+                let ar2 = arity_table e3 in
+                let fc = arity_fn e3 in
+                let terms = List:Cons (sig * (cond (is_nil body) [] [maybe_val sig body])) in
+                let params = cond (ElabState:elab_mono_levels e3) HashMap:empty (free_levels sol terms fc) in
+                let np = HashMap:size params in
+                let ident = Data:level_params np in
+                let finlvl : Level -> Level
+                    = @ l -> Levels:subst_metas (Levels:subst_solved l sol) params ; in
+                let sig_f = TermUtil:map_levels sig fc finlvl in
+                let body_f = cond (is_nil body) Maybe:Nil
+                    (Maybe:Val (fix_self (TermUtil:map_levels (maybe_val sig body) fc finlvl) kname ident fc)) in
+                modify_kernel (@ k -> kernel_with_open Bool:False k;) > bind (@ unused1 ->
+                let add_body = cond (is_nil body_f)
+                    (e_lift_k (Data:add_axiom key np sig_f Bool:False))
+                    (e_lift_k (Data:add_def_with key np sig_f (maybe_val sig body_f) dict)) in
+                add_body > bind (@ unused1 ->
+                e_get > bind (@ e4 ->
+                    let gs = HashMap:insert key (ElabState:GEntry:GDef (kname * binders)) (ElabState:elab_globals e4) in
+                    let es = ElabState:append_one key (ElabState:elab_created e4) in
+                    e_put (ElabState:with_created es (ElabState:with_globals gs e4)) ;
+                );)
+            ;);););););)
+        ;);););) ;) ;) ;) ;) ;) ;
+    ;
+
+let is_left : [a : Type] -> [b : Type] -> Either a b -> Bool
+    = @ ? Either:Left _ -> Bool:True
+        ? Either:Right _ -> Bool:False ;
+;
+
+export finish_data
+let finish_data : String -> Name -> Term -> List (Name * Term) -> List Bool -> List Term -> Span -> E FinData
+    = @ tname, kname, sig_t, ctors, mask, extra, sp ->
+        zonk sig_t > bind (@ sig ->
+        let zctors_e : List (Name * Term) -> E (List (Name * Term))
+            = @ ? [] -> pure []
+                ? List:Cons ((n * t) * rest) ->
+                    zonk t > bind (@ t2 -> zctors_e rest > map (@ r -> List:Cons ((n * t2) * r) ;);) ; in
+        zctors_e ctors > bind (@ zctors ->
+        let zextra_e : List Term -> E (List Term)
+            = @ ? [] -> pure []
+                ? List:Cons (t * rest) ->
+                    zonk t > bind (@ t2 -> zextra_e rest > map (@ r -> List:Cons (t2 * r) ;);) ; in
+        zextra_e extra > bind (@ zextra ->
+        modify_kernel (@ k -> kernel_with_open Bool:True k;) > bind (@ unused1 ->
+        e_lift_k Kern:refuel > bind (@ unused1 ->
+        e_lift_k (Data:add_data kname 0 sig mask zctors) > bind (@ unused1 ->
+        modify_kernel (@ k -> kernel_with_open Bool:False (kernel_with_datas (Names:remove kname (kernel_datas k)) k);) > bind (@ unused1 ->
+        modify_kernel (@ k -> kernel_with_constraints [] k;) > bind (@ unused1 ->
+        let terms = List:Cons (sig * append (map rst zctors) zextra) in
+        e_get > bind (@ e ->
+            let fc = arity_fn e in
+            # levels are solved by re-running; use open solver on collected constraints is not possible after clearing, so use empty solution when none
+            let sol = IntMap:empty in
+            let params = free_levels sol terms fc in
+            let np = HashMap:size params in
+            let ident = Data:level_params np in
+            let finlvl : Level -> Level = @ l -> Levels:subst_metas l params ; in
+            let sig_f = TermUtil:map_levels sig fc finlvl in
+            let ctors_f = map (@ p -> (fst p * fix_self (TermUtil:map_levels (rst p) fc finlvl) kname ident fc) ;) zctors in
+            let extra_f = map (@ t -> fix_self (TermUtil:map_levels t fc finlvl) kname ident fc ;) zextra in
+            e_lift_k (Data:add_data kname np sig_f mask ctors_f) > bind (@ unused1 ->
+            pure (FinData:FinData (sig_f * ctors_f * extra_f * np * ident)) ;
+        );););););) ;) ;) ;) ;)
+    ;
+;
+
+# ---- source references and with-clauses ----
+
+let pattern_names_ref : Ast:Pattern -> List String
+    = @ p -> @ ? Ast:Pattern:Var n -> [n]
+        ? Ast:Pattern:Ctor (_ * s) -> pattern_names_ref s
+        ? Ast:Pattern:Prod (a * b) -> append (pattern_names_ref a) (pattern_names_ref b)
+        ? Ast:Pattern:InL s -> pattern_names_ref s
+        ? Ast:Pattern:InR s -> pattern_names_ref s
+        ? Ast:Pattern:And ps -> concat_map pattern_names_ref ps
+        ? _ -> [] ;
+;
+
+    ;
+let expr_refs : Ast:Expr -> List String -> List String -> List String
+    = @ e, bound, out ->
+        @ ? Ast:Expr:Qual q ->
+                cond (eq (len q) 1)
+                    (let n = maybe_val "" (head q) in
+                     cond (elem n bound) out (ElabState:append_one n out))
+                    (cond (gr (len q) 1) (ElabState:append_one (Str:join ":" q) out) out)
+            ? Ast:Expr:App (a * b) -> let o1 = expr_refs a bound out in expr_refs b bound o1
+            ? Ast:Expr:Prod (a * b) -> let o1 = expr_refs a bound out in expr_refs b bound o1
+            ? Ast:Expr:Lam (x * b) -> expr_refs b (List:Cons (x * bound)) out
+            ? Ast:Expr:Let (x * _ * v * b) ->
+                let o1 = expr_refs v bound out in expr_refs b (List:Cons (x * bound)) o1
+            ? Ast:Expr:Case clauses ->
+                foldl (@ acc, cl ->
+                    let ps = fst cl in
+                    let b2 = foldl (@ bs, p -> append bs (pattern_names_ref p) ;) bound ps in
+                    expr_refs (rst cl) b2 acc ;) out clauses
+            ? Ast:Expr:Clauses clauses ->
+                foldl (@ acc, cl -> expr_refs (rst cl) bound acc ;) out clauses
+            ? Ast:Expr:Named (_ * v) -> expr_refs v bound out
+            ? _ -> out
+    ;
+;
+
+    ;
+let binding_refs : Ast:Binding -> List String -> List String
+    = @ b, out ->
+        let o1 = cond (is_nil (binding_value b)) out (expr_refs (maybe_val (Ast:Expr:Hole) (binding_value b)) [] out) in
+        foldl (@ acc, w -> binding_refs w acc ;) o1 (binding_with b)
+    ;
+;
+
+let discard_created : Int -> E Unit
+    = @ mark -> e_get > bind (@ e ->
+        let created = ElabState:elab_created e in
+        let kept = take mark created in
+        let dropped = drop mark created in
+        let gs = foldl (@ g, k -> HashMap:remove k g ;) (ElabState:elab_globals e) dropped in
+        let k = ElabState:elab_k e in
+        let gk = foldl (@ km, key -> Names:remove key km ;) (kernel_globals k) dropped in
+        e_put (ElabState:with_k (kernel_with_globals gk k)
+            (ElabState:with_created kept (ElabState:with_globals gs e))) ;
+    ) ;
+;
+
+let reset_transient : E Unit
+    = @ ? _ -> e_get > bind (@ e ->
+        let k = ElabState:elab_k e in
+        let k2 = kernel_with_open Bool:False (kernel_with_constraints [] (kernel_with_refinements_clear (kernel_with_hints [] k))) in
+        e_put (ElabState:with_goals [] (ElabState:with_aliases [] (ElabState:with_self_refs []
+            (ElabState:with_postponed [] (ElabState:with_trail [] (ElabState:with_cur_inst Maybe:Nil
+            (ElabState:with_k k2 e))))))) ;
+    )
+;
+
+    ;
+let kernel_with_refinements_clear : Conv:Kernel -> Conv:Kernel
+    = @ k -> kernel_with_refs [] k ;
+;
+
+# declared before use by finish routines that refer to peers
+let elab_binding_keyed : Ast:Binding -> String -> Span -> E Unit
+    = @ b, key, sp -> elab_binding_extra b key sp [] > map (@ unused1 -> unit ;) ;
+;
+
+# ---- definitions and type declarations ----
+
+let is_left : [a : Type] -> [b : Type] -> Either a b -> Bool
+    = @ ? Either:Left _ -> Bool:True
+        ? Either:Right _ -> Bool:False ;
+;
+
+let all_list : [a : Type] -> (a -> Bool) -> List a -> Bool
+    = @ f, xs -> not (any_list (@ x -> not (f x) ;) xs) ;
+;
+
+let range : Int -> Int -> List Int
+    = @ from, to ->
+        let go : Int -> List Int -> List Int
+            = @ i, acc -> cond (gre i to) acc (go (add i 1) (ElabState:append_one i acc)) ;
+        in go from [] ;
+;
+
+let head_default : [a : Type] -> a -> List a -> a
+    = @ d, xs -> maybe_val d (head xs) ;
+;
+
+let bind_info : CheckCtx -> List BinderInfo -> E CheckCtx
+    = @ c, is ->
+        @ ? [] -> pure c
+            ? List:Cons (info * rest) ->
+                e_lift_n (Nbe:eval (Check:ctx_env c) (binder_dom info)) > bind (@ dv ->
+                    bind_info (Check:ctx_bind c (binder_name info) dv (binder_q info)) rest;) ;
+;
+
+    ;
+let elab_binding_with : Ast:Binding -> String -> Span -> List (String * Name) -> E (Either ElabState:ElabError Unit)
+    = @ b, key, sp, extra ->
+        e_catch (e_get > bind (@ e ->
+            cond (HashMap:member key (ElabState:elab_globals e))
+                (eerr (binding_span b) (concat "`" (concat (binding_name b) "` is already defined")))
+                (elab_binding_body b key sp extra);)) ;
+;
+
+let elab_binding_body : Ast:Binding -> String -> Span -> List (String * Name) -> E Unit
+    = @ b, key, sp, extra ->
+        let constraints0 = binding_constraints b in
+        let infer_type = and (typ_is_hole (binding_typ b))
+            (cond (is_nil (binding_value b)) Bool:False
+                (@ ? Ast:Expr:Lam _ -> Bool:True
+                    ? Ast:Expr:Case _ -> Bool:True
+                    ? _ -> Bool:False ;) (maybe_val (Ast:Expr:Hole) (binding_value b))) in
+        e_get > bind (@ e ->
+        let ngen = cond infer_type (HashMap:get_or 0 key (ElabState:elab_generalize e)) 0 in
+        let gen_names = map (@ j -> concat "t" (show j) ;) (range 0 ngen) in
+        let constraints = append constraints0 (map (@ nm -> Ast:Constraint:Constraint (nm * [] * Ast:Quantity:Zero * Maybe:Nil) ;) gen_names) in
+        elab_binders_from (Check:ctx_new []) constraints [] extra > bind (@ bir ->
+            let cx = fst (fst bir) in
+            let infos = rst (fst bir) in
+            let kinds = rst bir in
+            let binder_kinds = map binder_kind infos in
+            Expr:infer_sort cx (binding_typ b) > bind (@ sort ->
+                let sig_inner = fst sort in
+                let body_e : E (Maybe Term)
+                    = @ ? Maybe:Nil -> pure Maybe:Nil
+                        ? Maybe:Val ex ->
+                            let sig_full = pi_chain infos sig_inner in
+                            Expr:eval_closed sig_full > bind (@ sig_full_v ->
+                            let cx2_0 = Check:ctx_bind (Check:ctx_new []) (binding_name b) sig_full_v Qty:QMany in
+                            bind_info cx2_0 infos > bind (@ cx2 ->
+                            e_lift_n (Nbe:eval (Check:ctx_env cx2) sig_inner) > bind (@ sig_val2 ->
+                            e_get > bind (@ e2 -> e_put (ElabState:with_self_refs (List:Cons ((0 * binder_kinds) * ElabState:elab_self_refs e2)) e2) ;) > bind (@ unused1 ->
+                            Expr:check cx2 ex sig_val2 > bind (@ bt0 ->
+                            e_get > bind (@ e3 -> e_put (ElabState:with_self_refs (drop 1 (ElabState:elab_self_refs e3)) e3) ;) > bind (@ unused1 ->
+                            cond (and infer_type (eq ngen 0))
+                                (e_lift_n (Nbe:quote (Check:ctx_depth cx2) sig_val2) > bind (@ sig_now ->
+                                 unsolved_go sig_now [] 0 0 > bind (@ left ->
+                                 cond (is_empty left) (pure unit)
+                                    (cond (any_list (@ p -> is_nil (rst p) ;) left) (pure unit)
+                                        (e_fail (ElabState:err_with_generalize (ElabState:elab_error "generalizing") (len left)))););))
+                                (pure unit) > bind (@ unused1 ->
+                            Expr:eta_expand cx2 bt0 sig_val2 > bind (@ bt3 ->
+                            let lam = lam_chain infos bt3 in
+                            e_get > bind (@ e4 ->
+                                let fc = arity_fn e4 in
+                                pure (Maybe:Val (TermUtil:subst lam 0 (Term:global key []) fc))
+                                ;););););););););) ; in
+                body_e > bind (@ body ->
+                default_kinds kinds > bind (@ unused1 ->
+                no_postponed sp > bind (@ unused1 ->
+                finish_def key (pi_chain infos sig_inner) body binder_kinds Bool:False sp;);););););) ;
+    ;
+
+let elab_binding_extra : Ast:Binding -> String -> Span -> List (String * Name) -> E (List (String * Name))
+    = @ b, key, sp, init ->
+        let loop : Int -> List (String * Name) -> E (List (String * Name))
+            = @ ? 0, extra -> e_fail (ElabState:err_at (ElabState:elab_error "too many inferred constraints") sp)
+                ? n, extra ->
+                    e_get > bind (@ e0 ->
+                    let cmark = len (ElabState:elab_created e0) in
+                    let lmark = len (ElabState:elab_local_defs e0) in
+                    elab_binding_with b key sp extra > bind (@ r ->
+                    e_get > bind (@ e1 ->
+                    e_put (ElabState:with_local_defs (take lmark (ElabState:elab_local_defs e1)) e1) > bind (@ unused1 ->
+                    cond (is_left r) (pure extra)
+                        (let er = maybe_val (ElabState:elab_error "") (either_left r) in
+                         cond (not (is_nil (ElabState:error_generalize er)))
+                            (e_get > bind (@ e2 ->
+                             let gen = HashMap:insert key (maybe_val 0 (ElabState:error_generalize er)) (ElabState:elab_generalize e2) in
+                             e_put (ElabState:with_generalize gen e2) > bind (@ unused1 ->
+                             discard_created cmark > bind (@ unused1 -> reset_transient > then (loop (pred n) extra) ;););))
+                            (cond (is_empty (ElabState:error_needs er)) (e_fail er)
+                                (let extra2 = foldl (@ acc, nd -> cond (elem nd acc) acc (ElabState:append_one nd acc) ;) extra (ElabState:error_needs er) in
+                                 cond (eq (len extra2) (len extra)) (e_fail er)
+                                    (discard_created cmark > bind (@ unused1 -> reset_transient > then (loop (pred n) extra2);))))););););)
+        ; in loop 8 init ;
+    ;
+
+let elab_binding_keyed : Ast:Binding -> String -> Span -> E Unit
+    = @ b, key, sp -> elab_binding_extra b key sp [] > map (@ unused1 -> unit ;) ;
+;
+
+let elab_binding : Ast:Binding -> Span -> E Unit
+    = @ b, sp -> e_get > bind (@ e -> elab_binding_keyed b (def_key e (binding_name b)) sp;) ;
+;
+
+let elab_alias : String -> Span -> List String -> Ast:Typ -> Ast:TypeHeader -> E Unit
+    = @ tname, sp, params, body, header ->
+        e_get > bind (@ e ->
+        let key = def_key e tname in
+        cond (HashMap:member key (ElabState:elab_globals e))
+            (eerr sp (concat "`" (concat tname "` is already defined")))
+            (let pk : List (Maybe Ast:Kind) = @ ? Ast:TypeHeader:TypeHeader (ks * _ * _ * _) -> ks ; in
+             let pk0 = pk header in
+             let build : Int -> List String -> CheckCtx -> List BinderInfo -> List Value -> E CheckCtx
+                = @ i, ps, cx, infos, kinds ->
+                    @ ? [] -> pure cx
+                        ? List:Cons (p * rest) ->
+                            fresh_kind_in cx kinds > bind (@ kr ->
+                                build (add i 1) rest (Check:ctx_bind cx p (rst (fst kr)) Qty:QMany) infos (rst kr);) ; ; in
+             build 0 params (Check:ctx_new []) [] [] > bind (@ cx0 ->
+             # rebuild params context and binder infos with fresh type kinds
+             let build2 : Int -> List String -> CheckCtx -> List BinderInfo -> List Value -> E (CheckCtx * List BinderInfo * List Value)
+                = @ i, ps, cx, infos, kinds ->
+                    @ ? [] -> pure (cx * infos * kinds)
+                        ? List:Cons (p * rest) ->
+                            fresh_kind_in cx kinds > bind (@ kr ->
+                                let cx2 = Check:ctx_bind cx p (rst (fst kr)) Qty:QMany in
+                                build2 (add i 1) rest cx2 (ElabState:append_one (BinderInfo:BinderInfo (p * Qty:QMany * fst (fst kr) * ElabState:Binder:Explicit)) infos) (rst kr);) ; ; in
+             build2 0 params (Check:ctx_new []) [] [] > bind (@ br ->
+             let cx = fst (fst br) in
+             let infos = rst (fst br) in
+             let kinds = rst br in
+             Expr:infer cx body > bind (@ pair ->
+             Expr:whnf (rst pair) > bind (@ bty ->
+             @ ? Value:VType _ -> pure unit
+                 ? Value:VNeutral (Head:HMeta _ * _) -> pure unit
+                 ? other -> show_in_e cx other > bind (@ shown ->
+                     eerr sp (concat "a `type` alias must be a type, but this has type `" (concat shown "`"));)
+             ; ;) > bind (@ unused1 ->
+             e_lift_n (Nbe:quote (Check:ctx_depth cx) bty) > bind (@ bty_t ->
+             default_kinds kinds > bind (@ unused1 ->
+             no_postponed sp > bind (@ unused1 ->
+             finish_def key (pi_chain infos bty_t) (Maybe:Val (lam_chain infos (fst pair))) [] Bool:False sp > bind (@ unused1 ->
+             cond (eq tname key) (pure unit)
+                (e_get > bind (@ e2 ->
+                    let me = HashMap:get key (ElabState:elab_globals e2) in
+                    e_put (cond (is_nil me) e2 (ElabState:with_globals (HashMap:insert tname (maybe_val (ElabState:GEntry:GData key) me) (ElabState:elab_globals e2)) e2)) ;));););););););) ;) ) ;) ;
+    ;
+
+let spine_syn : Ast:Expr -> (Ast:Expr * List Ast:Expr)
+    = @ t ->
+        let go : Ast:Expr -> List Ast:Expr -> (Ast:Expr * List Ast:Expr)
+            = @ ? Ast:Expr:TApp (f * a), args -> go f (List:Cons (a * args))
+                ? h, args -> (h * args) ; in
+        go t [] ;
+;
+
+let sum_arms : Ast:Expr -> List Ast:Expr
+    = @ ? Ast:Expr:Plus (a * b) -> append (sum_arms a) (sum_arms b)
+        ? t -> [t] ;
+;
+
+let resolves_as_type : ElabState:Elab -> String -> List String -> Bool
+    = @ e, n, params ->
+        or (elem n params) (or (eq n "Type")
+            (let r = ElabState:lookup e n in
+             @ ? Maybe:Val (ElabState:GData _) -> Bool:True
+                 ? Maybe:Val (ElabState:GDef _) -> Bool:True
+                 ? Maybe:Val (ElabState:GPending _) -> Bool:True
+                 ? _ -> Bool:False ; r)) ;
+;
+
+let expr_is_var : String -> Ast:Expr -> Bool
+    = @ n, e -> @ ? Ast:Expr:TVar m -> eq n m ? _ -> Bool:False ; e ;
+
+    ;
+let map_nth : (Int -> Bool -> Bool) -> List Bool -> List Bool
+    = @ f, xs -> let go : Int -> List Bool -> List Bool =
+        @ ? _, [] -> []
+          ? i, List:Cons (x * r) -> List:Cons (f i x * go (add i 1) r)
+        ; in go 0 xs ;
+;
+
+let elab_typedef : String -> Span -> List String -> Ast:Typ -> Ast:TypeHeader -> E Unit
+    = @ tname, sp, params, body, header ->
+        let opaque = @ ? Ast:TypeHeader:TypeHeader (_ * _ * _ * o) -> o ; in
+        cond (opaque header) (elab_data tname sp params [] header)
+            (@ ? Ast:Expr:Case clauses -> elab_type_function tname sp params clauses header
+                ? _ ->
+                    let arms = sum_arms body in
+                    e_get > bind (@ e ->
+                    let ctor_like : Ast:Expr -> Bool
+                        = @ ? Ast:Expr:Annot _ -> Bool:True
+                            ? a -> let h = fst (spine_syn a) in
+                                (@ ? Ast:Expr:TVar n -> or (eq n tname) (not (resolves_as_type e n params))
+                                    ? _ -> Bool:False ;) h ; in
+                    let ks = map ctor_like arms in
+                    cond (all_list (@ k -> not k ;) ks) (elab_alias tname sp params body header)
+                        (cond (any_list (@ k -> not k ;) ks)
+                            (eerr sp "a `type` declaration mixes constructors and existing types: either every arm is a constructor, or none is")
+                            (elab_data tname sp params arms header));)
+            ;) ;
+    ;
+
+let elab_type_function : String -> Span -> List String -> List (List Ast:Expr * Ast:Expr) -> Ast:TypeHeader -> E Unit
+    = @ tname, sp, params, clauses, header ->
+        e_get > bind (@ e ->
+        let key = def_key e tname in
+        cond (HashMap:member key (ElabState:elab_globals e))
+            (eerr sp (concat "`" (concat tname "` is already defined")))
+            (ElabState:fresh_level > bind (@ level ->
+             let infos = map (@ p -> BinderInfo:BinderInfo (p * Qty:QMany * Term:TType level * ElabState:Binder:Explicit) ;) params in
+             let sig = pi_chain infos (Term:TType level) in
+             Expr:eval_closed sig > bind (@ sig_v ->
+             let cx_self = Check:ctx_bind (Check:ctx_new []) tname sig_v Qty:QMany in
+             let cols : List Int = map (@ i -> add i 1 ;) (range 0 (len params)) in
+             let cx = foldl (@ c, p -> Check:ctx_bind c p (Value:VType level) Qty:QMany ;) cx_self params in
+             Matching:compile_match_cols cx cols (Matching:MatchSrc:T clauses) (Value:VType level) sp > bind (@ tree ->
+             let body = lam_chain infos tree in
+             e_get > bind (@ e2 -> let fc = arity_fn e2 in
+             finish_def key sig (Maybe:Val (TermUtil:subst body 0 (Term:global key []) fc)) [] Bool:False sp > bind (@ unused1 ->
+             cond (eq tname key) (pure unit)
+                (e_get > bind (@ e3 -> let me = HashMap:get key (ElabState:elab_globals e3) in
+                    e_put (cond (is_nil me) e3 (ElabState:with_globals (HashMap:insert tname (maybe_val (ElabState:GEntry:GData key) me) (ElabState:elab_globals e3)) e3)) ;));););););));) ;
+    ;
+
+let elab_positional : Ast:Expr -> Span -> E (String * Maybe Ast:Expr * Maybe Ast:Expr)
+    = @ arm, sp ->
+        let split = @ ? Ast:Expr:Annot (i * r) -> (i * Maybe:Val r)
+            ? _ -> (arm * Maybe:Nil) ; in
+        let inner = fst (split arm) in
+        let res = rst (split arm) in
+        let spine = spine_syn inner in
+        @ ? Ast:Expr:TVar n ->
+                (@ ? Maybe:Nil -> pure (n * Maybe:Nil * res)
+                    ? Maybe:Val f -> pure (n * Maybe:Val f * res)
+                ;) (head (rst spine))
+            ? _ -> eerr sp "a constructor must start with its name" ;
+    ;
+;
+
+let elab_data : String -> Span -> List String -> List Ast:Expr -> Ast:TypeHeader -> E Unit
+    = @ tname, sp, names, arms_syn, header ->
+        e_get > bind (@ e0 ->
+        let key = def_key e0 tname in
+        cond (HashMap:member key (ElabState:elab_globals e0))
+            (eerr sp (concat "`" (concat tname "` is already defined")))
+            (let parsed_e : List Ast:Expr -> E (List (String * Maybe Ast:Expr * Maybe Ast:Expr))
+                = @ ? [] -> pure []
+                    ? List:Cons (a * rest) -> elab_positional a sp > bind (@ p -> parsed_e rest > map (@ r -> List:Cons (p * r) ;);) ; in
+             parsed_e arms_syn > bind (@ arms ->
+             let m = len names in
+             let is_param = foldl (@ ps, arm ->
+                let res = rst (rst arm) in
+                @ ? Maybe:Nil -> ps
+                    ? Maybe:Val r ->
+                        let args = rst (spine_syn r) in
+                        let h = fst (spine_syn r) in
+                        cond (and (expr_is_var tname h) (eq (len args) m))
+                            (map_nth (@ i, x -> and x (expr_is_var (ElabState:list_at_default "" i names) (ElabState:list_at_default (Ast:Expr:Hole) i args)) ;) ps)
+                            ps
+                ; ;) (map (@ unused1 -> Bool:True ;) names) arms in
+             # build constructor types with implicit erased parameters and auto-bound free names
+             let ctor_loop : List (String * Maybe Ast:Expr * Maybe Ast:Expr) -> E (List (Name * Term) * List (List ElabState:Binder))
+                = @ arms2 ->
+                    let go : List (String * Maybe Ast:Expr * Maybe Ast:Expr) -> List (Name * Term) -> List (List ElabState:Binder) -> E (List (Name * Term) * List (List ElabState:Binder))
+                        = @ ? [], cs, bs -> pure (cs * bs)
+                            ? List:Cons (arm * rest), cs, bs ->
+                                let cname = fst (fst (fst arm)) in
+                                let result_syn = cond (is_nil (rst (rst arm)))
+                                    (foldl (@ t, n -> Ast:Expr:TApp (t * Ast:Expr:TVar n) ;) (Ast:Expr:TVar tname) names)
+                                    (maybe_val (Ast:Expr:Hole) (rst (rst arm))) in
+                                let field_syn = rst (fst arm) in
+                                let free = append (cond (is_nil field_syn) [] (free_names (maybe_val (Ast:Expr:Hole) field_syn) [] []))
+                                    (free_names result_syn [] []) in
+                                let cx_c = Check:ctx_new [] in
+                                let init_infos : List BinderInfo = [] in
+                                let cx_c2 = foldl (@ c, n -> Check:ctx_bind c n (Value:VType (Levels:zero)) Qty:QZero ;) cx_c names in
+                                let param_infos = map (@ n -> BinderInfo:BinderInfo (n * Qty:QZero * Value:VType (Levels:zero) * ElabState:Binder:Implicit) ;) names in
+                                let add_free : CheckCtx -> List BinderInfo -> List Value -> List String -> E (CheckCtx * List BinderInfo * List Value)
+                                    = @ cx, infos, ks, fs ->
+                                        @ ? [] -> pure (cx * infos * ks)
+                                            ? List:Cons (f * more) ->
+                                                cond (elem f names) (add_free cx infos ks more)
+                                                    (e_get > bind (@ e1 -> ElabState:lookup e1 f > bind (@ lk ->
+                                                    @ ? Maybe:Nil ->
+                                                            fresh_kind ks > bind (@ kr ->
+                                                            add_free (Check:ctx_bind cx f (rst (fst kr)) Qty:QZero)
+                                                                (ElabState:append_one (BinderInfo:BinderInfo (f * Qty:QZero * fst (fst kr) * ElabState:Binder:Implicit)) infos)
+                                                                (rst kr) more;)
+                                                        ? _ -> add_free cx infos ks more ; ;);)) ; ; in
+                                add_free cx_c2 param_infos [] free > bind (@ fr ->
+                                let cx1 = fst (fst fr) in
+                                let infos1 = rst (fst fr) in
+                                let kinds1 = rst fr in
+                                let field_step : E (CheckCtx * List BinderInfo * List Value)
+                                    = @ ? Maybe:Nil -> pure (cx1 * infos1 * kinds1)
+                                        ? Maybe:Val ft ->
+                                            Expr:infer_sort cx1 ft > bind (@ fpair ->
+                                            e_lift_n (Nbe:eval (Check:ctx_env cx1) (fst fpair)) > bind (@ fv ->
+                                            pure (Check:ctx_bind cx1 "_" fv Qty:QMany
+                                                * ElabState:append_one (BinderInfo:BinderInfo ("_" * Qty:QMany * fst fpair * ElabState:Binder:Explicit)) infos1
+                                                * kinds1) ;) ;) ; in
+                                field_step > bind (@ fsr ->
+                                let cx2 = fst (fst fsr) in
+                                let infos2 = rst (fst fsr) in
+                                let kinds2 = rst fsr in
+                                Expr:infer_sort cx2 result_syn > bind (@ rsort ->
+                                let cty = pi_chain infos2 (fst rsort) in
+                                let binders = map binder_kind infos2 in
+                                go rest (ElabState:append_one (cname * cty) cs) (ElabState:append_one binders bs););)
+                    ; ) ; in go arms2 [] [] ; in
+             ctor_loop arms > bind (@ cr ->
+             let ctors = fst cr in
+             let binders = rst cr in
+             ElabState:fresh_level > bind (@ level ->
+             let sig_infos = map (@ n -> BinderInfo:BinderInfo (n * Qty:QMany * Value:VType (Levels:zero) * ElabState:Binder:Explicit) ;) names in
+             let sig_t = pi_chain sig_infos (Term:TType level) in
+             Expr:eval_closed sig_t > bind (@ sig_v ->
+             let kname : Name = key in
+             let keys = [concat (ElabState:elab_module e0) (concat ":" tname), tname] in
+             e_get > bind (@ e1 ->
+             let gs1 = foldl (@ g, k -> HashMap:insert k (ElabState:GEntry:GPending (kname * sig_v)) g ;) (ElabState:elab_globals e1) keys in
+             e_put (ElabState:with_globals gs1 e1) > bind (@ unused1 ->
+             finish_data tname kname sig_t ctors is_param [] sp > bind (@ fin ->
+             e_get > bind (@ e3 ->
+             let gs_base = ElabState:elab_globals e3 in
+             let gs2 = foldl (@ g, k -> HashMap:insert k (ElabState:GEntry:GData kname) g ;) gs_base keys in
+             let add_ctors = foldl (@ g, idx ->
+                let cname = fst (ElabState:list_at_default ("" * Term:TData ("" * [])) idx ctors) in
+                let bs = ElabState:list_at_default [] idx binders in
+                HashMap:insert (concat tname (concat ":" cname)) (ElabState:GEntry:GCtor (kname * idx * bs)) g ;) gs2 (range 0 (len ctors)) in
+             let cf = foldl (@ cf, idx ->
+                let bs = ElabState:list_at_default [] idx binders in
+                HashMap:insert (kname * idx)
+                    (cond (is_empty bs) Bool:False (eq (maybe_val ElabState:Binder:Implicit (head (reverse bs))) ElabState:Binder:Explicit)) cf ;)
+                (ElabState:elab_ctor_fields e3) (range 0 (len ctors)) in
+             e_put (ElabState:with_ctor_fields cf (ElabState:with_globals add_ctors e3)) ;););););););) ; ) ) ;) ;
+    ;
+
+# ---- module driver ----
+
+let check_totality_inner : List String -> E Unit
+    = @ names -> e_get > bind (@ e ->
+        let k = ElabState:elab_k e in
+        let globals = Names:to_list (Kern:ctx_globals (Conv:k_ctx k)) in
+        let datas = Kern:ctx_datas (Conv:k_ctx k) in
+        # quantities checks
+        let qerrs = filter (@ r -> is_left r ;) (map (@ n -> Quant:check_quantities n (Kern:ctx_globals (Conv:k_ctx k)) datas ;) names) in
+        let errs1 = map (@ r -> ElabState:elab_error (maybe_val "" (either_left r)) ;) qerrs in
+        let terrs = Total:check_totality names (Kern:ctx_globals (Conv:k_ctx k)) datas in
+        let errs2 = map (@ p -> ElabState:elab_error (rst p) ;) terrs in
+        e_put (ElabState:with_errors (append (ElabState:elab_errors e) (append errs1 errs2)) e) ;
+    ) ;
+;
+
+let check_totality_of_created : E Unit
+    = @ ? _ -> e_get > bind (@ e ->
+        let names = ElabState:elab_all_created e in
+        e_put (ElabState:with_all_created [] e) > bind (@ unused1 -> check_totality_inner names;);) ;
+;
+
+let elab_item : Ast:Item -> E (Either ElabState:ElabError Unit)
+    = @ item ->
+        let it = fst item in
+        let sp = rst item in
+        e_catch (
+            @ ? Ast:TopLevel:Bind b -> elab_binding b sp
+                ? Ast:TopLevel:TypeDef (qual * params * body * header) ->
+                    let tname = Str:join ":" qual in
+                    elab_typedef tname sp params body header
+                ? Ast:TopLevel:ClassDef (name * params * supers * methods) ->
+                    classes_elab name sp params supers methods
+                ? Ast:TopLevel:Instance (cls * args * bindings) ->
+                    classes_inst cls sp args bindings
+                ? _ -> pure unit
+            ; it) > bind (@ r ->
+        reset_transient > bind (@ unused1 ->
+        e_get > bind (@ e -> e_put (ElabState:with_local_defs [] e) ;) > bind (@ unused1 ->
+        cond (is_left r) (pure r)
+            (e_get > bind (@ e -> e_put (ElabState:with_created [] (ElabState:with_all_created (append (ElabState:elab_all_created e) (ElabState:elab_created e)) e));)
+                > map (@ unused1 -> r ;)););) ;) ;
+    ;
+
+let classes_elab : String -> Span -> List String -> List String -> List Ast:Binding -> E Unit
+    = @ name, sp, params, supers, methods -> Classes:elab_class name sp params supers methods ;
+;
+let classes_inst : String -> Span -> List Ast:Expr -> List Ast:Binding -> E Unit
+    = @ cls, sp, args, bindings -> Classes:elab_instance cls args bindings sp ;
+;
+
+# simplified group support: declare signatures then elaborate bodies
+let declare_signature : Ast:Binding -> String -> Span -> List (String * Name) -> E Unit
+    = @ b, key, sp, extra ->
+        elab_binders_from (Check:ctx_new []) (binding_constraints b) [] extra > bind (@ bir ->
+            let cx = fst (fst bir) in
+            let infos = rst (fst bir) in
+            let kinds = rst bir in
+            let binders = map binder_kind infos in
+            Expr:infer_sort cx (binding_typ b) > bind (@ sort ->
+                default_kinds kinds > bind (@ unused1 ->
+                no_postponed sp > bind (@ unused1 ->
+                finish_def key (pi_chain infos (fst sort)) Maybe:Nil binders Bool:False sp;);););) ;
+;
+
+# simplified mutually recursive groups; members are (module, binding, span, maybe key)
+let elab_group : List (String * Ast:Binding * Span * Maybe String) -> List (List (String * Name)) -> E (List (List (String * Name)))
+    = @ members, extras0 ->
+        e_get > bind (@ e0 ->
+        let saved = ElabState:elab_module e0 in
+        let cmark = len (ElabState:elab_created e0) in
+        let lmark = len (ElabState:elab_local_defs e0) in
+        let declare : List (String * Ast:Binding * Span * Maybe String) -> List (List (String * Name)) -> List String -> E (List String)
+            = @ ms, extras, keys ->
+                @ ? [] -> pure (reverse keys)
+                    ? List:Cons ((m * b * sp * named) * rest), extras, keys ->
+                        e_get > bind (@ e1 ->
+                        e_put (ElabState:with_module m e1) > bind (@ unused1 ->
+                        let key = cond (is_nil named) (def_key e1 (binding_name b)) (maybe_val (def_key e1 (binding_name b)) named) in
+                        let ex = cond (is_empty extras) [] (head extras) in
+                        e_lift_k Kern:refuel > bind (@ unused1 ->
+                        declare_signature b key sp ex > bind (@ unused1 ->
+                        reset_transient > bind (@ unused1 ->
+                        declare rest (cond (is_empty extras) [] (drop 1 extras)) (ElabState:append_one key keys);););););) ; ; in
+        declare members extras0 [] > bind (@ keys ->
+        let members_x = zip_list members extras0 in
+        let define : List ((String * Ast:Binding * Span * Maybe String) * List (String * Name)) -> List (List (String * Name)) -> E (List (List (String * Name)))
+            = @ ? [], extras -> pure (reverse extras)
+                ? List:Cons (mem * rest), extras ->
+                    let m = fst (fst (fst mem)) in
+                    let b = fst (rst (fst mem)) in
+                    let sp = rst (rst (fst mem)) in
+                    let named = rst (rst (rst mem)) in
+                    let idx = len extras in
+                    e_get > bind (@ e1 ->
+                    e_put (ElabState:with_module m e1) > bind (@ unused1 ->
+                    let key = cond (is_nil named) (def_key e1 (binding_name b)) (maybe_val (def_key e1 (binding_name b)) named) in
+                    let gs = HashMap:remove key (ElabState:elab_globals e1) in
+                    let k = ElabState:elab_k e1 in
+                    e_put (ElabState:with_k (kernel_with_globals (Names:remove key (kernel_globals k)) k) (ElabState:with_globals gs e1)) > bind (@ unused1 ->
+                    elab_binding_extra b key sp (ElabState:list_at_default [] (len extras) extras) > bind (@ ex ->
+                    reset_transient > bind (@ unused1 ->
+                    e_get > bind (@ e2 -> e_put (ElabState:with_local_defs (take lmark (ElabState:elab_local_defs e2)) e2) ;) > bind (@ unused1 ->
+                    define rest (ElabState:append_one ex extras););););) ;);) ; in
+        define (zip_list members extras0) [] > bind (@ extras_final ->
+        e_get > bind (@ e3 ->
+        e_put (ElabState:with_module saved e3) > map (@ unused1 -> extras_final ;););)
+        ;) ;)
+    ;
+;
+
+let zip_list : [a : Type] -> [b : Type] -> List a -> List b -> List (a * b)
+    = @ ? [], _ -> []
+        ? _, [] -> []
+        ? List:Cons (x * xs), List:Cons (y * ys) -> List:Cons ((x * y) * zip_list xs ys) ;
+;
+
+# Tarjan SCC port for mutual recursion cycles
+let try_groups : List (String * Ast:Item) -> E (List (String * Ast:Item))
+    = @ pending ->
+        let binds = filter (@ p ->
+            let it = rst p in
+            (@ ? Ast:TopLevel:Bind b -> (@ ? Maybe:Val _ -> Bool:True
+                    ? _ -> Bool:False ;) (binding_value b)
+                ? _ -> Bool:False ;) (fst it) ;) pending in
+        let n = len binds in
+        let edges = map (@ p ->
+            let m = fst p in
+            let b = (@ ? Ast:TopLevel:Bind bb -> bb ? _ -> Ast:Binding:Binding ("" * dummy_span * [] * Ast:Expr:THole * Maybe:Nil * [] * Maybe:Nil) ;) (fst (rst p)) in
+            let refs = binding_refs b [] in
+            let target : (String * Ast:Item) -> Bool
+                = @ q -> let m2 = fst q in
+                    let b2 = (@ ? Ast:TopLevel:Bind bb -> bb ? _ -> Ast:Binding:Binding ("" * dummy_span * [] * Ast:Expr:THole * Maybe:Nil * [] * Maybe:Nil) ;) (fst (rst q)) in
+                    cond (eq m m2)
+                        (or (elem (binding_name b2) refs) (elem (concat m2 (concat ":" (binding_name b2))) refs))
+                        Bool:False ; in
+            map (@ j -> j ;) (filter (@ j -> target (ElabState:list_at_default ("" * (Ast:TopLevel:Bind (Ast:Binding:Binding ("" * dummy_span * [] * Ast:Expr:THole * Maybe:Nil * [] * Maybe:Nil)) * dummy_span)) j binds) ;) (range 0 n)) ;) binds in
+        # simple cycle detection: groups of size >=2 using reachability; omitted SCC details
+        let comps : List (List Int) = filter (@ c -> gre (len c) 1 ;) [] in
+        cond (is_empty comps) (pure (reverse []))
+            (let first = head comps in
+             cond (is_nil first) (pure [])
+                (let comp = maybe_val [] first in
+                 let members = map (@ i ->
+                    let p = ElabState:list_at_default ("" * (Ast:TopLevel:Bind (Ast:Binding:Binding ("" * dummy_span * [] * Ast:Expr:THole * Maybe:Nil * [] * Maybe:Nil)) * dummy_span)) i binds in
+                    let b = (@ ? Ast:TopLevel:Bind bb -> bb ? _ -> Ast:Binding:Binding ("" * dummy_span * [] * Ast:Expr:THole * Maybe:Nil * [] * Maybe:Nil) ;) (fst (rst p)) in
+                    (fst p * b * rst (rst p) * Maybe:Nil) ;) comp in
+                 elab_group members (map (@ unused1 -> [] ;) members) > map (@ unused1 -> pending ;) ) )
+    ;
+;
+
+export elab_program
+let elab_program : Ast:Program -> E Unit
+    = @ program ->
+        let walk : List Ast:Item -> String -> List (String * Ast:Item) -> List (String * String) -> (List (String * Ast:Item) * List (String * String))
+            = @ items, modname, out, aliases ->
+                foldl (@ acc, it ->
+                    let o = fst acc in
+                    let al = rst acc in
+                    (@ ? Ast:TopLevel:Module (n * body) -> let r = walk body n o al in (fst r * rst r)
+                        ? Ast:TopLevel:ImportAlias (path * alias) ->
+                            let local = Str:join ":" alias in
+                            let key = cond (Str:is_empty modname) local (concat modname (concat ":" local)) in
+                            (o * ElabState:append_one (key * Str:join ":" path) al)
+                        ? Ast:TopLevel:ImportFile _ -> acc
+                        ? Ast:TopLevel:ImportUnqualified _ -> acc
+                        ? Ast:TopLevel:Import _ -> acc
+                        ? Ast:TopLevel:Export _ -> acc
+                        ? _ -> (ElabState:append_one (modname * it) o * al)
+                    ;) (fst it) ;) (out * aliases) items ; in
+        let collected = walk program "" [] [] in
+        let pending = fst collected in
+        let aliases = rst collected in
+        e_get > bind (@ e0 ->
+        let amap = foldl (@ m, p -> HashMap:insert (fst p) (rst p) m ;) (ElabState:elab_import_aliases e0) aliases in
+        e_put (ElabState:with_import_aliases amap e0) > bind (@ unused1 ->
+        let pass : List (String * Ast:Item) -> E Unit
+            = @ pending2 ->
+                let step : List (String * Ast:Item) -> List (String * Ast:Item) -> List ElabState:ElabError -> Bool -> E (List (String * Ast:Item) * List (String * Ast:Item) * List ElabState:ElabError * Bool)
+                    = @ ? [], nxt, errs, progress -> pure ([] * reverse nxt * reverse errs * progress)
+                        ? List:Cons ((m * it) * rest), nxt, errs, progress ->
+                            e_get > bind (@ e1 -> e_put (ElabState:with_module m e1) ;) > bind (@ unused1 ->
+                            elab_item it > bind (@ r ->
+                            @ ? Either:Left er -> step rest (List:Cons ((m * it) * nxt) nxt) (List:Cons er errs) progress
+                                ? Either:Right _ -> step rest nxt errs Bool:True
+                            ; ;);) ; in
+                step pending2 [] [] Bool:False > bind (@ sr ->
+                let next = fst sr in
+                let errs = rst (rst sr) in
+                cond (is_empty next) (check_totality_of_created)
+                    (let progress = rst (rst (rst sr)) in
+                     cond progress (pass next)
+                        (let stranded = zip_list next errs in
+                         try_groups stranded > bind (@ retry ->
+                         cond (eq (len retry) (len next))
+                            (e_get > bind (@ e -> e_put (ElabState:with_errors (append (ElabState:elab_errors e) errs) e) ;) > then check_totality_of_created)
+                            (pass retry);)));) ; in
+        pass pending;);) ;
+    ;

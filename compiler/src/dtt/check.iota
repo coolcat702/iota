@@ -1,0 +1,893 @@
+module Check |=
+
+# Bidirectional checking of kernel terms (`src/dtt/check.rs`), including `Case` (with a
+# motive) and `Split` (case analysis on a variable, checked against the expected type).
+#
+# The context lists (`types`, `names`, `qtys`) are newest first, so lookup is `nth i` and the
+# names go straight to `show_value` (which also wants the innermost first).
+#
+# The mutually recursive checks (`infer`, `check`, `infer_case`, `check_split` and their
+# helpers) are ordinary top-level functions; the Iota elaborator handles the recursive group.
+#
+# `solve_levels` clears the constraints and returns `Either String Sol`.
+#
+# `closure_uses_arg` and `prim_type` are here; in Rust they belong to `nbe.rs` and `data.rs`
+# and were not needed by the earlier ports.
+
+import conv.iota
+import nbe.iota
+import data.iota
+import value.iota
+import term.iota
+import kernel.iota
+import level.iota
+import namemap.iota
+import ../util/intmap.iota
+import std/str.iota
+
+# ---- the local context ----
+
+export CheckCtx
+let CheckCtx : Type
+    = CheckCtx
+& CheckCtx : (Env Value * List Value * List Terms:Name * List Qty) -> CheckCtx
+;
+
+export ctx_env
+let ctx_env : CheckCtx -> Env Value
+    = @ ? CheckCtx:CheckCtx (e * _ * _ * _) -> e ;
+;
+
+export ctx_types
+let ctx_types : CheckCtx -> List Value
+    = @ ? CheckCtx:CheckCtx (_ * ts * _ * _) -> ts ;
+;
+
+export ctx_names
+let ctx_names : CheckCtx -> List Terms:Name
+    = @ ? CheckCtx:CheckCtx (_ * _ * ns * _) -> ns ;
+;
+
+export ctx_qtys
+let ctx_qtys : CheckCtx -> List Qty
+    = @ ? CheckCtx:CheckCtx (_ * _ * _ * qs) -> qs ;
+;
+
+export ctx_new
+let ctx_new : List Level -> CheckCtx
+    = @ lvls -> CheckCtx:CheckCtx (Values:env_new lvls * [] * [] * []) ;
+;
+
+export ctx_depth
+let ctx_depth : CheckCtx -> Int
+    = @ ctx -> Values:env_len (ctx_env ctx) ;
+;
+
+export ctx_bind
+let ctx_bind : CheckCtx -> Terms:Name -> Value -> Qty -> CheckCtx
+    = @ ctx, name, ty, q ->
+        let v = Values:var (ctx_depth ctx) in
+        CheckCtx:CheckCtx (Values:env_push (ctx_env ctx) v
+            * List:Cons (ty * ctx_types ctx)
+            * List:Cons (name * ctx_names ctx)
+            * List:Cons (q * ctx_qtys ctx)) ;
+;
+
+export ctx_define
+let ctx_define : CheckCtx -> Terms:Name -> Value -> Value -> CheckCtx
+    = @ ctx, name, ty, val ->
+        CheckCtx:CheckCtx (Values:env_push (ctx_env ctx) val
+            * List:Cons (ty * ctx_types ctx)
+            * List:Cons (name * ctx_names ctx)
+            * List:Cons (Qty:QMany * ctx_qtys ctx)) ;
+;
+
+let list_at : [a : Type] ->  Int -> List a -> Maybe a
+    = @ ? _, []                 -> Maybe:Nil
+        ? 0, List:Cons (x * _)  -> Maybe:Val x
+        ? i, List:Cons (_ * xs) -> list_at (pred i) xs ;
+;
+
+export ctx_lookup
+let ctx_lookup : CheckCtx -> Int -> Maybe Value
+    = @ ctx, i -> list_at i (ctx_types ctx) ;
+;
+
+let ctx_lvls : CheckCtx -> List Level
+    = @ ctx -> Values:env_lvls (ctx_env ctx) ;
+;
+
+let subst_l : CheckCtx -> Level -> Level
+    = @ ctx, l -> Levels:subst_params l (ctx_lvls ctx) ;
+;
+
+let subst_ls : CheckCtx -> List Level -> List Level
+    = @ ctx, ls -> map (@ l -> subst_l ctx l ;) ls ;
+;
+
+# ---- small helpers ----
+
+let qty_zero : Qty -> Bool
+    = @ ? Qty:QZero -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_lam_term : Term -> Bool
+    = @ ? Term:TLam _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let unif_ok : Unif -> Bool
+    = @ ? Unif:UnifOk -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let take_n : [a : Type] ->  Int -> List a -> List a
+    = @ ? 0, _ -> []
+        ? _, [] -> []
+        ? n, List:Cons (x * xs) -> List:Cons (x * take_n (pred n) xs) ;
+;
+
+let append_one : [a : Type] ->  List a -> a -> List a
+    = @ xs, x -> append xs [x] ;
+;
+
+let any_n : [a : Type] ->  (a -> N Bool) -> List a -> N Bool
+    = @ ? _, [] -> pure Bool:False
+        ? f, List:Cons (x * xs) ->
+            f x > bind (@ b -> cond b (pure Bool:True) (any_n f xs) ;) ;
+;
+
+let or_n : N Bool -> N Bool -> N Bool
+    = @ p, q -> p > bind (@ b -> cond b (pure Bool:True) q ;) ;
+;
+
+let count_ctor : Int -> List (Int * Term) -> Int
+    = @ ? _, [] -> 0
+        ? ci, List:Cons (p * rest) ->
+            cond (eq (fst p) ci) (add 1 (count_ctor ci rest)) (count_ctor ci rest) ;
+;
+
+let find_body : Int -> List (Int * Term) -> Maybe Term
+    = @ ? _, [] -> Maybe:Nil
+        ? ci, List:Cons (p * rest) ->
+            cond (eq (fst p) ci) (Maybe:Val (rst p)) (find_body ci rest) ;
+;
+
+# ---- primitive types ----
+
+let prim_eq_ty : Terms:Name -> Term
+    = @ t -> Terms:pi "_" (Terms:global t [])
+        (Terms:pi "_" (Terms:global t []) (Terms:data "Bool" [])) ;
+;
+
+let prim_type_term : Prim -> Term
+    = @ ? Prim:NatAdd -> Terms:pi "_" (Terms:data "Nat" []) (Terms:pi "_" (Terms:data "Nat" []) (Terms:data "Nat" []))
+        ? Prim:NatMul -> Terms:pi "_" (Terms:data "Nat" []) (Terms:pi "_" (Terms:data "Nat" []) (Terms:data "Nat" []))
+        ? Prim:NatSub -> Terms:pi "_" (Terms:data "Nat" []) (Terms:pi "_" (Terms:data "Nat" []) (Terms:data "Nat" []))
+        ? Prim:NatDiv -> Terms:pi "_" (Terms:data "Nat" []) (Terms:pi "_" (Terms:data "Nat" []) (Terms:data "Nat" []))
+        ? Prim:NatMod -> Terms:pi "_" (Terms:data "Nat" []) (Terms:pi "_" (Terms:data "Nat" []) (Terms:data "Nat" []))
+        ? Prim:IntEq -> prim_eq_ty "Int"
+        ? Prim:FloatEq -> prim_eq_ty "Float"
+        ? Prim:CharEq -> prim_eq_ty "Char" ;
+;
+
+let eval_with_levels : List Level -> Term -> K Value
+    = @ lv, t -> Conv:lift_n (Nbe:eval (Values:env_new lv) t) ;
+;
+
+export prim_type
+let prim_type : Prim -> K Value
+    = @ p -> eval_with_levels [] (prim_type_term p) ;
+;
+
+# ---- does a term use a variable? (nbe.rs closure_uses_arg) ----
+
+export uses_var
+let uses_var : Term -> Int -> N Bool
+    = @ ? Term:TVar j, i -> pure (eq j i)
+        ? Term:TGlobal _, _ -> pure Bool:False
+        ? Term:TType _, _ -> pure Bool:False
+        ? Term:TLit _, _ -> pure Bool:False
+        ? Term:TData _, _ -> pure Bool:False
+        ? Term:TCon _, _ -> pure Bool:False
+        ? Term:TPrim _, _ -> pure Bool:False
+        ? Term:TStuck _, _ -> pure Bool:False
+        ? Term:TPi (_ * _ * a * b), i -> or_n (uses_var a i) (uses_var b (add i 1))
+        ? Term:TSigma (_ * _ * a * b), i -> or_n (uses_var a i) (uses_var b (add i 1))
+        ? Term:TLam (_ * _ * b), i -> uses_var b (add i 1)
+        ? Term:TApp (a * b), i -> or_n (uses_var a i) (uses_var b i)
+        ? Term:TPair (a * b), i -> or_n (uses_var a i) (uses_var b i)
+        ? Term:TFst a, i -> uses_var a i
+        ? Term:TSnd a, i -> uses_var a i
+        ? Term:TLet (_ * a * v * b), i ->
+            uses_var a i > bind (@ x ->
+            cond x (pure Bool:True) (uses_var v i > bind (@ y ->
+                cond y (pure Bool:True) (uses_var b (add i 1)) ;) ) ;) 
+        ? Term:TUsing (e * hs), i ->
+            or_n (uses_var e i) (any_n (@ h -> uses_var h i ;) hs)
+        ? Term:TSplit (data * var * branches), i ->
+            cond (eq var i) (pure Bool:True)
+                (any_n (@ br -> uses_branch data i br ;) branches)
+        ? Term:TCase _, _ -> pure Bool:True
+        ? Term:TMeta _, _ -> pure Bool:True ;
+;
+
+let uses_branch : Terms:Name -> Int -> (Int * Term) -> N Bool
+    = @ data, i, br ->
+        Nbe:field_count data (fst br) > bind (@ nf -> uses_var (rst br) (add i nf) ;) ;
+;
+
+export closure_uses_arg
+let closure_uses_arg : Closure Value -> K Bool
+    = @ c -> Conv:lift_n (uses_var (Values:closure_body c) 0) ;
+;
+
+# ---- monad helpers ----
+
+let tick_k : K Unit
+    = Conv:lift_n Kern:tick ;
+
+let force_k : Value -> K Value
+    = @ v -> Conv:lift_n (Nbe:force v) ;
+;
+
+let inst_k : Closure Value -> Value -> K Value
+    = @ c, x -> Conv:lift_n (Nbe:inst c x) ;
+;
+
+let apply_k : Value -> Value -> K Value
+    = @ f, x -> Conv:lift_n (Nbe:apply f x) ;
+;
+
+let fst_k : Value -> K Value
+    = @ v -> Conv:lift_n (Nbe:val_fst v) ;
+;
+
+let mk_con_k : Terms:Name -> Int -> List Level -> List Value -> K Value
+    = @ n, i, lv, args -> Conv:lift_n (Nbe:mk_con n i lv args) ;
+;
+
+let show_in_k : CheckCtx -> Value -> K String
+    = @ ctx, v ->
+        Conv:lift_n (Nbe:show_value (ctx_depth ctx) v (ctx_names ctx)) ;
+;
+
+let show_term_in : CheckCtx -> Term -> String
+    = @ ctx, t -> Terms:show_with t (ctx_names ctx) ;
+;
+
+let prefix_result : [a : Type] ->  String -> Either String a -> K a
+    = @ ? _, Either:Right x -> pure x
+        ? p, Either:Left e -> Conv:k_fail (append p e) ;
+;
+
+let with_prefix : [a : Type] ->  String -> K a -> K a
+    = @ p, act -> Conv:k_catch act > bind (@ r -> prefix_result p r;) ;
+;
+
+export eval_in
+let eval_in : CheckCtx -> Term -> K Value
+    = @ ctx, t -> Conv:lift_n (Nbe:eval (ctx_env ctx) t) ;
+;
+
+let apply_values : Value -> List Value -> K Value
+    = @ ? f, [] -> pure f
+        ? f, List:Cons (x * xs) -> apply_k f x > bind (@ g -> apply_values g xs;) ;
+;
+
+let check_sub_result : CheckCtx -> Term -> Value -> Value -> Either String Unit -> K Unit
+    = @ ? ctx, t, actual, expected, Either:Right _ -> pure unit
+        ? ctx, t, actual, expected, Either:Left e ->
+            show_in_k ctx actual > bind (@ sa ->
+            show_in_k ctx expected > bind (@ se ->
+                Conv:k_fail (append "type mismatch for `"
+                    (append (show_term_in ctx t)
+                        (append "`: it has type `"
+                            (append sa
+                                (append "` but `"
+                                    (append se (append "` is expected (" (append e ")"))))))));)
+            ;) ;
+;
+
+# ---- declaration accessors ----
+
+let global_nlevels : GlobalDef -> Int
+    = @ ? GlobalDef:GlobalDef (n * _ * _ * _ * _ * _) -> n ;
+;
+
+let meta_ty : MetaEntry -> Value
+    = @ ? MetaEntry:MetaEntry (ty * _) -> ty ;
+;
+
+let ctor_at : List CtorDecl -> Int -> Maybe CtorDecl
+    = @ cs, i -> list_at i cs ;
+;
+
+# ---- opening a constructor and splitting the arguments ----
+
+export split_args
+let split_args : DataDecl -> List Value -> (List Value * List Value)
+    = @ d, args -> split_args_loop (Data:data_mask d) args [] [] ;
+;
+
+let split_args_loop : List Bool -> List Value -> List Value -> List Value -> (List Value * List Value)
+    = @ ? _, [], ps, idx -> (ps * idx)
+        ? [], List:Cons (a * as), ps, idx ->
+            split_args_loop [] as ps (append_one idx a)
+        ? List:Cons (Bool:True * ms), List:Cons (a * as), ps, idx ->
+            split_args_loop ms as (append_one ps a) idx
+        ? List:Cons (Bool:False * ms), List:Cons (a * as), ps, idx ->
+            split_args_loop ms as ps (append_one idx a) ;
+;
+
+export open_ctor
+let open_ctor : CheckCtx -> DataDecl -> Int -> List Level -> List Value -> K (CheckCtx * List Value * List Value)
+    = @ ctx, d, ci, lv, params ->
+        pure (ctor_at (Data:data_ctors d) ci) > bind (@ ? Maybe:Nil ->
+                Conv:k_fail "malformed constructor type"
+            ? Maybe:Val c ->
+                eval_with_levels lv (Data:ctor_ty c) > bind (@ cty ->
+                open_params cty params > bind (@ after_params ->
+                open_fields ctx after_params (Data:ctor_nfields c) [] > bind (@ r ->
+                    let cx = fst r in
+                    let ys = fst (rst r) in
+                    let last = rst (rst r) in
+                    force_k last > bind (@ fv ->
+                        pure fv > bind (@ ? Value:VData (_ * _ * args) ->
+                                pure (cx * ys * args)
+                            ? _ -> Conv:k_fail "malformed constructor result" ;););)
+              ;) ;) ;) ;
+;
+
+let open_params : Value -> List Value -> K Value
+    = @ ? cty, [] -> pure cty
+        ? cty, List:Cons (p * ps) ->
+            force_k cty > bind (@ fv ->
+                pure fv > bind (@ ? Value:VPi (_ * _ * cl) ->
+                        inst_k cl p > bind (@ next -> open_params next ps ;)
+                    ? _ -> Conv:k_fail "malformed constructor type" ;);) ;
+;
+
+let open_fields : CheckCtx -> Value -> Int -> List Value -> K (CheckCtx * List Value * Value)
+    = @ cx, cty, n, ys ->
+        cond (eq n 0)
+            (pure (cx * ys * cty))
+            (force_k cty > bind (@ fv ->
+                pure fv > bind (@ ? Value:VPi (q * dom * cl) ->
+                        let y = Values:var (ctx_depth cx) in
+                        let cx2 = ctx_bind cx "y" dom q in
+                        inst_k cl y > bind (@ next ->
+                            open_fields cx2 next (sub n 1) (append_one ys y);)
+                    ? _ -> Conv:k_fail "malformed constructor type" ;);))
+    ;
+;
+
+# ---- hints ----
+
+let use_hints : [a : Type] ->  CheckCtx -> List Term -> K a -> K a
+    = @ ctx, hints, action ->
+        Conv:k_get > bind (@ st ->
+            let mark = len (Conv:k_hints st) in
+            Conv:k_catch (with_hints ctx hints > then action) > bind (@ r ->
+                Conv:k_get > bind (@ st2 ->
+                    Conv:k_set_hints (take_n mark (Conv:k_hints st2)) > then (
+                        prefix_result "" r);););) ;
+;
+
+let with_hints_list : CheckCtx -> List Term -> K Unit
+    = @ ? ctx, [] -> pure unit
+        ? ctx, List:Cons (h * hs) ->
+            infer ctx h > bind (@ ty ->
+            Conv:make_hint (ctx_depth ctx) ty > bind (@ hint ->
+                Conv:k_add_hint hint > then (with_hints_list ctx hs) ;);)
+        ;
+;
+
+export with_hints
+let with_hints : CheckCtx -> List Term -> K Unit
+    = @ ctx, hints -> with_hints_list ctx hints ;
+;
+
+# ---- infer a sort ----
+
+export infer_sort
+let infer_sort : CheckCtx -> Term -> K Level
+    = @ ctx, t ->
+        infer ctx t > bind (@ ty ->
+            force_k ty > bind (@ fty ->
+                pure fty > bind (@ ? Value:VType l -> pure l
+                    ? _ -> show_in_k ctx fty > bind (@ s ->
+                        Conv:k_fail (append "`" (append (show_term_in ctx t)
+                            (append "` is not a type (it has type `" (append s "`)")))) ;);););)
+        ;
+;
+
+# ---- the motive in lambda form ----
+
+let finish_motive_lams : CheckCtx -> DataDecl -> List Level -> Term -> List Value -> K Unit
+    = @ ctx, d, lv, t, cur ->
+        pure t > bind (@ ? Term:TLam (q * x * b) ->
+                let scrut_ty = Value:VData (Data:data_name d * lv * cur) in
+                let cx = ctx_bind ctx x scrut_ty q in
+                with_prefix "the motive of a case must return a type: "
+                    (infer_sort cx b > then (pure unit))
+            ? _ -> Conv:k_fail "the motive of a case must bind the scrutinee after the indices" ;)
+    ;
+;
+
+let motive_lams_param : CheckCtx -> DataDecl -> List Level -> List Bool -> List Value -> Term -> Value -> Closure Value -> List Value -> K Unit
+    = @ ctx, d, lv, rest_mask, params, t, sigv, sc, cur ->
+        pure params > bind (@ ? [] -> Conv:k_fail "malformed data signature"
+            ? List:Cons (p * rest_params) ->
+                inst_k sc p > bind (@ next ->
+                    motive_lams_loop ctx d lv rest_mask rest_params t next
+                        (append_one cur p) ;);) ;
+;
+
+let motive_lams_index : CheckCtx -> DataDecl -> List Level -> List Bool -> List Value -> Term -> Value -> Value -> Closure Value -> List Value -> K Unit
+    = @ ctx, d, lv, rest_mask, params, t, sdom, sigv, sc, cur ->
+        pure t > bind (@ ? Term:TLam (q * x * b) ->
+                let y = Values:var (ctx_depth ctx) in
+                let cx = ctx_bind ctx x sdom q in
+                inst_k sc y > bind (@ next ->
+                    motive_lams_loop cx d lv rest_mask params b next
+                        (append_one cur y) ;)
+            ? _ -> Conv:k_fail "the motive of a case must bind each index of the scrutinee's type" ;)
+    ;
+;
+
+let motive_lams_loop : CheckCtx -> DataDecl -> List Level -> List Bool -> List Value -> Term -> Value -> List Value -> K Unit
+    = @ ctx, d, lv, mask, params, t, sigv, cur ->
+        pure mask > bind (@ ? [] -> finish_motive_lams ctx d lv t cur
+            ? List:Cons (is_param * rest_mask) ->
+                force_k sigv > bind (@ sf ->
+                    pure sf > bind (@ ? Value:VPi (_ * sdom * sc) ->
+                            cond is_param
+                                (motive_lams_param ctx d lv rest_mask params t sigv sc cur)
+                                (motive_lams_index ctx d lv rest_mask params t sdom sigv sc cur)
+                        ? _ -> Conv:k_fail "malformed data signature" ;) ;)
+        ;)
+    ;
+;
+
+let check_motive_lams : CheckCtx -> DataDecl -> List Level -> List Value -> Term -> K Unit
+    = @ ctx, d, lv, args, motive ->
+        let params = fst (split_args d args) in
+        eval_with_levels lv (Data:data_sig d) > bind (@ sigv ->
+            motive_lams_loop ctx d lv (Data:data_mask d) params motive sigv [];) ;
+;
+
+# ---- the motive as a checked term ----
+
+
+# ---- inference ----
+
+let infer_global_def : CheckCtx -> Terms:Name -> List Level -> GlobalDef -> K Value
+    = @ ctx, n, lv, d ->
+        cond (eq (global_nlevels d) (len lv))
+            (eval_with_levels (subst_ls ctx lv) (Data:global_ty d))
+            (Conv:k_fail (append "`" (append n
+                (append "` takes " (append (show (global_nlevels d))
+                    (append " universe level argument(s), given "
+                        (append (show (len lv)) ""))))))) ;
+;
+
+let lit_type : CheckCtx -> Lit -> K Value
+    = @ ? ctx, Lit:LNat _ -> eval_in ctx (Terms:data "Nat" [])
+        ? ctx, Lit:LInt _ -> eval_in ctx (Terms:global "Int" [])
+        ? ctx, Lit:LFloat _ -> eval_in ctx (Terms:global "Float" [])
+        ? ctx, Lit:LChar _ -> eval_in ctx (Terms:global "Char" []) ;
+;
+
+export infer
+let infer : CheckCtx -> Term -> K Value
+    = @ ctx, t ->
+        tick_k > then (
+            pure t > bind (@ ? Term:TVar i ->
+                    pure (ctx_lookup ctx i) > bind (@ ? Maybe:Val ty -> pure ty
+                        ? Maybe:Nil -> Conv:k_fail (append "unbound variable #" (show i)) ;)
+                ? Term:TGlobal (n * lv) ->
+                    Conv:k_get > bind (@ st ->
+                        pure (Names:get n (Kern:ctx_globals (Conv:k_ctx st))) > bind (@ ? Maybe:Nil ->
+                                Conv:k_fail (append "unknown definition `" (append n "`"))
+                            ? Maybe:Val d -> infer_global_def ctx n lv d ;);)
+                ? Term:TType l ->
+                    pure (Value:VType (Levels:succ_level (subst_l ctx l)))
+                ? Term:TPi (_ * x * a * b) ->
+                    infer_sort ctx a > bind (@ la ->
+                    eval_in ctx a > bind (@ av ->
+                    let cx = ctx_bind ctx x av Qty:QMany in
+                    infer_sort cx b > bind (@ lb ->
+                        pure (Value:VType (Levels:lmax la lb)) ;););)
+                ? Term:TSigma (_ * x * a * b) ->
+                    infer_sort ctx a > bind (@ la ->
+                    eval_in ctx a > bind (@ av ->
+                    let cx = ctx_bind ctx x av Qty:QMany in
+                    infer_sort cx b > bind (@ lb ->
+                        pure (Value:VType (Levels:lmax la lb)) ;););)
+                ? Term:TLam _ ->
+                    Conv:k_fail "cannot infer the type of a lambda (it needs an expected type)"
+                ? Term:TPair _ ->
+                    Conv:k_fail "cannot infer the type of a pair (it needs an expected type)"
+                ? Term:TSplit _ ->
+                    Conv:k_fail "cannot infer the type of a split (it needs an expected type)"
+                ? Term:TApp (f * a) ->
+                    infer ctx f > bind (@ fty0 ->
+                    force_k fty0 > bind (@ fty ->
+                        pure fty > bind (@ ? Value:VPi (_ * dom * c) ->
+                                check ctx a dom > then (
+                                closure_uses_arg c > bind (@ uses ->
+                                    cond uses (eval_in ctx a) (pure (Values:var (ctx_depth ctx))) > bind (@ av ->
+                                        inst_k c av;);))
+                            ? _ -> show_in_k ctx fty > bind (@ s ->
+                                Conv:k_fail (append "`" (append (show_term_in ctx f)
+                                    (append "` is applied to an argument but has type `"
+                                        (append s "`, not a function type")))) ;);););)
+                ? Term:TFst p ->
+                    infer ctx p > bind (@ pty0 ->
+                    force_k pty0 > bind (@ pty ->
+                        pure pty > bind (@ ? Value:VSigma (_ * a * _) -> pure a
+                            ? _ -> Conv:k_fail "`fst` of something that is not a pair" ;););)
+                ? Term:TSnd p ->
+                    infer ctx p > bind (@ pty0 ->
+                    force_k pty0 > bind (@ pty ->
+                        pure pty > bind (@ ? Value:VSigma (_ * _ * c) ->
+                                eval_in ctx p > bind (@ pv ->
+                                fst_k pv > bind (@ f -> inst_k c f ;);)
+                            ? _ -> Conv:k_fail "`snd` of something that is not a pair" ;););)
+                ? Term:TLit l ->
+                    lit_type ctx l
+                ? Term:TData (n * lv) ->
+                    Conv:k_get > bind (@ st ->
+                        pure (Names:get n (Kern:ctx_datas (Conv:k_ctx st))) > bind (@ ? Maybe:Nil ->
+                                Conv:k_fail (append "unknown data type `" (append n "`"))
+                            ? Maybe:Val d ->
+                                cond (eq (Data:data_nlevels d) (len lv))
+                                    (eval_with_levels (subst_ls ctx lv) (Data:data_sig d))
+                                    (Conv:k_fail (append "`" (append n
+                                        (append "` takes " (append (show (Data:data_nlevels d))
+                                            (append " universe level argument(s), given "
+                                                (append (show (len lv)) ""))))))) ;);)
+                ? Term:TCon (n * i * lv) ->
+                    Conv:k_get > bind (@ st ->
+                        pure (Names:get n (Kern:ctx_datas (Conv:k_ctx st))) > bind (@ ? Maybe:Nil ->
+                                Conv:k_fail (append "unknown data type `" (append n "`"))
+                            ? Maybe:Val d ->
+                                cond (eq (Data:data_nlevels d) (len lv))
+                                    (pure (ctor_at (Data:data_ctors d) i) > bind (@ ? Maybe:Nil ->
+                                            Conv:k_fail (append "`" (append n
+                                                (append "` has no constructor number " (show i))))
+                                        ? Maybe:Val c ->
+                                            eval_with_levels (subst_ls ctx lv) (Data:ctor_ty c) ;))
+                                    (Conv:k_fail (append "`" (append n
+                                        (append "` takes " (append (show (Data:data_nlevels d))
+                                            (append " universe level argument(s), given "
+                                                (append (show (len lv)) ""))))))) ;);)
+                ? Term:TPrim p ->
+                    prim_type p
+                ? Term:TCase (data * scrut * motive * branches) ->
+                    infer_case ctx data scrut motive branches
+                ? Term:TLet (x * a * v * b) ->
+                    infer_sort ctx a > then (
+                    eval_in ctx a > bind (@ av ->
+                    check ctx v av > then (
+                    eval_in ctx v > bind (@ vv ->
+                        infer (ctx_define ctx x av vv) b;));))
+                ? Term:TUsing (e * hints) ->
+                    use_hints ctx hints (infer ctx e)
+                ? Term:TMeta m ->
+                    Conv:k_get > bind (@ st ->
+                        pure (IntMap:get m (Kern:ctx_metas (Conv:k_ctx st))) > bind (@ ? Maybe:Nil ->
+                                Conv:k_fail (append "unknown metavariable ?" (show m))
+                            ? Maybe:Val e -> pure (meta_ty e) ;);)
+                ? Term:TStuck s ->
+                    Conv:k_fail (append "a stuck placeholder (" (append s ") is not a term")) ;
+        ) )
+    ;
+;
+
+# ---- checking ----
+
+export check
+let check : CheckCtx -> Term -> Value -> K Unit
+    = @ ctx, t, expected ->
+        tick_k > then (
+            pure t > bind (@ ? Term:TLam (q * x * body) ->
+                    force_k expected > bind (@ exp ->
+                        pure exp > bind (@ ? Value:VPi (q2 * dom * c) ->
+                                cond (eq (qty_zero q) (qty_zero q2))
+                                    (let cx = ctx_bind ctx x dom q2 in
+                                     inst_k c (Values:var (ctx_depth ctx)) > bind (@ ret ->
+                                         check cx body ret;))
+                                    (Conv:k_fail (append "the binder `" (append x
+                                        "` has a different quantity than the function type expects")))
+                            ? _ -> show_in_k ctx exp > bind (@ s ->
+                                Conv:k_fail (append "a lambda cannot have type `" (append s "`")) ;););)
+                ? Term:TPair (a * b) ->
+                    force_k expected > bind (@ exp ->
+                        pure exp > bind (@ ? Value:VSigma (_ * dom * c) ->
+                                check ctx a dom > then (
+                                eval_in ctx a > bind (@ av ->
+                                inst_k c av > bind (@ bt ->
+                                    check ctx b bt;);))
+                            ? _ -> show_in_k ctx exp > bind (@ s ->
+                                Conv:k_fail (append "a pair cannot have type `" (append s "`")) ;););)
+                ? Term:TSplit (data * x * branches) ->
+                    check_split ctx data x branches expected
+                ? Term:TUsing (e * hints) ->
+                    use_hints ctx hints (check ctx e expected)
+                ? Term:TLet (x * a * v * b) ->
+                    infer_sort ctx a > then (
+                    eval_in ctx a > bind (@ av ->
+                    check ctx v av > then (
+                    eval_in ctx v > bind (@ vv ->
+                        check (ctx_define ctx x av vv) b expected;));))
+                ? _ ->
+                    infer ctx t > bind (@ actual ->
+                    Conv:k_catch (Conv:subtype (ctx_depth ctx) actual expected) > bind (@ r ->
+                        check_sub_result ctx t actual expected r ;) ;) ;) ) ;
+;
+
+# ---- case with a motive ----
+
+let check_case_branch : CheckCtx -> DataDecl -> Terms:Name -> Int -> Terms:Name -> List Level -> List Value -> List (Int * Term) -> Value -> K Unit
+    = @ ctx, d, n, ci, cname, lv, params, branches, motive_v ->
+        open_ctor ctx d ci lv params > bind (@ oc ->
+            let cx = fst oc in
+            let ys = fst (rst oc) in
+            let res_args = rst (rst oc) in
+            let cidx = rst (split_args d res_args) in
+            let con_args = append params ys in
+            mk_con_k n ci lv con_args > bind (@ con ->
+                apply_values motive_v cidx > bind (@ before_scrut ->
+                apply_k before_scrut con > bind (@ wanted ->
+                    pure (find_body ci branches) > bind (@ ? Maybe:Val body ->
+                            with_prefix (append "in the branch for `" (append cname "`: "))
+                                (check cx body wanted)
+                        ? Maybe:Nil -> Conv:k_fail "missing case branch" ;););););) ;
+;
+
+let check_case_ctors : CheckCtx -> DataDecl -> Terms:Name -> List Level -> List Value -> List (Int * Term) -> Value -> Int -> List CtorDecl -> K Unit
+    = @ ? ctx, d, n, lv, params, branches, motive_v, ci, [] -> pure unit
+        ? ctx, d, n, lv, params, branches, motive_v, ci, List:Cons (c * cs) ->
+            let cname = Data:ctor_name c in
+            let found = count_ctor ci branches in
+            cond (eq found 1)
+                (check_case_branch ctx d n ci cname lv params branches motive_v)
+                (Conv:k_fail (append "a case on `" (append n
+                    (append "` must have exactly one branch for constructor `"
+                        (append cname (append "` (found " (append (show found) ")")))))))
+            > then (check_case_ctors ctx d n lv params branches motive_v (add ci 1) cs) ;
+;
+
+let validate_case_branches : Terms:Name -> List CtorDecl -> List (Int * Term) -> K Unit
+    = @ ? n, ctors, [] -> pure unit
+        ? n, ctors, List:Cons (br * rest) ->
+            let ci = fst br in
+            cond (gr ci (sub (len ctors) 1))
+                (Conv:k_fail (append "`" (append n
+                    (append "` has no constructor number " (append (show ci) "")))))
+                (validate_case_branches n ctors rest) ;
+;
+
+export infer_case
+let infer_case : CheckCtx -> Terms:Name -> Term -> Term -> List (Int * Term) -> K Value
+    = @ ctx, data, scrut, motive, branches ->
+        infer ctx scrut > bind (@ sty0 ->
+        force_k sty0 > bind (@ sty ->
+        pure sty > bind (@ ? Value:VData (n * lv * args) ->
+                cond (eq n data)
+                    (case_data ctx data scrut n lv args sty motive branches)
+                    (Conv:k_fail (append "the case is on `" (append data
+                        (append "` but the scrutinee has type `" (append n "`")))) )
+            ? _ -> show_in_k ctx sty > bind (@ s ->
+                Conv:k_fail (append "cannot case on a value of type `" (append s
+                    "`: it is not a data type")) ;) ;) ;) ;) ;
+;
+
+let case_data : CheckCtx -> Terms:Name -> Term -> Terms:Name -> List Level -> List Value -> Value -> Term -> List (Int * Term) -> K Value
+    = @ ctx, data, scrut, n, lv, args, sty, motive, branches ->
+        Conv:k_get > bind (@ st ->
+            pure (Names:get n (Kern:ctx_datas (Conv:k_ctx st))) > bind (@ ? Maybe:Nil ->
+                    Conv:k_fail (append "unknown data type `" (append n "`"))
+                ? Maybe:Val d ->
+                    let split = split_args d args in
+                    let params = fst split in
+                    let indices = rst split in
+                    eval_in ctx scrut > bind (@ scrut_v ->
+                    pure (is_lam_term motive) > bind (@ ? Bool:True ->
+                            check_motive_lams ctx d lv args motive
+                        ? Bool:False ->
+                            infer ctx motive > bind (@ mty ->
+                                check_motive_plain ctx d lv sty scrut_v mty
+                                    (Data:data_mask d) args
+                                    (eval_with_levels lv (Data:data_sig d));) ;)
+                    > then (
+                    validate_case_branches n (Data:data_ctors d) branches > then (
+                    eval_in ctx motive > bind (@ motive_v ->
+                    check_case_ctors ctx d n lv params branches motive_v 0 (Data:data_ctors d) > then (
+                    apply_values motive_v indices > bind (@ result ->
+                        apply_k result scrut_v ;) ) ;) ) ) ;) ;) ;) ;
+;
+
+# ---- plain motive loop ----
+
+let finish_motive_plain_k : CheckCtx -> Value -> Value -> Value -> K Unit
+    = @ ctx, sty, scrut_v, mty ->
+        force_k mty > bind (@ mf ->
+            pure mf > bind (@ ? Value:VPi (_ * mdom * mc) ->
+                    with_prefix "the motive's scrutinee argument has the wrong type: "
+                        (Conv:conv (ctx_depth ctx) mdom sty) > then (
+                        inst_k mc scrut_v > bind (@ after0 ->
+                            force_k after0 > bind (@ ? Value:VType _ -> pure unit
+                                ? _ -> Conv:k_fail "the motive of a case must return a type" ;);))
+                ? _ -> Conv:k_fail "the motive of a case must take the scrutinee after the indices" ;);)
+    ;
+;
+
+let motive_plain_index : CheckCtx -> Value -> Value -> Value -> Value -> Closure Value -> Value -> List Bool -> List Value -> K Unit
+    = @ ctx, sty, scrut_v, mty, sdom, sc, a, rest_mask, rest_args ->
+        force_k mty > bind (@ mf ->
+            pure mf > bind (@ ? Value:VPi (_ * mdom * mc) ->
+                    with_prefix "the motive's index argument has the wrong type: "
+                        (Conv:conv (ctx_depth ctx) mdom sdom) > then (
+                        inst_k mc a > bind (@ mty2 ->
+                        inst_k sc a > bind (@ sigv2 ->
+                            motive_plain_loop ctx sty scrut_v mty2 sigv2 rest_mask rest_args;);))
+                ? _ -> Conv:k_fail "the motive of a case must take the indices and the scrutinee" ;);)
+    ;
+;
+
+let motive_plain_loop : CheckCtx -> Value -> Value -> Value -> Value -> List Bool -> List Value -> K Unit
+    = @ ctx, sty, scrut_v, mty, sigv, mask, args ->
+        pure mask > bind (@ ? [] ->
+                pure args > bind (@ ? [] -> finish_motive_plain_k ctx sty scrut_v mty
+                    ? List:Cons (_ * _) -> Conv:k_fail "malformed data signature" ;)
+            ? List:Cons (is_param * rest_mask) ->
+                pure args > bind (@ ? [] -> Conv:k_fail "malformed data signature"
+                    ? List:Cons (a * rest_args) ->
+                        force_k sigv > bind (@ sf ->
+                            pure sf > bind (@ ? Value:VPi (_ * sdom * sc) ->
+                                    cond is_param
+                                        (inst_k sc a > bind (@ sigv2 ->
+                                            motive_plain_loop ctx sty scrut_v mty sigv2 rest_mask rest_args;))
+                                        (motive_plain_index ctx sty scrut_v mty sdom sc a rest_mask rest_args)
+                                ? _ -> Conv:k_fail "malformed data signature" ;);););)
+        ;
+;
+
+let check_motive_plain : CheckCtx -> DataDecl -> List Level -> Value -> Value -> Value -> List Bool -> List Value -> K Value -> K Unit
+    = @ ctx, d, lv, sty, scrut_v, mty, mask, args, sigv_k ->
+        sigv_k > bind (@ sigv -> motive_plain_loop ctx sty scrut_v mty sigv mask args;) ;
+;
+
+# ---- split checking ----
+
+let split_branch_result : CheckCtx -> Terms:Name -> Value -> Unif -> Maybe Term -> K Unit
+    = @ cx, cname, expected, u, body_opt ->
+        pure u > bind (@ ? Unif:UnifOk ->
+                pure body_opt > bind (@ ? Maybe:Val body ->
+                        with_prefix (append "in the branch for `" (append cname "`: "))
+                            (check cx body expected)
+                    ? Maybe:Nil -> Conv:k_fail (append "missing case: constructor `"
+                        (append cname "` is possible here but has no branch")) ;)
+            ? Unif:UnifClash ->
+                pure body_opt > bind (@ ? Maybe:Val _ ->
+                        Conv:k_fail (append "the case for `" (append cname
+                            "` is impossible here and must be left out"))
+                    ? Maybe:Nil -> pure unit ;)
+            ? Unif:UnifStuck m ->
+                Conv:k_fail (append "cannot decide whether constructor `" (append cname
+                    (append "` is possible: " (append m
+                        ". Generalize the index (make it a variable) before matching")))) ;) ;
+;
+
+
+let check_split_ctors : CheckCtx -> DataDecl -> Terms:Name -> List Level -> List Value -> List Value -> Value -> List (Int * Term) -> Value -> Int -> List CtorDecl -> K Unit
+    = @ ctx, d, n, lv, params, idx, xval, branches, expected, ci, ctors ->
+        pure ctors > bind (@ ? [] -> pure unit
+            ? List:Cons (c * cs) ->
+                let cname = Data:ctor_name c in
+                let found = count_ctor ci branches in
+                cond (gr found 1)
+                    (Conv:k_fail (append "two branches for constructor `" (append cname "`")))
+                    (open_ctor ctx d ci lv params > bind (@ oc ->
+                        let cx = fst oc in
+                        let ys = fst (rst oc) in
+                        let res_args = rst (rst oc) in
+                        let cidx = rst (split_args d res_args) in
+                        let con_args = append params ys in
+                        mk_con_k n ci lv con_args > bind (@ con ->
+                        Conv:k_get > bind (@ st ->
+                            let before = len (Kern:ctx_refinements (Conv:k_ctx st)) in
+                            Conv:unify_all (ctx_depth cx) cidx idx > bind (@ u1 ->
+                            cond (unif_ok u1)
+                                (Conv:unify (ctx_depth cx) xval con)
+                                (pure u1) > bind (@ u ->
+                            Conv:k_catch
+                                (split_branch_result cx cname expected u (find_body ci branches))
+                                > bind (@ r ->
+                                Conv:k_truncate_refinements before > then (
+                                prefix_result "" r > then (
+                                    check_split_ctors ctx d n lv params idx xval
+                                        branches expected (add ci 1) cs)););););););)) ;)
+        ;
+;
+
+let validate_split_branches : Terms:Name -> List CtorDecl -> List (Int * Term) -> K Unit
+    = @ ? n, ctors, [] -> pure unit
+        ? n, ctors, List:Cons (br * rest) ->
+            let ci = fst br in
+            cond (gr ci (sub (len ctors) 1))
+                (Conv:k_fail (append "`" (append n
+                    (append "` has no constructor number " (append (show ci) "")))))
+                (validate_split_branches n ctors rest) ;
+;
+
+let split_body : CheckCtx -> Terms:Name -> Int -> Value -> List (Int * Term) -> Value -> Value -> K Unit
+    = @ ctx, data, level, xval, branches, expected, xty ->
+        pure xty > bind (@ ? Value:VSigma (q * dom * c) ->
+                cond (eq data "")
+                    (pure branches > bind (@ ? List:Cons ((b0 * body) * []) ->
+                            cond (eq b0 0)
+                                (let a = Values:var (ctx_depth ctx) in
+                                 let b = Values:var (add (ctx_depth ctx) 1) in
+                                 inst_k c a > bind (@ bt ->
+                                 let cx = ctx_bind (ctx_bind ctx "fst" dom q) "snd" bt q in
+                                 let pair = Value:VPair (a * b) in
+                                 Conv:unify (ctx_depth cx) xval pair > bind (@ ? Unif:UnifOk ->
+                                         check cx body expected
+                                     ? Unif:UnifClash -> Conv:k_fail "a pair split is never impossible"
+                                     ? Unif:UnifStuck m -> Conv:k_fail m ;) ;) )
+                                (Conv:k_fail "splitting a pair needs exactly one branch")
+                        ? _ -> Conv:k_fail "splitting a pair needs exactly one branch" ;) )
+                    (Conv:k_fail (append "the split names `" (append data
+                        "` but the variable is a pair")))
+            ? Value:VData (n * lv * args) ->
+                cond (eq n data)
+                    (Conv:k_get > bind (@ st ->
+                        pure (Names:get n (Kern:ctx_datas (Conv:k_ctx st))) > bind (@ ? Maybe:Nil ->
+                                Conv:k_fail (append "unknown data type `" (append n "`"))
+                            ? Maybe:Val d ->
+                                let split = split_args d args in
+                                let params = fst split in
+                                let idx = rst split in
+                                validate_split_branches n (Data:data_ctors d) branches > then (
+                                check_split_ctors ctx d n lv params idx xval branches
+                                    expected 0 (Data:data_ctors d)) ;) ;) )
+                    (Conv:k_fail (append "the split names `" (append data
+                        (append "` but the variable has type `" (append n "`")))) )
+            ? _ -> show_in_k ctx xty > bind (@ s ->
+                Conv:k_fail (append "cannot split a variable of type `" (append s
+                    "`: it is not a data type or a pair")) ;) ;) ;
+;
+
+export check_split
+let check_split : CheckCtx -> Terms:Name -> Int -> List (Int * Term) -> Value -> K Unit
+    = @ ctx, data, x, branches, expected ->
+        let depth = ctx_depth ctx in
+        let level = sub (sub depth x) 1 in
+        cond (gre level 0)
+            (pure (ctx_lookup ctx x) > bind (@ ? Maybe:Nil ->
+                    Conv:k_fail "unbound variable in a split"
+                ? Maybe:Val xty0 ->
+                    force_k xty0 > bind (@ xty ->
+                    force_k (Values:var level) > bind (@ xval ->
+                    Conv:k_get > bind (@ st ->
+                        let mark = len (Kern:ctx_refinements (Conv:k_ctx st)) in
+                        Conv:k_catch
+                            (split_body ctx data level xval branches expected xty)
+                            > bind (@ r ->
+                            Conv:k_truncate_refinements mark > then (
+                                prefix_result "" r) ;) ;) ;) ;) ;) )
+            (Conv:k_fail "unbound variable in a split") ;
+;
+
+# ---- solving levels ----
+
+export solve_levels
+let solve_levels : K (Either String Levels:Sol)
+    = Conv:k_get > bind (@ st ->
+        let cs = Conv:k_constraints st in
+        Conv:k_truncate_constraints 0 > then (pure (Levels:solve cs));) ;

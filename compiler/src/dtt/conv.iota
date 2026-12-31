@@ -1,0 +1,1494 @@
+module Conv |=
+
+# Conversion, cumulative subtyping, hints and the `Split` unifier (`src/dtt/conv.rs`).
+#
+# The Rust kernel is a mutable state machine. `nbe.iota` only reads the tables, so it uses `N`
+# (reader over `Ctx`, state over `Meter`). Conversion also writes refinements, level constraints
+# and hints, so this module adds `K`: a state monad over the full kernel state that wraps `N`
+# (`lift_n` runs an `N` computation and puts its meter back). `check.iota` will reuse `K`.
+#
+# Differences from `conv.rs`:
+#   - Level constraints are kept newest first, so truncating to a mark drops from the head.
+#   - Polynomial coefficients are `Int`, not `BigUint` (see DESIGN-dtt.md).
+#   - There is no `Rc::ptr_eq`; conversion compares values structurally.
+#   - `rewrite`, `match_pat` and `subst_pats` thread the pattern bindings as lists.
+
+import level.iota
+import term.iota
+import value.iota
+import kernel.iota
+import nbe.iota
+import data.iota
+import namemap.iota
+import ../util/intmap.iota
+import std/str.iota
+
+export conv
+export try_conv
+export try_conv_k
+export subtype
+export nat_residual
+export make_hint
+export rewrite_value
+export unify
+export unify_all
+
+# an equation `lhs = rhs` used as a rewrite rule; `Pat` heads in `lhs` are its variables
+export Hint
+let Hint : Type
+    = Hint
+& Hint : (Int * Value * Value) -> Hint
+;
+
+# what is left of an equation between Nat expressions once what both sides share is cancelled
+export NatRes
+let NatRes : Type
+    = NatResEqual + NatResClash + NatResResidual
+& NatResEqual : NatRes
+& NatResClash : NatRes
+& NatResResidual : (Value * Value) -> NatRes
+;
+
+export Unif
+let Unif : Type
+    = UnifOk + UnifClash + UnifStuck
+& UnifOk : Unif
+& UnifClash : Unif
+& UnifStuck : String -> Unif
+;
+
+# ---- the writable kernel state ----
+
+# (context, constraints newest first, hints, meter, open_levels)
+export Kernel
+let Kernel : Type
+    = Kernel
+& Kernel : (Ctx * List LevelConstraint * List Hint * Meter * Bool) -> Kernel
+;
+
+export KResult
+let KResult : (a : Type) -> Type
+    = KErr + KOk
+& KErr : (String * Kernel) -> KResult a
+& KOk : (a * Kernel) -> KResult a
+;
+
+export K
+let K : (a : Type) -> Type
+    = K
+& K : (Kernel -> KResult a) -> K a
+;
+
+export kernel_new
+let kernel_new : Ctx -> Int -> Kernel
+    = @ ctx, limit -> Kernel:Kernel (ctx * [] * [] * Kern:fresh_meter limit * Bool:False) ; 
+;
+
+let state_ctx : Kernel -> Ctx
+    = @ ? Kernel:Kernel (ctx * _ * _ * _ * _) -> ctx ;
+;
+
+let state_constraints : Kernel -> List LevelConstraint
+    = @ ? Kernel:Kernel (_ * cs * _ * _ * _) -> cs ;
+;
+
+let state_hints : Kernel -> List Hint
+    = @ ? Kernel:Kernel (_ * _ * hs * _ * _) -> hs ;
+;
+
+let state_meter : Kernel -> Meter
+    = @ ? Kernel:Kernel (_ * _ * _ * m * _) -> m ;
+;
+
+let state_open : Kernel -> Bool
+    = @ ? Kernel:Kernel (_ * _ * _ * _ * op) -> op ;
+;
+
+let state_with_ctx : Ctx -> Kernel -> Kernel
+    = @ ? ctx, Kernel:Kernel (_ * cs * hs * m * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+
+let state_with_constraints : List LevelConstraint -> Kernel -> Kernel
+    = @ ? cs, Kernel:Kernel (ctx * _ * hs * m * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+
+let state_with_hints : List Hint -> Kernel -> Kernel
+    = @ ? hs, Kernel:Kernel (ctx * cs * _ * m * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+
+let state_with_meter : Meter -> Kernel -> Kernel
+    = @ ? m, Kernel:Kernel (ctx * cs * hs * _ * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+
+let map_k_result : [a : Type] -> [b : Type] ->  (a -> b) -> KResult a -> KResult b
+    = @ ? _, KResult:KErr e        -> KResult:KErr e
+        ? f, KResult:KOk (x * k)   -> KResult:KOk (f x * k)
+    ;
+;
+
+let bind_k_result : [a : Type] -> [b : Type] ->  (a -> K b) -> KResult a -> KResult b
+    = @ ? _, KResult:KErr e        -> KResult:KErr e
+        ? f, KResult:KOk (x * k)   -> run_k (f x) k
+    ;
+;
+
+export run_k
+let run_k : [a : Type] ->  K a -> Kernel -> KResult a
+    = @ ? K:K p, k -> p k ;
+;
+
+instance Functor K |=
+    let map : [a : Type] -> [b : Type] ->  (a -> b) -> K a -> K b
+        = @? f, K:K p -> K:K (@ k -> map_k_result f (p k););
+    ;
+;
+
+instance Applicative K |=
+    let pure : [a : Type] ->  a -> K a
+        = @ x -> K:K (@ k -> KResult:KOk (x * k););
+    ;
+
+    let apply : [a : Type] -> [b : Type] ->  K (a -> b) -> K a -> K b
+        = @? K:K pf, K:K px ->
+            K:K (@ k -> bind_k_result (@ f -> K:K (@ k2 -> map_k_result f (px k2););) (pf k););
+    ;
+;
+
+instance Monad K |=
+    let bind : [a : Type] -> [b : Type] ->  (a -> K b) -> K a -> K b
+        = @? f, K:K p -> K:K (@ k -> bind_k_result f (p k););
+    ;
+;
+
+export k_fail
+let k_fail : [a : Type] ->  String -> K a
+    = @ msg -> K:K (@ k -> KResult:KErr (msg * k);) ; 
+;
+
+export k_get
+let k_get : K Kernel
+    = K:K (@ k -> KResult:KOk (k * k);)
+;
+
+export k_put
+let k_put : Kernel -> K Unit
+    = @ k -> K:K (@ ignored -> KResult:KOk (unit * k);) ;
+;
+
+# `p`; an error is a value, and the state it reached is kept (as `Kern:catch` keeps the meter)
+export k_catch
+let k_catch : [a : Type] ->  K a -> K (Either String a)
+    = @? K:K p -> K:K (@ k -> caught_k (p k);) ;
+;
+
+let caught_k : [a : Type] ->  KResult a -> KResult (Either String a)
+    = @ ? KResult:KErr (msg * k) -> KResult:KOk (Either:Left msg * k)
+        ? KResult:KOk (x * k)    -> KResult:KOk (Either:Right x * k)
+    ;
+;
+
+# run an `N` computation in the current state; the meter (fuel, depth, active) goes back in
+export lift_n
+let lift_n : [a : Type] ->  N a -> K a
+    = @? N:N p -> K:K (@ k -> lift_n_run p k ;) ;
+;
+
+let lift_n_run : [a : Type] ->  (Ctx -> Meter -> NResult a) -> Kernel -> KResult a
+    = @ p, k -> nresult_to_k (p (state_ctx k) (state_meter k)) k ;
+;
+
+let nresult_to_k : [a : Type] ->  NResult a -> Kernel -> KResult a
+    = @ ? NResult:NErr (msg * m), k ->
+            KResult:KErr (msg * state_with_meter m k)
+        ? NResult:NOk (x * m), k ->
+            KResult:KOk (x * state_with_meter m k)
+    ;
+;
+
+# ---- state accessors ----
+
+export k_ctx
+let k_ctx : Kernel -> Ctx
+    = @ ? Kernel:Kernel (ctx * _ * _ * _ * _) -> ctx ;
+;
+
+export k_constraints
+let k_constraints : Kernel -> List LevelConstraint
+    = @ ? Kernel:Kernel (_ * cs * _ * _ * _) -> cs ;
+;
+
+export k_hints
+let k_hints : Kernel -> List Hint
+    = @ ? Kernel:Kernel (_ * _ * hs * _ * _) -> hs ;
+;
+
+let k_meter : Kernel -> Meter
+    = @ ? Kernel:Kernel (_ * _ * _ * m * _) -> m ;
+;
+
+export k_open_levels
+let k_open_levels : Kernel -> Bool
+    = @ ? Kernel:Kernel (_ * _ * _ * _ * op) -> op ;
+;
+
+let ctx_with_metas : IntMap MetaEntry -> Ctx -> Ctx
+    = @ ? ms, Ctx:Ctx (g * d * _ * r) -> Ctx:Ctx (g * d * ms * r) ; 
+;
+
+let ctx_with_refinements : List (Int * Value) -> Ctx -> Ctx
+    = @ ? rs, Ctx:Ctx (g * d * ms * _) -> Ctx:Ctx (g * d * ms * rs) ; 
+;
+
+let set_ctx : Ctx -> Kernel -> Kernel
+    = @ ctx, k -> state_with_ctx ctx k ;
+;
+
+let set_constraints : List LevelConstraint -> Kernel -> Kernel
+    = @ cs, k -> state_with_constraints cs k ;
+;
+
+let set_hints : List Hint -> Kernel -> Kernel
+    = @ hs, k -> state_with_hints hs k ;
+;
+
+let set_meter : Meter -> Kernel -> Kernel
+    = @ m, k -> state_with_meter m k ;
+;
+
+let k_modify : (Kernel -> Kernel) -> K Unit
+    = @ f -> k_get > bind (@ k -> k_put (f k) ;) ;
+;
+
+export k_set_ctx
+let k_set_ctx : Ctx -> K Unit
+    = @ ctx -> k_modify (@ k -> set_ctx ctx k ;) ;
+;
+
+export k_set_hints
+let k_set_hints : List Hint -> K Unit
+    = @ hs -> k_modify (@ k -> set_hints hs k ;) ;
+;
+
+export k_add_hint
+let k_add_hint : Hint -> K Unit
+    = @ h -> k_get > bind (@ k -> k_set_hints (append (k_hints k) [h]) ;) ;
+;
+
+# ---- level constraints and refinements ----
+
+let recent_constraints : Int -> List LevelConstraint -> List LevelConstraint
+    = @ ? 0, _ -> []
+        ? _, [] -> []
+        ? n, List:Cons (c * rest) -> List:Cons (c * recent_constraints (pred n) rest)
+    ;
+;
+
+let recent_has : Level -> Level -> List LevelConstraint -> Bool
+    = @ a, b, cs ->
+        any (@ ? LevelConstraint:LevelConstraint (l * r * _) ->
+                    and (Levels:same l a) (Levels:same r b) ;
+            ) (recent_constraints 16 cs)
+    ;
+;
+
+let k_add_constraint : LevelConstraint -> K Unit
+    = @ c -> k_modify (@ k -> set_constraints (List:Cons (c * k_constraints k)) k ;) ;
+;
+
+let drop_n : [a : Type] ->  Int -> List a -> List a
+    = @ ? 0, xs -> xs
+        ? n, [] -> []
+        ? n, List:Cons (_ * xs) -> drop_n (pred n) xs
+    ;
+;
+
+export k_truncate_constraints
+let k_truncate_constraints : Int -> K Unit
+    = @ mark -> k_modify (@ k ->
+        let cs = k_constraints k in
+        set_constraints (drop_n (sub (len cs) mark) cs) k
+      ;) ;
+;
+
+let refs_drop_to : Int -> List (Int * Value) -> List (Int * Value)
+    = @ ? mark, rs -> cond (gre mark (len rs)) rs (drop_n (sub (len rs) mark) rs) ;
+;
+
+export k_truncate_refinements
+let k_truncate_refinements : Int -> K Unit
+    = @ mark -> k_modify (@ ? Kernel:Kernel (ctx * cs * hs * m * op) ->
+        set_ctx (ctx_with_refinements (refs_drop_to mark (Kern:ctx_refinements ctx)) ctx)
+            (Kernel:Kernel (ctx * cs * hs * m * op))
+      ;) ;
+;
+
+export k_refinements
+let k_refinements : K (List (Int * Value))
+    = k_get > map (@ k -> Kern:ctx_refinements (k_ctx k) ;)
+;
+
+export k_add_refinement
+let k_add_refinement : Int -> Value -> K Unit
+    = @ l, v -> k_modify (@ ? Kernel:Kernel (ctx * cs * hs * m * op) ->
+        set_ctx (ctx_with_refinements (List:Cons ((l * v) * Kern:ctx_refinements ctx)) ctx)
+            (Kernel:Kernel (ctx * cs * hs * m * op))
+      ;) ;
+;
+
+# ---- small helpers ----
+
+let tick_k : K Unit
+    = lift_n Kern:tick
+;
+
+let force_k : Value -> K Value
+    = @ v -> lift_n (Nbe:force v) ;
+;
+
+let inst_k : Closure Value -> Value -> K Value
+    = @ c, x -> lift_n (Nbe:inst c x) ;
+;
+
+let apply_k : Value -> Value -> K Value
+    = @ f, x -> lift_n (Nbe:apply f x) ;
+;
+
+let apply_spine_k : Value -> List (Elim Value) -> K Value
+    = @ f, sp -> lift_n (Nbe:apply_spine f sp) ;
+;
+
+let fst_k : Value -> K Value
+    = @ v -> lift_n (Nbe:val_fst v) ;
+;
+
+let snd_k : Value -> K Value
+    = @ v -> lift_n (Nbe:val_snd v) ;
+;
+
+let mk_con_k : Terms:Name -> Int -> List Level -> List Value -> K Value
+    = @ n, i, lv, args -> lift_n (Nbe:mk_con n i lv args) ;
+;
+
+let field_count_k : Terms:Name -> Int -> K Int
+    = @ d, c -> lift_n (Nbe:field_count d c) ;
+;
+
+let show_k : Int -> Value -> K String
+    = @ lvl, v -> lift_n (Nbe:show_value lvl v []) ;
+;
+
+let lit_same : Lit -> Lit -> Bool
+    = @ ? Lit:LNat a, Lit:LNat b -> eq a b
+        ? Lit:LInt a, Lit:LInt b -> eq a b
+        ? Lit:LFloat a, Lit:LFloat b -> eq a b
+        ? Lit:LChar a, Lit:LChar b -> eq a b
+        ? _, _ -> Bool:False
+    ;
+;
+
+let lit_nat_value : Value -> Maybe Int
+    = @ ? Value:VLit (Lit:LNat n) -> Maybe:Val n
+        ? _ -> Maybe:Nil
+    ;
+;
+
+let nth_val : List Value -> Int -> Value
+    = @ ? List:Cons (x * _), 0 -> x
+        ? List:Cons (_ * xs), n -> nth_val xs (pred n)
+        ? [], _ -> Value:VLit (Lit:LNat 0)
+    ;
+;
+
+let append_one : [a : Type] ->  List a -> a -> List a
+    = @ xs, x -> append xs [x] ;
+;
+
+let at_index : [a : Type] ->  List a -> Int -> Maybe a
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (x * xs), 0 -> Maybe:Val x
+        ? List:Cons (_ * xs), n -> at_index xs (pred n)
+    ;
+;
+
+# ---- level comparison ----
+
+let level_leq_k : Level -> Level -> String -> K Unit
+    = @ a, b, why ->
+        cond (and (not (Levels:has_meta a)) (not (Levels:has_meta b)))
+            (cond (Levels:leq_rigid a b)
+                (pure unit)
+                (k_fail (Str:join "" ["universe level ", Levels:show_level a, " is not below ",
+                                       Levels:show_level b, " (", why, ")"])))
+            (k_get > bind (@ k ->
+                cond (or (Levels:leq_rigid a b) (recent_has a b (k_constraints k)))
+                    (pure unit)
+                    (k_add_constraint (LevelConstraint:LevelConstraint (a * b * why)) > then (pure unit))
+              ;))
+    ;
+;
+
+export level_leq
+let level_leq : Level -> Level -> String -> K Unit
+    = @ a, b, why -> level_leq_k a b why ;
+;
+
+let level_eq_k : Level -> Level -> K Unit
+    = @ a, b ->
+        cond (and (not (Levels:has_meta a)) (not (Levels:has_meta b)))
+            (cond (or (Levels:same a b) (and (Levels:leq_rigid a b) (Levels:leq_rigid b a)))
+                (pure unit)
+                (k_fail (Str:join "" ["universe levels ", Levels:show_level a, " and ",
+                                       Levels:show_level b, " differ"])))
+            (level_leq_k a b "equal levels" > then (level_leq_k b a "equal levels"))
+    ;
+;
+
+# ---- head and spine helpers ----
+
+let mismatch_k : [a : Type] ->  Int -> Value -> Value -> K a
+    = @ lvl, x, y ->
+        show_k lvl x > bind (@ sx ->
+        show_k lvl y > bind (@ sy ->
+        k_fail (Str:join "" ["cannot convert `", sx, "` with `", sy, "`"]) ;) ;)
+    ;
+;
+
+let prim_same : Prim -> Prim -> Bool
+    = @ p, q -> eq (Terms:show_prim p) (Terms:show_prim q) ;
+;
+
+let heads_match : Head Value -> Head Value -> Bool
+    = @ ? Head:HVar a, Head:HVar b -> eq a b
+        ? Head:HGlobal (a * _), Head:HGlobal (b * _) -> eq a b
+        ? Head:HMeta a, Head:HMeta b -> eq a b
+        ? Head:HPrim a, Head:HPrim b -> prim_same a b
+        ? Head:HPat a, Head:HPat b -> eq a b
+        ? Head:HCase (StuckCase:StuckCase (da * _ * ba)), Head:HCase (StuckCase:StuckCase (db * _ * bb)) ->
+            and (eq da db) (eq (len ba) (len bb))
+        ? _, _ -> Bool:False
+    ;
+;
+
+let heads_match_syntactic : Head Value -> Head Value -> Bool
+    = @ ? Head:HCase _, _ -> Bool:False
+        ? _, Head:HCase _ -> Bool:False
+        ? a, b -> heads_match a b
+    ;
+;
+
+let is_right : [a : Type] ->  Either String a -> Bool
+    = @ ? Either:Right _ -> Bool:True
+        ? Either:Left _ -> Bool:False
+    ;
+;
+
+let left_msg : [a : Type] ->  Either String a -> String
+    = @ ? Either:Left m -> m
+        ? Either:Right _ -> ""
+    ;
+;
+
+# `rec` is the conversion function; a failed attempt restores the constraints to the mark
+let try_conv_with : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> K Bool
+    = @ rec, lvl, a, b ->
+        k_get > bind (@ k ->
+        let mark = len (k_constraints k) in
+        k_catch (rec lvl a b) > bind (@ r ->
+            cond (is_right r)
+                (pure Bool:True)
+                (k_truncate_constraints mark > then (pure Bool:False)) ;)
+        ;)
+    ;
+;
+
+let is_add : Value -> Bool
+    = @ ? Value:VNeutral (Head:HPrim p * sp) ->
+            and (or (prim_same p Prim:NatAdd) (prim_same p Prim:NatMul)) (eq (len sp) 2)
+        ? _ -> Bool:False
+    ;
+;
+
+let is_arith : Value -> Bool
+    = @ ? Value:VLit (Lit:LNat _) -> Bool:True
+        ? Value:VCon (n * 1 * _ * args) -> and (eq n "Nat") (eq (len args) 1)
+        ? Value:VNeutral (Head:HPrim p * sp) ->
+            and (or (prim_same p Prim:NatAdd) (prim_same p Prim:NatMul)) (eq (len sp) 2)
+        ? _ -> Bool:False
+    ;
+;
+
+# ---- Nat polynomials: a sorted map monomial -> coefficient ----
+
+# a monomial is a sorted list of atom indices; a polynomial is a sorted list of
+# `(monomial * coefficient)` with no zero coefficients
+
+let mono_le : Int -> Int -> Bool
+    = @ a, b -> or (ls a b) (eq a b) ;
+;
+
+let mono_merge : List Int -> List Int -> List Int
+    = @ ? [], b -> b
+        ? a, [] -> a
+        ? List:Cons (x * xs), List:Cons (y * ys) ->
+            cond (mono_le x y)
+                (List:Cons (x * mono_merge xs (List:Cons (y * ys))))
+                (List:Cons (y * mono_merge (List:Cons (x * xs)) ys))
+    ;
+;
+
+let mono_cmp : List Int -> List Int -> Int
+    = @ ? [], [] -> 0
+        ? [], _ -> -1
+        ? _, [] -> 1
+        ? List:Cons (a * as), List:Cons (b * bs) ->
+            cond (ls a b) (-1)
+                (cond (gr a b) 1 (mono_cmp as bs))
+    ;
+;
+
+let Poly : Type = List (List Int * Int);
+
+let poly_get : List Int -> Poly -> Maybe Int
+    = @ ? _, [] -> Maybe:Nil
+        ? m, List:Cons ((m2 * c2) * rest) ->
+            let d = mono_cmp m m2 in
+            cond (eq d 0) (Maybe:Val c2)
+                (cond (ls d 0) Maybe:Nil (poly_get m rest))
+    ;
+;
+
+let poly_coeff : List Int -> Poly -> Int
+    = @ m, p -> maybe_int 0 (poly_get m p) ;
+;
+
+let maybe_int : Int -> Maybe Int -> Int
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x
+    ;
+;
+
+# add `c` to the coefficient of `m`
+let poly_put : List Int -> Int -> Poly -> Poly
+    = @ ? m, c, [] -> cond (eq c 0) [] [(m * c)]
+        ? m, c, List:Cons ((m2 * c2) * rest) ->
+            let d = mono_cmp m m2 in
+            cond (eq d 0)
+                (cond (eq (add c c2) 0) rest (List:Cons ((m2 * add c c2) * rest)))
+                (cond (ls d 0)
+                    (cond (eq c 0) (List:Cons ((m2 * c2) * rest))
+                        (List:Cons ((m * c) * List:Cons ((m2 * c2) * rest))))
+                    (List:Cons ((m2 * c2) * poly_put m c rest)))
+    ;
+;
+
+let poly_add : Poly -> Poly -> Poly
+    = @ p, q -> foldl (@ acc, t -> poly_put (fst t) (rst t) acc ;) p q ;
+;
+
+let poly_mul_term : List Int -> Int -> Poly -> Poly
+    = @ m, c, q -> foldl (@ acc, t ->
+            poly_put (mono_merge m (fst t)) (mul c (rst t)) acc ;
+        ) [] q
+    ;
+;
+
+let poly_mul : Poly -> Poly -> Poly
+    = @ p, q -> foldl (@ acc, t -> poly_add acc (poly_mul_term (fst t) (rst t) q) ;) [] p ;
+;
+
+let poly_const : Poly -> Int
+    = @ p -> poly_coeff [] p ;
+;
+
+let poly_eq : Poly -> Poly -> Bool
+    = @ ? [], [] -> Bool:True
+        ? [], _ -> Bool:False
+        ? _, [] -> Bool:False
+        ? List:Cons ((m1 * c1) * r1), List:Cons ((m2 * c2) * r2) ->
+            and (eq (mono_cmp m1 m2) 0) (and (eq c1 c2) (poly_eq r1 r2))
+    ;
+;
+
+let poly_cancel_one : List Int -> Int -> Poly -> Poly -> (Poly * Poly)
+    = @ m, c, pacc, q ->
+        let cb = poly_coeff m q in
+        cond (eq cb 0)
+            (poly_put m c pacc * q)
+            (let mn = min c cb in
+             (poly_put m (sub c mn) pacc * poly_put m (sub 0 mn) q))
+    ;
+;
+
+let poly_cancel : Poly -> Poly -> (Poly * Poly)
+    = @ p, q -> foldl (@ acc, t ->
+            poly_cancel_one (fst t) (rst t) (fst acc) (rst acc) ;
+        ) ([] * q) p
+    ;
+;
+
+# `(atom + c)` or constant `c`; Nothing if the shape is not that simple
+let poly_shape_go : Poly -> Maybe Int -> Int -> Maybe (Maybe Int * Int)
+    = @ ? [], at, c -> Maybe:Val (at * c)
+        ? List:Cons (([] * n) * rest), at, _ -> poly_shape_go rest at n
+        ? List:Cons ((List:Cons (i * []) * 1) * rest), Maybe:Nil, c ->
+            poly_shape_go rest (Maybe:Val i) c
+        ? _, _, _ -> Maybe:Nil
+    ;
+;
+
+let poly_shape : Poly -> Maybe (Maybe Int * Int)
+    = @ p -> poly_shape_go p Maybe:Nil 0 ;
+;
+
+let poly_build : List Value -> Maybe Int -> Int -> Value
+    = @ atoms, at, c ->
+        cond (eq c 0)
+            (maybe_atom atoms at)
+            (poly_build_added atoms at c)
+    ;
+;
+
+let maybe_atom : List Value -> Maybe Int -> Value
+    = @ ? atoms, Maybe:Val i -> nth_val atoms i
+        ? _, Maybe:Nil -> Values:lit_nat 0
+    ;
+;
+
+let poly_build_added : List Value -> Maybe Int -> Int -> Value
+    = @ ? atoms, Maybe:Val i, c ->
+            Value:VNeutral (Head:HPrim Prim:NatAdd
+                * [Elim:ElApp (nth_val atoms i), Elim:ElApp (Values:lit_nat c)])
+        ? _, Maybe:Nil, c -> Values:lit_nat c
+    ;
+;
+
+# ---- conversion (one recursive group: conversion, polynomial reading, hints) ----
+
+# ---- conversion helpers and Nat polynomials ----
+
+let poly_from_nat : Int -> Poly
+    = @ n -> cond (eq n 0) [] [([] * n)]
+;
+;
+
+let find_atom : (Int -> Value -> Value -> K Bool) -> Int -> Value -> List Value -> List Value -> Int -> K (Poly * List Value)
+    = @ ? same, lvl, v, all, [], idx ->
+            pure ([(List:Cons (idx * []) * 1)] * append_one all v)
+        ? same, lvl, v, all, List:Cons (at * rest), idx ->
+            same lvl at v > bind (@ eq_atom ->
+                cond eq_atom
+                    (pure ([(List:Cons (idx * []) * 1)] * all))
+                    (find_atom same lvl v all rest (add idx 1)) ;)
+;
+;
+
+let to_poly_add : ((Int -> Value -> Value -> K Bool) -> Int -> Value -> List Value -> K (Poly * List Value)) -> (Int -> Value -> Value -> K Bool) -> Int -> Value -> Value -> List Value -> K (Poly * List Value)
+    = @ rec, same, lvl, x, y, atoms ->
+        rec same lvl x atoms > bind (@ px ->
+        rec same lvl y (rst px) > bind (@ py ->
+            pure (poly_add (fst px) (fst py) * rst py) ;) ;)
+;
+;
+
+let to_poly_forced : ((Int -> Value -> Value -> K Bool) -> Int -> Value -> List Value -> K (Poly * List Value)) -> (Int -> Value -> Value -> K Bool) -> Int -> Value -> List Value -> K (Poly * List Value)
+    = @ ? rec, same, lvl, Value:VLit (Lit:LNat n), atoms ->
+            pure (poly_from_nat n * atoms)
+        ? rec, same, lvl, Value:VCon ("Nat" * 1 * _ * List:Cons (x * [])), atoms ->
+            rec same lvl x atoms > bind (@ p ->
+                let pa = fst p in
+                let at = rst p in
+                pure (poly_put [] 1 pa * at) ;)
+        ? rec, same, lvl, Value:VNeutral (Head:HPrim Prim:NatAdd *
+              List:Cons (Elim:ElApp x * List:Cons (Elim:ElApp y * []))), atoms ->
+            to_poly_add rec same lvl x y atoms
+        ? rec, same, lvl, Value:VNeutral (Head:HPrim Prim:NatMul *
+              List:Cons (Elim:ElApp x * List:Cons (Elim:ElApp y * []))), atoms ->
+            rec same lvl x atoms > bind (@ px ->
+            rec same lvl y (rst px) > bind (@ py ->
+                pure (poly_mul (fst px) (fst py) * rst py) ;) ;)
+        ? rec, same, lvl, Value:VNeutral (Head:HPrim p * sp), atoms ->
+            cond (and (or (prim_same p Prim:NatAdd) (prim_same p Prim:NatMul)) (eq (len sp) 2))
+                (k_fail "malformed primitive")
+                (find_atom same lvl (Value:VNeutral (Head:HPrim p * sp)) atoms atoms 0)
+        ? rec, same, lvl, v, atoms -> find_atom same lvl v atoms atoms 0
+;
+;
+
+let to_poly : (Int -> Value -> Value -> K Bool) -> Int -> Value -> List Value -> K (Poly * List Value)
+    = @ same, lvl, v, atoms ->
+        tick_k > then (force_k v > bind (@ fv -> to_poly_forced to_poly same lvl fv atoms ;))
+;
+;
+
+let conv_plain : Int -> Value -> Value -> K Unit
+    = @ lvl, a, b ->
+        tick_k > then (force_k a > bind (@ fa -> force_k b > bind (@ fb ->
+            cond (and (is_arith fa) (is_arith fb))
+                (conv_nat conv_plain lvl fa fb)
+                (conv_plain_forced conv_plain lvl fa fb) ;) ;))
+;
+& is_global_head : Head Value -> Bool
+    = @ ? Head:HGlobal (_ * _) -> Bool:True
+        ? _ -> Bool:False
+;
+& stuck_ctor : StuckBranch Value -> Int
+    = @ ? StuckBranch:StuckBranch (c * _ * _) -> c
+;
+& stuck_env : StuckBranch Value -> Env Value
+    = @ ? StuckBranch:StuckBranch (_ * e * _) -> e
+;
+& stuck_body : StuckBranch Value -> Term
+    = @ ? StuckBranch:StuckBranch (_ * _ * b) -> b
+;
+& push_field_vars : Env Value -> Int -> Int -> Int -> Env Value
+    = @ ? env, lvl, n, k ->
+        cond (gre k n)
+            env
+            (push_field_vars (Values:env_push env (Values:var (add lvl k))) lvl n (add k 1))
+;
+& conv_branch : (Int -> Value -> Value -> K Unit) -> Int -> Terms:Name -> StuckBranch Value -> StuckBranch Value -> K Unit
+    = @ rec, lvl, data, b1, b2 ->
+        let c1 = stuck_ctor b1 in
+        let c2 = stuck_ctor b2 in
+        cond (eq c1 c2)
+            (field_count_k data c1 > bind (@ n ->
+                let e1 = push_field_vars (stuck_env b1) lvl n 0 in
+                let e2 = push_field_vars (stuck_env b2) lvl n 0 in
+                lift_n (Nbe:eval e1 (stuck_body b1)) > bind (@ v1 ->
+                lift_n (Nbe:eval e2 (stuck_body b2)) > bind (@ v2 ->
+                    rec (add lvl n) v1 v2 ;) ;) ;))
+            (k_fail "the two matches have different branches")
+;
+& conv_branches : (Int -> Value -> Value -> K Unit) -> Int -> Terms:Name -> List (StuckBranch Value) -> List (StuckBranch Value) -> K Unit
+    = @ ? _, _, _, [], [] -> pure unit
+        ? rec, lvl, data, List:Cons (b1 * bs1), List:Cons (b2 * bs2) ->
+            conv_branch rec lvl data b1 b2 > then (conv_branches rec lvl data bs1 bs2)
+        ? _, _, _, _, _ -> k_fail "the two matches have different branches"
+;
+& conv_elim : (Int -> Value -> Value -> K Unit) -> Int -> Elim Value -> Elim Value -> K Unit
+    = @ ? rec, lvl, Elim:ElApp p, Elim:ElApp q -> rec lvl p q
+        ? _, _, Elim:ElFst, Elim:ElFst -> pure unit
+        ? _, _, Elim:ElSnd, Elim:ElSnd -> pure unit
+        ? _, _, _, _ -> k_fail "projections do not match"
+;
+& conv_spines : (Int -> Value -> Value -> K Unit) -> Int -> List (Elim Value) -> List (Elim Value) -> K Unit
+    = @ ? _, _, [], [] -> pure unit
+        ? rec, lvl, List:Cons (x * xs), List:Cons (y * ys) ->
+            conv_elim rec lvl x y > then (conv_spines rec lvl xs ys)
+        ? _, _, _, _ -> k_fail "projections do not match"
+;
+& conv_levels_go : List Level -> List Level -> K Unit
+    = @ ? [], [] -> pure unit
+        ? List:Cons (x * xs), List:Cons (y * ys) ->
+            level_eq_k x y > then (conv_levels_go xs ys)
+        ? _, _ -> pure unit
+;
+& conv_levels : Int -> List Level -> List Level -> K Unit
+    = @ lvl, l1, l2 ->
+        cond (eq (len l1) (len l2))
+            (conv_levels_go l1 l2)
+            (pure unit)
+;
+& conv_values_go : (Int -> Value -> Value -> K Unit) -> Int -> List Value -> List Value -> K Unit
+    = @ ? _, _, [], [] -> pure unit
+        ? rec, lvl, List:Cons (x * xs), List:Cons (y * ys) ->
+            rec lvl x y > then (conv_values_go rec lvl xs ys)
+        ? _, _, _, _ -> pure unit
+;
+& conv_values : (Int -> Value -> Value -> K Unit) -> Int -> List Value -> List Value -> K Unit
+    = @ rec, lvl, xs, ys ->
+        cond (eq (len xs) (len ys)) (conv_values_go rec lvl xs ys) (pure unit)
+;
+& conv_pair_left : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> Value -> K Unit
+    = @ rec, lvl, a1, b1, b ->
+        fst_k b > bind (@ f -> snd_k b > bind (@ s ->
+            rec lvl a1 f > then (rec lvl b1 s) ;) ;)
+;
+& conv_pair_right : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> Value -> K Unit
+    = @ rec, lvl, a2, b2, a ->
+        fst_k a > bind (@ f -> snd_k a > bind (@ s ->
+            rec lvl f a2 > then (rec lvl s b2) ;) ;)
+;
+& conv_lam : (Int -> Value -> Value -> K Unit) -> Int -> Closure Value -> Closure Value -> K Unit
+    = @ rec, lvl, c1, c2 ->
+        let x = Values:var lvl in
+        inst_k c1 x > bind (@ r1 -> inst_k c2 x > bind (@ r2 ->
+            rec (add lvl 1) r1 r2 ;) ;)
+;
+& conv_lam_left : (Int -> Value -> Value -> K Unit) -> Int -> Closure Value -> Value -> K Unit
+    = @ rec, lvl, c, b ->
+        let x = Values:var lvl in
+        inst_k c x > bind (@ r1 -> apply_k b x > bind (@ r2 ->
+            rec (add lvl 1) r1 r2 ;) ;)
+;
+& conv_lam_right : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Closure Value -> K Unit
+    = @ rec, lvl, a, c ->
+        let x = Values:var lvl in
+        apply_k a x > bind (@ r1 -> inst_k c x > bind (@ r2 ->
+            rec (add lvl 1) r1 r2 ;) ;)
+;
+& conv_binder : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Closure Value -> Value -> Closure Value -> K Unit
+    = @ rec, lvl, d1, c1, d2, c2 ->
+        rec lvl d1 d2 > then (
+        let x = Values:var lvl in
+        inst_k c1 x > bind (@ r1 -> inst_k c2 x > bind (@ r2 ->
+            rec (add lvl 1) r1 r2 ;) ;))
+;
+& conv_heads : (Int -> Value -> Value -> K Unit) -> Int -> Head Value -> Head Value -> K Unit
+    = @ ? rec, _, Head:HGlobal (_ * l1), Head:HGlobal (_ * l2) -> conv_levels_go l1 l2
+        ? rec, lvl, Head:HCase (StuckCase:StuckCase (d1 * sc1 * br1)), Head:HCase (StuckCase:StuckCase (_ * sc2 * br2)) ->
+            rec lvl sc1 sc2 > then (conv_branches rec lvl d1 br1 br2)
+        ? _, _, _, _ -> pure unit
+;
+& conv_heads_and_spines : (Int -> Value -> Value -> K Unit) -> Int -> Head Value -> List (Elim Value) -> Head Value -> List (Elim Value) -> K Unit
+    = @ rec, lvl, h1, s1, h2, s2 ->
+        conv_heads rec lvl h1 h2 > then (conv_spines rec lvl s1 s2)
+;
+& unfold_global_value : Value -> K (Maybe Value)
+    = @ ? Value:VNeutral (Head:HGlobal (n * lv) * sp) ->
+            lift_n (Nbe:unfold_raw n lv sp)
+        ? _ -> pure Maybe:Nil
+;
+& unfold_left : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> K Bool
+    = @ rec, lvl, a, b ->
+        unfold_global_value a > bind (@ ? Maybe:Nil -> pure Bool:False
+            ? Maybe:Val u -> rec lvl u b > then (pure Bool:True) ;)
+;
+& unfold_right : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> K Unit
+    = @ rec, lvl, a, b ->
+        unfold_global_value b > bind (@ ? Maybe:Nil -> mismatch_k lvl a b
+            ? Maybe:Val u -> rec lvl a u ;)
+;
+& unfold_either : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> K Unit
+    = @ rec, lvl, a, b ->
+        unfold_left rec lvl a b > bind (@ done ->
+            cond done (pure unit) (unfold_right rec lvl a b) ;)
+;
+& unfold_or_mismatch : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> K Unit
+    = @ rec, lvl, a, b -> unfold_either rec lvl a b
+;
+& conv_neutrals_same : (Int -> Value -> Value -> K Unit) -> Int -> Head Value -> List (Elim Value) -> Head Value -> List (Elim Value) -> K Unit
+    = @ rec, lvl, h1, s1, h2, s2 ->
+        k_get > bind (@ k ->
+        let mark = len (k_constraints k) in
+        k_catch (conv_heads_and_spines rec lvl h1 s1 h2 s2) > bind (@ r ->
+            cond (is_right r)
+                (pure unit)
+                (cond (is_global_head h1)
+                    (k_truncate_constraints mark > then
+                     (unfold_or_mismatch rec
+                        lvl (Value:VNeutral (h1 * s1)) (Value:VNeutral (h2 * s2))))
+                    (k_fail (left_msg r)))
+      ;) ;)
+;
+& conv_neutrals : (Int -> Value -> Value -> K Unit) -> Int -> Head Value -> List (Elim Value) -> Head Value -> List (Elim Value) -> K Unit
+    = @ rec, lvl, h1, s1, h2, s2 ->
+        cond (and (heads_match h1 h2) (eq (len s1) (len s2)))
+            (conv_neutrals_same rec lvl h1 s1 h2 s2)
+            (unfold_or_mismatch rec
+                lvl (Value:VNeutral (h1 * s1)) (Value:VNeutral (h2 * s2)))
+;
+& conv_fallback : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> Value -> Value -> K Unit
+    = @ ? rec, lvl, a, b, Value:VNeutral _, _ -> unfold_either rec lvl a b
+        ? rec, lvl, a, b, _, Value:VNeutral _ -> unfold_either rec lvl a b
+        ? _, lvl, a, b, _, _ -> mismatch_k lvl a b
+;
+& conv_plain_match : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> Value -> Value -> K Unit
+    = @ ? rec, lvl, a, b, Value:VType l1, Value:VType l2 -> level_eq_k l1 l2
+        ? rec, lvl, a, b, Value:VPi (_ * d1 * c1), Value:VPi (_ * d2 * c2) ->
+            conv_binder rec lvl d1 c1 d2 c2
+        ? rec, lvl, a, b, Value:VSigma (_ * d1 * c1), Value:VSigma (_ * d2 * c2) ->
+            conv_binder rec lvl d1 c1 d2 c2
+        ? rec, lvl, a, b, Value:VLam (_ * c1), Value:VLam (_ * c2) ->
+            conv_lam rec lvl c1 c2
+        ? rec, lvl, a, b, Value:VLam (_ * c), _ ->
+            conv_lam_left rec lvl c b
+        ? rec, lvl, a, b, _, Value:VLam (_ * c) ->
+            conv_lam_right rec lvl a c
+        ? rec, lvl, a, b, Value:VPair (a1 * b1), Value:VPair (a2 * b2) ->
+            rec lvl a1 a2 > then (rec lvl b1 b2)
+        ? rec, lvl, a, b, Value:VPair (a1 * b1), _ ->
+            conv_pair_left rec lvl a1 b1 b
+        ? rec, lvl, a, b, _, Value:VPair (a2 * b2) ->
+            conv_pair_right rec lvl a2 b2 a
+        ? rec, lvl, a, b, Value:VLit x, Value:VLit y ->
+            cond (lit_same x y) (pure unit) (mismatch_k lvl (Value:VLit x) (Value:VLit y))
+        ? rec, lvl, a, b, Value:VData (n1 * l1 * a1), Value:VData (n2 * l2 * a2) ->
+            cond (and (eq n1 n2) (eq (len a1) (len a2)))
+                (conv_levels lvl l1 l2 > then (conv_values rec lvl a1 a2))
+                (mismatch_k lvl (Value:VData (n1 * l1 * a1)) (Value:VData (n2 * l2 * a2)))
+        ? rec, lvl, a, b, Value:VCon (n1 * i1 * lv1 * a1), Value:VCon (n2 * i2 * lv2 * a2) ->
+            cond (and (eq n1 n2) (and (eq i1 i2) (eq (len a1) (len a2))))
+                (conv_values rec lvl a1 a2)
+                (mismatch_k lvl (Value:VCon (n1 * i1 * lv1 * a1)) (Value:VCon (n2 * i2 * lv2 * a2)))
+        ? rec, lvl, a, b, Value:VNeutral (h1 * s1), Value:VNeutral (h2 * s2) ->
+            conv_neutrals rec lvl h1 s1 h2 s2
+        ? rec, lvl, a, b, _, _ -> conv_fallback rec lvl a b a b
+;
+& conv_plain_forced : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> K Unit
+    = @ rec, lvl, a, b -> conv_plain_match rec lvl a b a b
+;
+& conv_nat : (Int -> Value -> Value -> K Unit) -> Int -> Value -> Value -> K Unit
+    = @ rec, lvl, a, b ->
+        to_poly (@ l, x, y -> try_conv_with rec l x y ;) lvl a [] > bind (@ pa ->
+        to_poly (@ l, x, y -> try_conv_with rec l x y ;) lvl b [] > bind (@ pb ->
+            cond (poly_eq (fst pa) (fst pb))
+                (pure unit)
+                (mismatch_k lvl a b) ;) ;)
+;
+;
+
+let try_conv : Int -> Value -> Value -> K Bool
+    = @ lvl, a, b -> try_conv_with conv_plain lvl a b ;
+;
+
+# ---- hints ----
+let rewrite : Value -> Int -> K Value
+    = @ v, fuel ->
+        cond (eq fuel 0)
+            (pure v)
+            (tick_k > then (force_k v > bind (@ fv ->
+                rewrite_forced fv fuel ;)))
+;
+
+& match_binds : Int -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+    = @ k, v, binds -> match_binds_at (at_index binds k) k v binds ;
+
+& match_binds_at : Maybe (Maybe Value) -> Int -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+    = @ ? Maybe:Nil, k, v, binds -> pure (Bool:True * set_bind k v binds)
+        ? Maybe:Val Maybe:Nil, k, v, binds -> pure (Bool:True * set_bind k v binds)
+        ? Maybe:Val (Maybe:Val prev), _, v, binds ->
+            try_conv 0 prev v > bind (@ same -> pure (same * binds) ;)
+;
+
+& set_bind : Int -> Value -> List (Maybe Value) -> List (Maybe Value)
+    = @ ? 0, v, List:Cons (_ * rest) -> List:Cons (Maybe:Val v * rest)
+        ? n, v, List:Cons (b * rest) -> List:Cons (b * set_bind (pred n) v rest)
+        ? _, _, [] -> []
+;
+
+& all_bound : List (Maybe Value) -> Bool
+    = @ ? [] -> Bool:True
+        ? List:Cons (Maybe:Val _ * rest) -> all_bound rest
+        ? _ -> Bool:False
+;
+
+& binds_values : List (Maybe Value) -> List Value
+    = @ ? [] -> []
+        ? List:Cons (Maybe:Val v * rest) -> List:Cons (v * binds_values rest)
+        ? _ -> []
+;
+
+& match_pat : Value -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+    = @ p, v, binds ->
+        tick_k > then (force_k v > bind (@ fv -> match_pat_forced p fv binds ;))
+;
+
+& match_pat_forced : Value -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+    = @ ? Value:VNeutral (Head:HPat k * []), v, binds ->
+            match_binds k v binds
+        ? Value:VNeutral (h * sp), Value:VNeutral (h2 * sp2), binds ->
+            cond (and (heads_match_syntactic h h2) (eq (len sp) (len sp2)))
+                (match_pat_spines sp sp2 binds)
+                (pure (Bool:False * binds))
+        ? Value:VCon (n * i * _ * args), v, binds ->
+            match_pat_con n i args v binds
+        ? Value:VPair (a * b), Value:VPair (a2 * b2), binds ->
+            match_pat a a2 binds > bind (@ r1 ->
+            cond (fst r1)
+                (match_pat b b2 (rst r1))
+                (pure r1) ;)
+        ? p, v, binds -> try_conv 0 p v > bind (@ same -> pure (same * binds) ;)
+;
+
+& match_pat_con : Terms:Name -> Int -> List Value -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+    = @ n, i, args, v, binds ->
+        let v2 = nat_con_value n i v in
+        match_pat_con_v n i args v2 binds
+;
+
+& nat_con_value : Terms:Name -> Int -> Value -> Value
+    = @ ? n, 1, Value:VLit (Lit:LNat k) ->
+            cond (and (eq n "Nat") (gr k 0))
+                (Value:VCon (n * 1 * [] * [Values:lit_nat (sub k 1)]))
+                (Value:VLit (Lit:LNat k))
+        ? _, _, v -> v
+;
+
+& match_pat_con_v : Terms:Name -> Int -> List Value -> Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+    = @ ? n, i, args, Value:VCon (n2 * i2 * _ * args2), binds ->
+        cond (and (eq n n2) (and (eq i i2) (eq (len args) (len args2))))
+            (match_pat_values args args2 binds)
+            (pure (Bool:False * binds))
+        ? _, _, _, _, binds -> pure (Bool:False * binds)
+;
+
+& match_pat_values : List Value -> List Value -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+    = @ ? [], [], binds -> pure (Bool:True * binds)
+        ? List:Cons (a * as), List:Cons (b * bs), binds ->
+            match_pat a b binds > bind (@ r1 ->
+            cond (fst r1)
+                (match_pat_values as bs (rst r1))
+                (pure r1) ;)
+        ? _, _, binds -> pure (Bool:False * binds)
+;
+
+& match_pat_spines : List (Elim Value) -> List (Elim Value) -> List (Maybe Value) -> K (Bool * List (Maybe Value))
+    = @ ? [], [], binds -> pure (Bool:True * binds)
+        ? List:Cons (Elim:ElApp a * as), List:Cons (Elim:ElApp b * bs), binds ->
+            match_pat a b binds > bind (@ r1 ->
+            cond (fst r1)
+                (match_pat_spines as bs (rst r1))
+                (pure r1) ;)
+        ? List:Cons (Elim:ElFst * as), List:Cons (Elim:ElFst * bs), binds ->
+            match_pat_spines as bs binds
+        ? List:Cons (Elim:ElSnd * as), List:Cons (Elim:ElSnd * bs), binds ->
+            match_pat_spines as bs binds
+        ? _, _, binds -> pure (Bool:False * binds)
+;
+
+& subst_pats : Value -> List (Maybe Value) -> K Value
+    = @ v, binds ->
+        tick_k > then (subst_pats_forced v binds)
+;
+
+& subst_pats_forced : Value -> List (Maybe Value) -> K Value
+    = @ ? Value:VNeutral (Head:HPat k * sp), binds ->
+            subst_bind k binds > bind (@ b ->
+            subst_spine_pat sp binds > bind (@ sp2 ->
+                apply_spine_k b sp2 ;) ;)
+        ? Value:VNeutral (h * sp), binds ->
+            subst_spine_pat sp binds > bind (@ sp2 ->
+                apply_spine_k (Value:VNeutral (h * [])) sp2 ;)
+        ? Value:VCon (n * i * lv * args), binds ->
+            subst_values args binds > bind (@ a2 -> mk_con_k n i lv a2 ;)
+        ? Value:VData (n * lv * args), binds ->
+            subst_values args binds > bind (@ a2 -> pure (Value:VData (n * lv * a2)) ;)
+        ? Value:VPair (a * b), binds ->
+            subst_pats a binds > bind (@ a2 ->
+            subst_pats b binds > bind (@ b2 -> pure (Value:VPair (a2 * b2)) ;) ;)
+        ? v, _ -> pure v
+;
+
+& subst_bind : Int -> List (Maybe Value) -> K Value
+    = @ k, binds -> subst_bind_at (at_index binds k) ;
+
+& subst_bind_at : Maybe (Maybe Value) -> K Value
+    = @ ? Maybe:Val (Maybe:Val v) -> pure v
+        ? _ -> k_fail "unbound pattern variable"
+;
+
+& subst_values : List Value -> List (Maybe Value) -> K (List Value)
+    = @ ? [], _ -> pure []
+        ? List:Cons (a * as), binds ->
+            subst_pats a binds > bind (@ a2 ->
+            subst_values as binds > bind (@ rest -> pure (List:Cons (a2 * rest)) ;) ;)
+;
+
+& subst_spine_pat : List (Elim Value) -> List (Maybe Value) -> K (List (Elim Value))
+    = @ ? [], _ -> pure []
+        ? List:Cons (Elim:ElApp a * es), binds ->
+            subst_pats a binds > bind (@ a2 ->
+            subst_spine_pat es binds > bind (@ rest ->
+                pure (List:Cons (Elim:ElApp a2 * rest)) ;) ;)
+        ? List:Cons (e * es), binds ->
+            subst_spine_pat es binds > bind (@ rest ->
+                pure (List:Cons (e * rest)) ;)
+;
+
+& rewrite_forced : Value -> Int -> K Value
+    = @ v, fuel ->
+        rewrite_shape v fuel > bind (@ v2 ->
+            cond (eq fuel 0) (pure v2) (rewrite_hints v2 (sub fuel 1)) ;)
+;
+
+& rewrite_shape : Value -> Int -> K Value
+    = @ ? Value:VNeutral (h * sp), fuel ->
+            rewrite_spine sp fuel > bind (@ sp2 ->
+                apply_spine_k (Value:VNeutral (h * [])) sp2 ;)
+        ? Value:VCon (n * i * lv * args), fuel ->
+            rewrite_values args fuel > bind (@ a2 -> mk_con_k n i lv a2 ;)
+        ? Value:VPair (a * b), fuel ->
+            rewrite a fuel > bind (@ a2 ->
+            rewrite b fuel > bind (@ b2 -> pure (Value:VPair (a2 * b2)) ;) ;)
+        ? Value:VData (n * lv * args), fuel ->
+            rewrite_values args fuel > bind (@ a2 -> pure (Value:VData (n * lv * a2)) ;)
+        ? v, _ -> pure v
+;
+
+& rewrite_values : List Value -> Int -> K (List Value)
+    = @ ? [], _ -> pure []
+        ? List:Cons (a * as), fuel ->
+            rewrite a fuel > bind (@ a2 ->
+            rewrite_values as fuel > bind (@ rest ->
+                pure (List:Cons (a2 * rest)) ;) ;)
+;
+
+& rewrite_spine : List (Elim Value) -> Int -> K (List (Elim Value))
+    = @ ? [], _ -> pure []
+        ? List:Cons (Elim:ElApp a * es), fuel ->
+            rewrite a fuel > bind (@ a2 ->
+            rewrite_spine es fuel > bind (@ rest ->
+                pure (List:Cons (Elim:ElApp a2 * rest)) ;) ;)
+        ? List:Cons (e * es), fuel ->
+            rewrite_spine es fuel > bind (@ rest ->
+                pure (List:Cons (e * rest)) ;)
+;
+
+& rewrite_hints : Value -> Int -> K Value
+    = @ v, fuel ->
+        k_get > bind (@ k -> rewrite_try (k_hints k) v fuel ;)
+;
+
+& rewrite_try : List Hint -> Value -> Int -> K Value
+    = @ ? [], v, _ -> pure v
+        ? List:Cons (Hint:Hint (nvars * lhs * rhs) * rest), v, fuel ->
+            let binds = none_binds nvars in
+            match_pat lhs v binds > bind (@ r ->
+            cond (fst r)
+                (cond (all_bound (rst r))
+                    (subst_pats rhs (rst r) > bind (@ rw -> rewrite rw fuel ;))
+                    (rewrite_try rest v fuel))
+                (rewrite_try rest v fuel) ;)
+;
+
+& none_binds : Int -> List (Maybe Value)
+    = @ ? 0 -> []
+        ? n -> List:Cons (Maybe:Nil * none_binds (pred n))
+;
+;
+
+# ---- top-level conversion, subtyping ----
+let conv : Int -> Value -> Value -> K Unit
+    = @ lvl, a, b ->
+        k_get > bind (@ k -> conv_mark lvl a b (len (k_constraints k)) ;)
+;
+
+& conv_mark : Int -> Value -> Value -> Int -> K Unit
+    = @ lvl, a, b, mark ->
+        k_catch (conv_plain lvl a b) > bind (@ r ->
+            cond (is_right r)
+                (pure unit)
+                (conv_hints lvl a b mark r) ;)
+;
+
+& conv_hints : Int -> Value -> Value -> Int -> Either String Unit -> K Unit
+    = @ lvl, a, b, mark, r ->
+        k_truncate_constraints mark > then (
+        k_get > bind (@ k ->
+            cond (is_empty (k_hints k))
+                (k_fail (left_msg r))
+                (conv_try_rewrite lvl a b mark r) ;))
+;
+
+& conv_try_rewrite : Int -> Value -> Value -> Int -> Either String Unit -> K Unit
+    = @ lvl, a, b, mark, r ->
+        rewrite a 8 > bind (@ ra ->
+        rewrite b 8 > bind (@ rb ->
+        k_catch (conv_plain lvl ra rb) > bind (@ r2 ->
+            cond (is_right r2)
+                (pure unit)
+                (k_truncate_constraints mark > then (k_fail (left_msg r))) ;) ;) ;)
+;
+;
+
+
+let subtype : Int -> Value -> Value -> K Unit
+    = @ lvl, a, b ->
+        force_k a > bind (@ fa -> force_k b > bind (@ fb ->
+            subtype_forced lvl fa fb ;) ;)
+;
+
+& subtype_forced : Int -> Value -> Value -> K Unit
+    = @ ? lvl, Value:VType l1, Value:VType l2 ->
+            level_leq_k l1 l2 "cumulativity"
+        ? lvl, Value:VPi (_ * d1 * c1), Value:VPi (_ * d2 * c2) ->
+            conv lvl d1 d2 > then (
+            let x = Values:var lvl in
+            inst_k c1 x > bind (@ r1 -> inst_k c2 x > bind (@ r2 ->
+                subtype (add lvl 1) r1 r2 ;) ;))
+        ? lvl, fa, fb -> conv lvl fa fb
+;
+;
+
+
+let try_conv_k : Int -> Value -> Value -> K Bool
+    = @ lvl, a, b -> try_conv lvl a b ;
+;
+
+# ---- Nat residual ----
+let nat_residual : Int -> Value -> Value -> K (Maybe NatRes)
+    = @ lvl, a, b ->
+        to_poly (try_conv_with conv_plain) lvl a [] > bind (@ pa ->
+        to_poly (try_conv_with conv_plain) lvl b (rst pa) > bind (@ pb ->
+            let atoms = rst pb in
+            let c = poly_cancel (fst pa) (fst pb) in
+            let p1 = fst c in
+            let p2 = rst c in
+            cond (or (and (is_empty p1) (neq (poly_const p2) 0))
+                     (and (is_empty p2) (neq (poly_const p1) 0)))
+                (pure (Maybe:Val NatRes:NatResClash))
+                (nat_residual_more atoms p1 p2)
+      ;) ;)
+;
+
+& nat_residual_more : List Value -> Poly -> Poly -> K (Maybe NatRes)
+    = @ atoms, p1, p2 ->
+        cond (and (is_empty p1) (is_empty p2))
+            (pure (Maybe:Val NatRes:NatResEqual))
+            (nan_residual_shapes atoms p1 p2)
+;
+
+& nan_residual_shapes : List Value -> Poly -> Poly -> K (Maybe NatRes)
+    = @ atoms, p1, p2 -> nan_shape_first atoms (poly_shape p1) p2 ;
+
+& nan_shape_first : List Value -> Maybe (Maybe Int * Int) -> Poly -> K (Maybe NatRes)
+    = @ ? _, Maybe:Nil, _ -> pure Maybe:Nil
+        ? atoms, Maybe:Val s1, p2 -> nan_shape_second atoms s1 (poly_shape p2)
+;
+
+& nan_shape_second : List Value -> (Maybe Int * Int) -> Maybe (Maybe Int * Int) -> K (Maybe NatRes)
+    = @ ? _, _, Maybe:Nil -> pure Maybe:Nil
+        ? atoms, s1, Maybe:Val s2 -> nat_residual_shape atoms s1 s2
+;
+
+& is_none_atom : Maybe Int -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? Maybe:Val _ -> Bool:False
+;
+
+& nat_residual_shape : List Value -> (Maybe Int * Int) -> (Maybe Int * Int) -> K (Maybe NatRes)
+    = @ atoms, s1, s2 ->
+        let a1 = fst s1 in
+        let c1 = rst s1 in
+        let a2 = fst s2 in
+        let c2 = rst s2 in
+        cond (and (is_none_atom a1) (is_none_atom a2))
+            (pure (Maybe:Val NatRes:NatResClash))
+            (let m = min c1 c2 in
+             pure (Maybe:Val (NatRes:NatResResidual
+                 (poly_build atoms a1 (sub c1 m) * poly_build atoms a2 (sub c2 m)))))
+;
+;
+
+# ---- hints ----
+let make_hint : Int -> Value -> K Hint
+    = @ lvl, ty -> make_hint_loop ty 0 ;
+
+& make_hint_loop : Value -> Int -> K Hint
+    = @ ty, nvars ->
+        force_k ty > bind (@ fv -> make_hint_forced fv nvars ;)
+;
+
+& make_hint_forced : Value -> Int -> K Hint
+    = @ ? Value:VPi (_ * _ * c), nvars ->
+            let pat = Value:VNeutral (Head:HPat nvars * []) in
+            inst_k c pat > bind (@ body -> make_hint_loop body (add nvars 1) ;)
+        ? Value:VData ("Equal" * _ * List:Cons (_ * List:Cons (lhs * List:Cons (rhs * [])))), nvars ->
+            force_k lhs > bind (@ fl ->
+                cond (is_bare_pat fl)
+                    (k_fail "a hint whose left side is a bare variable would rewrite everything")
+                    (pure (Hint:Hint (nvars * lhs * rhs))) ;)
+        ? _, _ ->
+            k_fail "a hint must prove an equation `Equal A l r`, possibly under binders"
+;
+
+& is_bare_pat : Value -> Bool
+    = @ ? Value:VNeutral (Head:HPat _ * []) -> Bool:True
+        ? _ -> Bool:False
+;
+;
+
+
+let rewrite_value : Value -> K Value
+    = @ v -> rewrite v 8 ;
+;
+
+# ---- unification ----
+let occurs : Int -> Value -> Bool -> K (Maybe Bool)
+    = @ l, v, strict ->
+        tick_k > then (force_k v > bind (@ fv -> occurs_forced l fv strict ;))
+;
+
+& occurs_forced : Int -> Value -> Bool -> K (Maybe Bool)
+    = @ ? l, Value:VNeutral (Head:HVar l2 * []), strict ->
+            pure (cond (eq l2 l) (Maybe:Val strict) Maybe:Nil)
+        ? l, Value:VNeutral (h * sp), strict ->
+            let start = cond (is_var_at l h) (Maybe:Val Bool:False) Maybe:Nil in
+            occurs_spine l sp start
+        ? l, Value:VCon (_ * _ * _ * args), strict -> occurs_values l args strict Maybe:Nil
+        ? l, Value:VData (_ * _ * args), strict -> occurs_values l args strict Maybe:Nil
+        ? l, Value:VPair (a * b), strict ->
+            occurs l a strict > bind (@ r1 ->
+            occurs l b strict > bind (@ r2 -> pure (occ_merge r1 r2) ;) ;)
+        ? _, _, _ -> pure Maybe:Nil
+;
+
+& is_var_at : Int -> Head Value -> Bool
+    = @ ? l, Head:HVar l2 -> eq l l2
+        ? _, _ -> Bool:False
+;
+
+& occ_merge : Maybe Bool -> Maybe Bool -> Maybe Bool
+    = @ ? Maybe:Nil, r -> r
+        ? Maybe:Val s, Maybe:Nil -> Maybe:Val s
+        ? Maybe:Val a, Maybe:Val b -> Maybe:Val (and a b)
+;
+
+& occurs_spine : Int -> List (Elim Value) -> Maybe Bool -> K (Maybe Bool)
+    = @ ? l, [], acc -> pure acc
+        ? l, List:Cons (Elim:ElApp a * rest), acc ->
+            occurs l a Bool:False > bind (@ s ->
+                occurs_spine l rest (occ_add acc s) ;)
+        ? l, List:Cons (_ * rest), acc ->
+            occurs_spine l rest acc
+;
+
+& occ_add : Maybe Bool -> Maybe Bool -> Maybe Bool
+    = @ ? acc, Maybe:Nil -> acc
+        ? acc, Maybe:Val s -> occ_note acc s
+;
+
+& occurs_values : Int -> List Value -> Bool -> Maybe Bool -> K (Maybe Bool)
+    = @ ? _, [], _, acc -> pure acc
+        ? l, List:Cons (a * rest), strict, acc ->
+            occurs l a strict > bind (@ s ->
+                occurs_values l rest strict (occ_add acc s) ;)
+;
+
+& nth_list : [a : Type] -> List a -> Int -> Maybe a
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (x * xs), 0 -> Maybe:Val x
+        ? List:Cons (_ * xs), n -> nth_list xs (pred n)
+;
+
+& occ_note : Maybe Bool -> Bool -> Maybe Bool
+    = @ ? Maybe:Nil, s -> Maybe:Val s
+        ? Maybe:Val old, s -> Maybe:Val (and old s)
+;
+;
+
+
+let stuck_msg : Int -> Value -> Value -> K Unif
+    = @ lvl, a, b ->
+        show_k lvl a > bind (@ sa ->
+        show_k lvl b > bind (@ sb ->
+            pure (Unif:UnifStuck (Str:join "" ["cannot decide whether `", sa, "` and `", sb, "` are equal"])) ;) ;)
+;
+;
+
+let is_unif_ok : Unif -> Bool
+    = @ ? Unif:UnifOk -> Bool:True
+        ? _ -> Bool:False
+;
+;
+
+let solve_var_occurs : Int -> Value -> Maybe Bool -> K Unif
+    = @ ? l, v, Maybe:Nil -> k_add_refinement l v > then (pure Unif:UnifOk)
+        ? _, _, Maybe:Val Bool:True -> pure Unif:UnifClash
+        ? _, _, Maybe:Val Bool:False ->
+            pure (Unif:UnifStuck "a variable occurs inside a computation in its own solution")
+;
+;
+
+let solve_var : Int -> Value -> K Unif
+    = @ l, v ->
+        occurs l v Bool:True > bind (@ r -> solve_var_occurs l v r ;)
+;
+;
+
+let unify_residual : (Int -> Value -> Value -> K Unif) -> Int -> Value -> Value -> Maybe NatRes -> K Unif
+    = @ ? rec, lvl, a, b, Maybe:Nil -> stuck_msg lvl a b
+        ? _, _, _, _, Maybe:Val NatRes:NatResEqual -> pure Unif:UnifOk
+        ? _, _, _, _, Maybe:Val NatRes:NatResClash -> pure Unif:UnifClash
+        ? rec, lvl, _, _, Maybe:Val (NatRes:NatResResidual (x * y)) -> rec lvl x y
+;
+;
+
+let unify_kinds : (Int -> Value -> Value -> K Unif) -> Int -> Value -> Value -> K Unif
+    = @ ? rec, lvl, Value:VLit (Lit:LNat n), Value:VCon ("Nat" * 1 * _ * List:Cons (x * [])) ->
+            cond (eq n 0)
+                (pure Unif:UnifClash)
+                (rec lvl (Values:lit_nat (sub n 1)) x)
+        ? rec, lvl, Value:VCon ("Nat" * 1 * _ * List:Cons (x * [])), Value:VLit (Lit:LNat n) ->
+            cond (eq n 0)
+                (pure Unif:UnifClash)
+                (rec lvl (Values:lit_nat (sub n 1)) x)
+        ? _, _, Value:VLit _, Value:VLit _ -> pure Unif:UnifClash
+        ? _, _, Value:VLit _, Value:VCon _ -> pure Unif:UnifClash
+        ? _, _, Value:VCon _, Value:VLit _ -> pure Unif:UnifClash
+        ? rec, lvl, Value:VPair (a1 * b1), Value:VPair (a2 * b2) ->
+            rec lvl a1 a2 > bind (@ r ->
+                cond (is_unif_ok r) (rec lvl b1 b2) (pure r) ;)
+        ? rec, lvl, Value:VData (n1 * _ * a1), Value:VData (n2 * _ * a2) ->
+            cond (and (eq n1 n2) (eq (len a1) (len a2)))
+                (unify_all_go rec lvl a1 a2)
+                (pure Unif:UnifClash)
+        ? _, _, Value:VType _, Value:VData _ -> pure Unif:UnifClash
+        ? _, _, Value:VData _, Value:VType _ -> pure Unif:UnifClash
+        ? _, _, Value:VType _, Value:VType _ -> pure Unif:UnifClash
+        ? _, lvl, a, b -> stuck_msg lvl a b
+;
+;
+
+let unify_all_go : (Int -> Value -> Value -> K Unif) -> Int -> List Value -> List Value -> K Unif
+    = @ ? _, _, [], [] -> pure Unif:UnifOk
+        ? rec, lvl, List:Cons (x * xs), List:Cons (y * ys) ->
+            rec lvl x y > bind (@ r ->
+                cond (is_unif_ok r) (unify_all_go rec lvl xs ys) (pure r) ;)
+        ? _, _, _, _ -> pure Unif:UnifOk
+;
+;
+
+let unify_rest : (Int -> Value -> Value -> K Unif) -> Int -> Value -> Value -> K Unif
+    = @ rec, lvl, a, b ->
+        cond (and (or (is_add a) (is_add b)) (and (is_arith a) (is_arith b)))
+            (nat_residual lvl a b > bind (@ r -> unify_residual rec lvl a b r ;))
+            (unify_kinds rec lvl a b)
+;
+;
+
+let unify_cases : (Int -> Value -> Value -> K Unif) -> Int -> Value -> Value -> K Unif
+    = @ ? rec, lvl, Value:VNeutral (Head:HVar l1 * []), Value:VNeutral (Head:HVar l2 * []) ->
+            let hi = max l1 l2 in
+            let lo = cond (gr l1 l2)
+                (Value:VNeutral (Head:HVar l2 * []))
+                (Value:VNeutral (Head:HVar l1 * []))
+            in
+            k_add_refinement hi lo > then (pure Unif:UnifOk)
+        ? rec, lvl, Value:VNeutral (Head:HVar l * []), b ->
+            solve_var l b
+        ? rec, lvl, a, Value:VNeutral (Head:HVar l * []) ->
+            solve_var l a
+        ? rec, lvl, Value:VCon (n1 * i1 * _ * a1), Value:VCon (n2 * i2 * _ * a2) ->
+            cond (and (eq n1 n2) (and (eq i1 i2) (eq (len a1) (len a2))))
+                (unify_all_go rec lvl a1 a2)
+                (pure Unif:UnifClash)
+        ? rec, lvl, a, b -> unify_rest rec lvl a b
+;
+;
+
+let unify_try : (Int -> Value -> Value -> K Unif) -> Int -> Value -> Value -> K Unif
+    = @ rec, lvl, fa, fb ->
+        try_conv lvl fa fb > bind (@ same ->
+            cond same
+                (pure Unif:UnifOk)
+                (unify_cases rec lvl fa fb) ;)
+;
+;
+
+let unify_b : (Int -> Value -> Value -> K Unif) -> Int -> Value -> Value -> K Unif
+    = @ rec, lvl, fa, b ->
+        force_k b > bind (@ fb -> unify_try rec lvl fa fb ;)
+;
+;
+
+let unify : Int -> Value -> Value -> K Unif
+    = @ lvl, a, b ->
+        tick_k > then (force_k a > bind (@ fa -> unify_b unify lvl fa b ;))
+;
+;
+
+let unify_all : Int -> List Value -> List Value -> K Unif
+    = @ lvl, xs, ys -> unify_all_go unify lvl xs ys ;
+;

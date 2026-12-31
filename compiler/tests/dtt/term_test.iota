@@ -1,0 +1,156 @@
+# out: @ x -> x ;
+# out: @ x -> @ y -> y ; ;
+# out: @ x -> @ y -> x ; ;
+# out: @ x -> @ x -> x ; ;
+# out: #3
+# out: @ x -> #2 ;
+# out: f #0 #1
+# out: @ a -> @ b -> f b (f a b) ; ;
+# out: @ a -> @ z -> z ; a ;
+# out: Type 0
+# out: Type max(2, u0, ?1+2)
+# out: (A : Type u0) -> (x : A) -> A
+# out: (0 n : Nat) -> n
+# out: (1 l : Int) -> Int
+# out: (x : Int) * x
+# out: @ t -> t ;
+# out: (#0 , @ a -> a ;)
+# out: fst (f #0)
+# out: snd #0
+# out: fst ((#0 , #1))
+# out: id.{u0, 1}
+# out: id
+# out: Vec
+# out: Nat#1
+# out: NatMul
+# out: CharEq
+# out: 0
+# out: 123456
+# out: -7
+# out: 0.25
+# out: 'a'
+# out: '\n'
+# out: '\''
+# out: '"'
+# out: '\u{1}'
+# out: '\u{7f}'
+# out: 'é'
+# out: case #0 of 2 branches
+# out: case (f #0) of 0 branches
+# out: split #0 (3 branches)
+# out: @ n -> split n (1 branches) ;
+# out: let v : Int = 3 ; f v
+# out: (f #0) using 2 hints
+# out: #0 using 0 hints
+# out: ?12
+# out: <stuck match>
+# out: shown alike, key different
+# out: shown alike, key alike
+# out: shown different, key different
+# out: shown alike, key different
+# out: shown alike, key different
+# out: shown different, key different
+module Main |=
+
+# Tests for compiler/src/dtt/term.iota: the printer (`show` in `src/dtt/term.rs`) on each constructor and
+# on the cases where it is easy to go wrong: names that shadow each other, variables that are
+# not in scope, parentheses around arguments, characters. The printer was also compared with the
+# Rust `Display` on 300 random terms covering every constructor (see README.md).
+
+import ../../src/dtt/term.iota
+import ../../src/dtt/level.iota
+import std/str.iota
+
+let x : Term = Terms:var 0;
+let y : Term = Terms:var 1;
+let u0 : Level = Levels:param 0;
+let f : Term = Terms:global "f" [];
+
+let terms : List Term
+    = [ # variables: innermost first, and out of scope
+        Terms:lam "x" x
+      , Terms:lam "x" (Terms:lam "y" x)
+      , Terms:lam "x" (Terms:lam "y" y)
+      , Terms:lam "x" (Terms:lam "x" y)
+      , Terms:var 3
+      , Terms:lam "x" (Terms:var 2)
+      # applications: arguments that are not atoms are parenthesised, the function is not
+      , Terms:app_all f [x, y]
+      , Terms:lam "a" (Terms:lam "b" (Terms:app_all f [x, Terms:app_all f [y, x]]))
+      , Terms:lam "a" (Terms:app_all (Terms:lam "z" (Terms:var 0)) [x])
+      # types and binders
+      , Terms:ty Levels:zero
+      , Terms:ty (Levels:lmax u0 (Levels:plus (Levels:meta 1) 2))
+      , Terms:pi "A" (Terms:ty u0) (Terms:pi "x" (Terms:var 0) (Terms:var 1))
+      , Terms:pi0 "n" (Terms:data "Nat" []) (Terms:var 0)
+      , Term:TPi (Qty:QOne * "l" * Terms:data "Int" [] * Terms:data "Int" [])
+      , Terms:sigma "x" (Terms:data "Int" []) (Terms:var 0)
+      , Terms:lam0 "t" x
+      # pairs
+      , Term:TPair (x * Terms:lam "a" (Terms:var 0))
+      , Term:TFst (Terms:app_all f [x])
+      , Term:TSnd x
+      , Term:TFst (Term:TPair (x * y))
+      # globals, data types, constructors, primitives
+      , Terms:global "id" [u0, Levels:konst 1]
+      , Terms:global "id" []
+      , Terms:data "Vec" [u0]
+      , Terms:con "Nat" 1 []
+      , Term:TPrim Prim:NatMul
+      , Term:TPrim Prim:CharEq
+      # literals
+      , Terms:nat 0
+      , Terms:nat 123456
+      , Term:TLit (Lit:LInt -7)
+      , Term:TLit (Lit:LFloat 0.25)
+      , Term:TLit (Lit:LChar 'a')
+      , Term:TLit (Lit:LChar '\n')
+      , Term:TLit (Lit:LChar '\'')
+      , Term:TLit (Lit:LChar '"')
+      , Term:TLit (Lit:LChar '\x01')
+      , Term:TLit (Lit:LChar '\x7f')
+      , Term:TLit (Lit:LChar 'é')
+      # eliminators and the rest print only a summary
+      , Term:TCase ("Nat" * x * Terms:ty Levels:zero * [(0 * x), (1 * y)])
+      , Term:TCase ("" * Terms:app_all f [x] * Terms:ty Levels:zero * [])
+      , Term:TSplit ("List" * 0 * [(0 * x), (1 * y), (1 * x)])
+      , Terms:lam "n" (Term:TSplit ("Nat" * 0 * [(0 * x)]))
+      , Term:TLet ("v" * Terms:data "Int" [] * Terms:nat 3 * Terms:app_all f [Terms:var 0])
+      , Term:TUsing (Terms:app_all f [x] * [x, y])
+      , Term:TUsing (x * [])
+      , Term:TMeta 12
+      , Term:TStuck "match"
+      ]
+;
+
+let print_all : List Term -> IO Unit
+    = @ ? []                 -> return unit
+        ? List:Cons (t * ts) -> println (Terms:show_term t) > then (print_all ts)
+    ;
+;
+
+# `show` summarises cases; `key` tells every term apart
+let same_shown : Term -> Term -> String
+    = @ a, b -> Str:join "" ["shown ", cond (eq (Terms:show_term a) (Terms:show_term b)) "alike" "different", ", key ", cond (eq (Terms:key a) (Terms:key b)) "alike" "different"] ;
+;
+
+let keys : List String
+    = [ same_shown (Term:TCase ("" * x * Terms:ty Levels:zero * [(0 * x)])) (Term:TCase ("" * x * Terms:ty Levels:zero * [(0 * y)]))
+      , same_shown (Term:TCase ("" * x * Terms:ty Levels:zero * [(0 * x)])) (Term:TCase ("" * x * Terms:ty Levels:zero * [(0 * x)]))
+      , same_shown (Terms:lam "a" x) (Terms:lam "b" x)
+      , same_shown (Terms:lam "a" x) (Terms:lam0 "a" x)
+      , same_shown (Terms:nat 3) (Term:TLit (Lit:LInt 3))
+      , same_shown (Terms:global "f" [u0]) (Terms:global "f" [Levels:konst 1])
+      ]
+;
+
+let main : IO Unit
+    = print_all terms > then (print_strings keys)
+    ;
+;
+
+let print_strings : List String -> IO Unit
+    = @ ? []                  -> return unit
+        ? List:Cons (l * ls)  -> println l > then (print_strings ls)
+    ;
+;

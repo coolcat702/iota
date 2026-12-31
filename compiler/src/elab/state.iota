@@ -1,0 +1,844 @@
+module ElabState |=
+
+# Shared state and monad of the elaborator (`src/elab/mod.rs`).
+#
+# The Rust elaborator mutates `Elab` through `&mut self`. Here an elaboration step is a state
+# monad `E a = Elab -> EResult a` over the same state, with the kernel `K` monad lifted into
+# it. An `EErr` keeps the state reached by the failed step (Rust errors keep their changes;
+# callers roll back explicitly, as in `unify`).
+#
+# Differences from `mod.rs`:
+#   - Maps keyed by names or numbers use `std/hashmap.iota` and `std/hashset.iota`.
+#   - `errors` is not printed here; callers format `ElabError` themselves.
+#   - `trace` (the `-e` progress output with a watchdog thread) is not part of this state yet.
+
+import ../dtt/conv.iota
+import ../dtt/check.iota
+import ../dtt/data.iota
+import ../dtt/kernel.iota
+import ../dtt/level.iota
+import ../dtt/term.iota
+import ../dtt/value.iota
+import ../parser/lexer.iota
+import std/str.iota
+import std/hashmap.iota
+import std/hashset.iota
+
+# ---- small list helpers ----
+
+export append_one
+let append_one : [a : Type] -> a -> List a -> List a
+    = @ x, xs -> append xs [x] ;
+;
+
+export list_at
+let list_at : [a : Type] -> Int -> List a -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? 0, List:Cons (x * _) -> Maybe:Val x
+        ? i, List:Cons (_ * xs) -> list_at (pred i) xs ;
+;
+
+export list_set
+let list_set : [a : Type] -> Int -> a -> List a -> List a
+    = @ ? _, _, [] -> []
+        ? 0, x, List:Cons (_ * xs) -> List:Cons (x * xs)
+        ? i, x, List:Cons (y * ys) -> List:Cons (y * list_set (pred i) x ys) ;
+;
+
+export any_list
+let any_list : [a : Type] -> (a -> Bool) -> List a -> Bool
+    = @ ? _, [] -> Bool:False
+        ? f, List:Cons (x * xs) -> cond (f x) Bool:True (any_list f xs) ;
+;
+
+export find_first
+let find_first : [a : Type] -> (a -> Bool) -> List a -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? f, List:Cons (x * xs) -> cond (f x) (Maybe:Val x) (find_first f xs) ;
+;
+
+export lookup_assoc
+let lookup_assoc : [a : Type] -> String -> List (String * a) -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? k, List:Cons ((n * v) * rest) -> cond (eq k n) (Maybe:Val v) (lookup_assoc k rest) ;
+;
+
+# ---- the types ----
+
+export Binder
+let Binder : Type
+    = Implicit + Explicit + Instance
+& Implicit : Binder
+& Explicit : Binder
+& Instance : Binder
+;
+
+export ErrKind
+let ErrKind : Type
+    = General + Occurs + Scope
+& General : ErrKind
+& Occurs : ErrKind
+& Scope : ErrKind
+;
+
+export ElabError
+let ElabError : Type
+    = ElabError
+& ElabError : (String * Maybe Lexer:Span * Maybe String * ErrKind * List (String * Terms:Name) * Maybe Int) -> ElabError
+;
+
+export error_msg
+let error_msg : ElabError -> String
+    = @ ? ElabError:ElabError (m * _ * _ * _ * _ * _) -> m ;
+;
+
+export error_span
+let error_span : ElabError -> Maybe Lexer:Span
+    = @ ? ElabError:ElabError (_ * s * _ * _ * _ * _) -> s ;
+;
+
+export error_help
+let error_help : ElabError -> Maybe String
+    = @ ? ElabError:ElabError (_ * _ * h * _ * _ * _) -> h ;
+;
+
+export error_kind
+let error_kind : ElabError -> ErrKind
+    = @ ? ElabError:ElabError (_ * _ * _ * k * _ * _) -> k ;
+;
+
+export error_needs
+let error_needs : ElabError -> List (String * Terms:Name)
+    = @ ? ElabError:ElabError (_ * _ * _ * _ * n * _) -> n ;
+;
+
+export error_generalize
+let error_generalize : ElabError -> Maybe Int
+    = @ ? ElabError:ElabError (_ * _ * _ * _ * _ * g) -> g ;
+;
+
+export elab_error
+let elab_error : String -> ElabError
+    = @ msg -> ElabError:ElabError (msg * Maybe:Nil * Maybe:Nil * ErrKind:General * [] * Maybe:Nil) ;
+;
+
+let is_nil : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+export err_at
+let err_at : ElabError -> Lexer:Span -> ElabError
+    = @ ? ElabError:ElabError (m * s * h * k * n * g), sp ->
+        ElabError:ElabError (m * cond (is_nil s) (Maybe:Val sp) s * h * k * n * g) ;
+;
+
+export err_help
+let err_help : ElabError -> String -> ElabError
+    = @ ? ElabError:ElabError (m * s * _ * k * n * g), h ->
+        ElabError:ElabError (m * s * (Maybe:Val h) * k * n * g) ;
+;
+
+export err_kind
+let err_kind : ElabError -> ErrKind -> ElabError
+    = @ ? ElabError:ElabError (m * s * h * _ * n * g), k ->
+        ElabError:ElabError (m * s * h * k * n * g) ;
+;
+
+export err_with_needs
+let err_with_needs : ElabError -> List (String * Terms:Name) -> ElabError
+    = @ ? ElabError:ElabError (m * s * h * k * _ * g), n ->
+        ElabError:ElabError (m * s * h * k * n * g) ;
+;
+
+export err_with_generalize
+let err_with_generalize : ElabError -> Int -> ElabError
+    = @ ? ElabError:ElabError (m * s * h * k * n * _), g ->
+        ElabError:ElabError (m * s * h * k * n * (Maybe:Val g)) ;
+;
+
+export GEntry
+let GEntry : Type
+    = GDef + GData + GCtor + GPrim + GClass + GPending
+& GDef : (Terms:Name * List Binder) -> GEntry
+& GData : Terms:Name -> GEntry
+& GCtor : (Terms:Name * Int * List Binder) -> GEntry
+& GPrim : Prim -> GEntry
+& GClass : Terms:Name -> GEntry
+& GPending : (Terms:Name * Value) -> GEntry
+;
+
+export Postponed
+let Postponed : Type
+    = Postponed
+& Postponed : (Int * Value * Value) -> Postponed
+;
+
+export MethodInfo
+let MethodInfo : Type
+    = MethodInfo
+& MethodInfo : (String * Terms:Name * Term * Int) -> MethodInfo
+;
+
+export SuperInfo
+let SuperInfo : Type
+    = SuperInfo
+& SuperInfo : (Terms:Name * Terms:Name * Int) -> SuperInfo
+;
+
+export ClassInfo
+let ClassInfo : Type
+    = ClassInfo
+& ClassInfo : (Terms:Name * Int * List MethodInfo * List SuperInfo) -> ClassInfo
+;
+
+export Goal
+let Goal : Type
+    = Goal
+& Goal : (Int * Value * CheckCtx * Maybe Lexer:Span * Bool) -> Goal
+;
+
+export CurInst
+let CurInst : Type
+    = CurInst
+& CurInst : (Terms:Name * Terms:Name * List Value * Int) -> CurInst
+;
+export ElabCore
+let ElabCore : Type
+    = ElabCore
+& ElabCore : (HashMap String GEntry * HashMap Terms:Name ClassInfo * HashMap Terms:Name (List Terms:Name) * HashMap (Terms:Name * Int) Bool * HashMap String Int * HashMap String String) -> ElabCore
+;
+export ElabMeta
+let ElabMeta : Type
+    = ElabMeta
+& ElabMeta : (List Int * List Postponed * Int * List (Maybe Lexer:Span) * HashSet Int * HashMap Int (Value * Int) * Maybe Lexer:Span * List Goal * Bool * Maybe CurInst) -> ElabMeta
+;
+export ElabCtx
+let ElabCtx : Type
+    = ElabCtx
+& ElabCtx : (String * List (String * Int) * List (Int * List Binder) * Bool * List (String * String) * HashSet String * Int * List String * List String * List ElabError) -> ElabCtx
+;
+export Elab
+let Elab : Type
+    = Elab
+& Elab : (Kernel * ElabCore * ElabMeta * ElabCtx) -> Elab
+;
+
+# ---- E: the elaboration monad ----
+
+export EResult
+let EResult : (a : Type) -> Type
+    = EOk + EErr
+& EOk : (a * Elab) -> EResult a
+& EErr : (ElabError * Elab) -> EResult a
+;
+
+export E
+let E : (a : Type) -> Type
+    = E
+& E : (Elab -> EResult a) -> E a
+;
+
+export run_e
+let run_e : [a : Type] -> E a -> Elab -> EResult a
+    = @ ? E:E p, e -> p e ;
+;
+
+let map_e_result : [a : Type] -> [b : Type] -> (a -> b) -> EResult a -> EResult b
+    = @ ? _, EResult:EErr (er * e) -> EResult:EErr (er * e)
+        ? f, EResult:EOk (x * e) -> EResult:EOk (f x * e) ;
+;
+
+let bind_e_result : [a : Type] -> [b : Type] -> (a -> E b) -> EResult a -> EResult b
+    = @ ? _, EResult:EErr (er * e) -> EResult:EErr (er * e)
+        ? f, EResult:EOk (x * e) -> run_e (f x) e ;
+;
+
+instance Functor E |=
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> E a -> E b
+        = @ ? f, E:E p -> E:E (@ e -> map_e_result f (p e) ;) ;
+    ;
+;
+
+instance Applicative E |=
+    let pure : [a : Type] -> a -> E a
+        = @ x -> E:E (@ e -> EResult:EOk (x * e) ;) ;
+    ;
+
+    let apply : [a : Type] -> [b : Type] -> E (a -> b) -> E a -> E b
+        = @ ? E:E pf, E:E px ->
+            E:E (@ e -> bind_e_result (@ f -> E:E (@ e2 -> map_e_result f (px e2) ;) ;) (pf e) ;) ;
+    ;
+;
+
+instance Monad E |=
+    let bind : [a : Type] -> [b : Type] -> (a -> E b) -> E a -> E b
+        = @ ? k, E:E p -> E:E (@ e -> bind_e_result k (p e) ;) ;
+    ;
+;
+
+export e_get
+let e_get : E Elab
+    = E:E (@ e -> EResult:EOk (e * e) ;)
+;
+
+export e_put
+let e_put : Elab -> E Unit
+    = @ e -> E:E (@ x -> EResult:EOk (unit * e) ;) ;
+;
+
+export e_fail
+let e_fail : [a : Type] -> ElabError -> E a
+    = @ er -> E:E (@ e -> EResult:EErr (er * e) ;) ;
+;
+
+export e_fail_msg
+let e_fail_msg : [a : Type] -> String -> E a
+    = @ msg -> e_fail (elab_error msg) ;
+;
+
+export eerr
+let eerr : [a : Type] -> Lexer:Span -> String -> E a
+    = @ sp, msg -> e_fail (err_at (elab_error msg) sp) ;
+;
+
+export e_catch
+let e_catch : [a : Type] -> E a -> E (Either ElabError a)
+    = @ ? E:E p -> E:E (@ e -> catch_e_result (p e) ;) ;
+;
+
+let catch_e_result : [a : Type] -> EResult a -> EResult (Either ElabError a)
+    = @ ? EResult:EErr (er * e) -> EResult:EOk (Either:Left er * e)
+        ? EResult:EOk (x * e) -> EResult:EOk (Either:Right x * e) ;
+;
+
+export e_is_ok
+let e_is_ok : [a : Type] -> EResult a -> Bool
+    = @ ? EResult:EOk _ -> Bool:True
+        ? EResult:EErr _ -> Bool:False ;
+;
+
+# lift a kernel `K` step into `E`
+export e_lift_k
+let e_lift_k : [a : Type] -> K a -> E a
+    = @ ? K:K p -> E:E (@ e -> kresult_to_e (p (elab_k e)) e ;) ;
+;
+
+let kresult_to_e : [a : Type] -> KResult a -> Elab -> EResult a
+    = @ ? KResult:KErr (msg * k), e -> EResult:EErr (elab_error msg * with_k k e)
+        ? KResult:KOk (x * k), e -> EResult:EOk (x * with_k k e) ;
+;
+
+# lift an `N` step through `K`
+export e_lift_n
+let e_lift_n : [a : Type] -> N a -> E a
+    = @ p -> e_lift_k (Conv:lift_n p) ;
+;
+export elab_globals
+let elab_globals : Elab -> HashMap String GEntry
+    = @ ? Elab:Elab (_ * ElabCore:ElabCore (fld * _ * _ * _ * _ * _) * _ * _) -> fld ;
+;
+export with_globals
+let with_globals : HashMap String GEntry -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * f3 * f4 * f5) * meta * ctx) -> Elab:Elab (k * ElabCore:ElabCore (v * f1 * f2 * f3 * f4 * f5) * meta * ctx) ;
+;
+export elab_classes
+let elab_classes : Elab -> HashMap Terms:Name ClassInfo
+    = @ ? Elab:Elab (_ * ElabCore:ElabCore (_ * fld * _ * _ * _ * _) * _ * _) -> fld ;
+;
+export with_classes
+let with_classes : HashMap Terms:Name ClassInfo -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * f3 * f4 * f5) * meta * ctx) -> Elab:Elab (k * ElabCore:ElabCore (f0 * v * f2 * f3 * f4 * f5) * meta * ctx) ;
+;
+export elab_instances
+let elab_instances : Elab -> HashMap Terms:Name (List Terms:Name)
+    = @ ? Elab:Elab (_ * ElabCore:ElabCore (_ * _ * fld * _ * _ * _) * _ * _) -> fld ;
+;
+export with_instances
+let with_instances : HashMap Terms:Name (List Terms:Name) -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * f3 * f4 * f5) * meta * ctx) -> Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * v * f3 * f4 * f5) * meta * ctx) ;
+;
+export elab_ctor_fields
+let elab_ctor_fields : Elab -> HashMap (Terms:Name * Int) Bool
+    = @ ? Elab:Elab (_ * ElabCore:ElabCore (_ * _ * _ * fld * _ * _) * _ * _) -> fld ;
+;
+export with_ctor_fields
+let with_ctor_fields : HashMap (Terms:Name * Int) Bool -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * f3 * f4 * f5) * meta * ctx) -> Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * v * f4 * f5) * meta * ctx) ;
+;
+export elab_generalize
+let elab_generalize : Elab -> HashMap String Int
+    = @ ? Elab:Elab (_ * ElabCore:ElabCore (_ * _ * _ * _ * fld * _) * _ * _) -> fld ;
+;
+export with_generalize
+let with_generalize : HashMap String Int -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * f3 * f4 * f5) * meta * ctx) -> Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * f3 * v * f5) * meta * ctx) ;
+;
+export elab_import_aliases
+let elab_import_aliases : Elab -> HashMap String String
+    = @ ? Elab:Elab (_ * ElabCore:ElabCore (_ * _ * _ * _ * _ * fld) * _ * _) -> fld ;
+;
+export with_import_aliases
+let with_import_aliases : HashMap String String -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * f3 * f4 * f5) * meta * ctx) -> Elab:Elab (k * ElabCore:ElabCore (f0 * f1 * f2 * f3 * f4 * v) * meta * ctx) ;
+;
+export elab_trail
+let elab_trail : Elab -> List Int
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (fld * _ * _ * _ * _ * _ * _ * _ * _ * _) * _) -> fld ;
+;
+export with_trail
+let with_trail : List Int -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (v * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) ;
+;
+export elab_postponed
+let elab_postponed : Elab -> List Postponed
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * fld * _ * _ * _ * _ * _ * _ * _ * _) * _) -> fld ;
+;
+export with_postponed
+let with_postponed : List Postponed -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * v * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) ;
+;
+export elab_next_level
+let elab_next_level : Elab -> Int
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * _ * fld * _ * _ * _ * _ * _ * _ * _) * _) -> fld ;
+;
+export with_next_level
+let with_next_level : Int -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * v * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) ;
+;
+export elab_meta_spans
+let elab_meta_spans : Elab -> List (Maybe Lexer:Span)
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * _ * _ * fld * _ * _ * _ * _ * _ * _) * _) -> fld ;
+;
+export with_meta_spans
+let with_meta_spans : List (Maybe Lexer:Span) -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * v * f4 * f5 * f6 * f7 * f8 * f9) * ctx) ;
+;
+export elab_type_metas
+let elab_type_metas : Elab -> HashSet Int
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * _ * _ * _ * fld * _ * _ * _ * _ * _) * _) -> fld ;
+;
+export with_type_metas
+let with_type_metas : HashSet Int -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * v * f5 * f6 * f7 * f8 * f9) * ctx) ;
+;
+export elab_meta_decl
+let elab_meta_decl : Elab -> HashMap Int (Value * Int)
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * _ * _ * _ * _ * fld * _ * _ * _ * _) * _) -> fld ;
+;
+export with_meta_decl
+let with_meta_decl : HashMap Int (Value * Int) -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * v * f6 * f7 * f8 * f9) * ctx) ;
+;
+export elab_cur_span
+let elab_cur_span : Elab -> Maybe Lexer:Span
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * _ * _ * _ * _ * _ * fld * _ * _ * _) * _) -> fld ;
+;
+export with_cur_span
+let with_cur_span : Maybe Lexer:Span -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * v * f7 * f8 * f9) * ctx) ;
+;
+export elab_goals
+let elab_goals : Elab -> List Goal
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * _ * _ * _ * _ * _ * _ * fld * _ * _) * _) -> fld ;
+;
+export with_goals
+let with_goals : List Goal -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * v * f8 * f9) * ctx) ;
+;
+export elab_solving_final
+let elab_solving_final : Elab -> Bool
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * _ * _ * _ * _ * _ * _ * _ * fld * _) * _) -> fld ;
+;
+export with_solving_final
+let with_solving_final : Bool -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * v * f9) * ctx) ;
+;
+export elab_cur_inst
+let elab_cur_inst : Elab -> Maybe CurInst
+    = @ ? Elab:Elab (_ * _ * ElabMeta:ElabMeta (_ * _ * _ * _ * _ * _ * _ * _ * _ * fld) * _) -> fld ;
+;
+export with_cur_inst
+let with_cur_inst : Maybe CurInst -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9) * ctx) -> Elab:Elab (k * core * ElabMeta:ElabMeta (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * v) * ctx) ;
+;
+export elab_module
+let elab_module : Elab -> String
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (fld * _ * _ * _ * _ * _ * _ * _ * _ * _)) -> fld ;
+;
+export with_module
+let with_module : String -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (v * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) ;
+;
+export elab_aliases
+let elab_aliases : Elab -> List (String * Int)
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * fld * _ * _ * _ * _ * _ * _ * _ * _)) -> fld ;
+;
+export with_aliases
+let with_aliases : List (String * Int) -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * v * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) ;
+;
+export elab_self_refs
+let elab_self_refs : Elab -> List (Int * List Binder)
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * _ * fld * _ * _ * _ * _ * _ * _ * _)) -> fld ;
+;
+export with_self_refs
+let with_self_refs : List (Int * List Binder) -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * v * f3 * f4 * f5 * f6 * f7 * f8 * f9)) ;
+;
+export elab_mono_levels
+let elab_mono_levels : Elab -> Bool
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * _ * _ * fld * _ * _ * _ * _ * _ * _)) -> fld ;
+;
+export with_mono_levels
+let with_mono_levels : Bool -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * v * f4 * f5 * f6 * f7 * f8 * f9)) ;
+;
+export elab_local_defs
+let elab_local_defs : Elab -> List (String * String)
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * _ * _ * _ * fld * _ * _ * _ * _ * _)) -> fld ;
+;
+export with_local_defs
+let with_local_defs : List (String * String) -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * v * f5 * f6 * f7 * f8 * f9)) ;
+;
+export elab_clause_families
+let elab_clause_families : Elab -> HashSet String
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * _ * _ * _ * _ * fld * _ * _ * _ * _)) -> fld ;
+;
+export with_clause_families
+let with_clause_families : HashSet String -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * v * f6 * f7 * f8 * f9)) ;
+;
+export elab_group_depth
+let elab_group_depth : Elab -> Int
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * _ * _ * _ * _ * _ * fld * _ * _ * _)) -> fld ;
+;
+export with_group_depth
+let with_group_depth : Int -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * v * f7 * f8 * f9)) ;
+;
+export elab_created
+let elab_created : Elab -> List String
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * _ * _ * _ * _ * _ * _ * fld * _ * _)) -> fld ;
+;
+export with_created
+let with_created : List String -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * v * f8 * f9)) ;
+;
+export elab_all_created
+let elab_all_created : Elab -> List String
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * _ * _ * _ * _ * _ * _ * _ * fld * _)) -> fld ;
+;
+export with_all_created
+let with_all_created : List String -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * v * f9)) ;
+;
+export elab_errors
+let elab_errors : Elab -> List ElabError
+    = @ ? Elab:Elab (_ * _ * _ * ElabCtx:ElabCtx (_ * _ * _ * _ * _ * _ * _ * _ * _ * fld)) -> fld ;
+;
+export with_errors
+let with_errors : List ElabError -> Elab -> Elab
+    = @ ? v, Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * f9)) -> Elab:Elab (k * core * meta * ElabCtx:ElabCtx (f0 * f1 * f2 * f3 * f4 * f5 * f6 * f7 * f8 * v)) ;
+;
+export elab_k
+let elab_k : Elab -> Kernel
+    = @ ? Elab:Elab (k * _ * _ * _) -> k ;
+;
+
+export with_k
+let with_k : Kernel -> Elab -> Elab
+    = @ ? k, Elab:Elab (_ * core * meta * ctx) -> Elab:Elab (k * core * meta * ctx) ;
+;
+
+# ---- builtins and lookup ----
+
+let builtin_globals : HashMap String GEntry
+    = HashMap:from_list
+        [ ("Nat" * GEntry:GData "Nat")
+        , ("Bool" * GEntry:GData "Bool")
+        , ("Unit" * GEntry:GData "Unit")
+        , ("Void" * GEntry:GData "Void")
+        , ("Equal" * GEntry:GData "Equal")
+        , ("Sum" * GEntry:GData "Sum")
+        , ("Int" * GEntry:GDef ("Int" * []))
+        , ("Float" * GEntry:GDef ("Float" * []))
+        , ("Char" * GEntry:GDef ("Char" * []))
+        , ("IO" * GEntry:GDef ("IO" * []))
+        , ("Nat:Zero" * GEntry:GCtor ("Nat" * 0 * []))
+        , ("Nat:Succ" * GEntry:GCtor ("Nat" * 1 * [Binder:Explicit]))
+        , ("Bool:False" * GEntry:GCtor ("Bool" * 0 * []))
+        , ("Bool:True" * GEntry:GCtor ("Bool" * 1 * []))
+        , ("Unit:Unit" * GEntry:GCtor ("Unit" * 0 * []))
+        , ("Equal:Refl" * GEntry:GCtor ("Equal" * 0 * [Binder:Implicit, Binder:Implicit]))
+        , ("Sum:Left" * GEntry:GCtor ("Sum" * 0 * [Binder:Implicit, Binder:Implicit, Binder:Explicit]))
+        , ("Sum:Right" * GEntry:GCtor ("Sum" * 1 * [Binder:Implicit, Binder:Implicit, Binder:Explicit]))
+        , ("Add" * GEntry:GPrim Prim:NatAdd)
+        , ("Mul" * GEntry:GPrim Prim:NatMul)
+        , ("Sub" * GEntry:GPrim Prim:NatSub)
+        , ("Nat:add" * GEntry:GPrim Prim:NatAdd)
+        , ("Nat:mul" * GEntry:GPrim Prim:NatMul)
+        , ("Nat:sub" * GEntry:GPrim Prim:NatSub)
+        , ("Nat:div" * GEntry:GPrim Prim:NatDiv)
+        , ("Nat:mod" * GEntry:GPrim Prim:NatMod)
+        , ("Int:eq" * GEntry:GPrim Prim:IntEq)
+        , ("Float:eq" * GEntry:GPrim Prim:FloatEq)
+        , ("Char:eq" * GEntry:GPrim Prim:CharEq)
+        ]
+;
+
+let builtin_ctor_fields : HashMap (Terms:Name * Int) Bool
+    = HashMap:from_list
+        [ (("Nat" * 0) * Bool:False)
+        , (("Nat" * 1) * Bool:True)
+        , (("Bool" * 0) * Bool:False)
+        , (("Bool" * 1) * Bool:False)
+        , (("Unit" * 0) * Bool:False)
+        , (("Equal" * 0) * Bool:False)
+        , (("Sum" * 0) * Bool:True)
+        , (("Sum" * 1) * Bool:True)
+        ]
+;
+
+export elab_new
+let elab_new : Elab
+    = Elab:Elab
+        ( Data:new_kernel
+        * ElabCore:ElabCore (builtin_globals * HashMap:empty * HashMap:empty * builtin_ctor_fields * HashMap:empty * HashMap:empty)
+        * ElabMeta:ElabMeta ([] * [] * 0 * [] * HashSet:empty * HashMap:empty * Maybe:Nil * [] * Bool:False * Maybe:Nil)
+        * ElabCtx:ElabCtx ("" * [] * [] * Bool:False * [] * HashSet:empty * 0 * [] * [] * [])
+        )
+;
+
+let is_nil : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+let maybe_map : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b
+    = @ ? _, Maybe:Nil -> Maybe:Nil
+        ? f, Maybe:Val x -> Maybe:Val (f x) ;
+;
+
+let first_val : [a : Type] -> Maybe a -> Maybe a -> Maybe a
+    = @ ? Maybe:Val x, _ -> Maybe:Val x
+        ? Maybe:Nil, y -> y ;
+;
+
+let local_lookup : HashMap String GEntry -> String -> List (String * String) -> Maybe GEntry
+    = @ g, name, defs ->
+        foldl (@ acc, pair ->
+            cond (eq (fst pair) name)
+                (HashMap:get (rst pair) g)
+                acc
+            ;) Maybe:Nil defs
+    ;
+;
+
+let split_at_first_go : Char -> String -> String -> Maybe (String * String)
+    = @ ? _, [], _ -> Maybe:Nil
+        ? sep, List:Cons (c * rest), acc ->
+            cond (eq c sep) (Maybe:Val (reverse acc * rest)) (split_at_first_go sep rest (List:Cons (c * acc))) ;
+;
+
+let split_at_first : Char -> String -> Maybe (String * String)
+    = @ sep, s -> split_at_first_go sep s [] ;
+;
+
+let lookup_tail : (String * String) -> HashMap String GEntry -> HashMap String String -> Maybe GEntry
+    = @ p, g, aliases ->
+        let tail = rst p in
+        cond (Str:is_empty tail)
+            Maybe:Nil
+            (cond (HashMap:member tail g)
+                (HashMap:get tail g)
+                (cond (HashMap:member tail aliases)
+                    (let target = maybe_val "" (HashMap:get tail aliases) in
+                     cond (HashMap:member target g) (HashMap:get target g)
+                          (lookup_tail ("" * maybe_val "" (maybe_map rst (split_at_first ':' tail))) g aliases))
+                    (lookup_tail ("" * maybe_val "" (maybe_map rst (split_at_first ':' tail))) g aliases)))
+    ;
+;
+
+let lookup_reexport : Elab -> String -> HashMap String GEntry -> HashMap String String -> Maybe GEntry
+    = @ e, name, g, aliases ->
+        maybe_val Maybe:Nil (maybe_map (@ p -> lookup_tail p g aliases ;) (split_at_first ':' name))
+    ;
+;
+
+let lookup_imported_go : Elab -> String -> Int -> Maybe GEntry
+    = @ e, name, depth ->
+        cond (gr depth 8) Maybe:Nil
+            (let modname = elab_module e in
+             let qualified = cond (Str:is_empty modname) name (concat modname (concat ":" name)) in
+             let aliases = elab_import_aliases e in
+             let g = elab_globals e in
+             let try_key : String -> Maybe GEntry
+                 = @ key ->
+                     cond (HashMap:member key aliases)
+                         (let target = maybe_val "" (HashMap:get key aliases) in
+                          cond (HashMap:member target g)
+                             (HashMap:get target g)
+                             (lookup_imported_go e target (add depth 1)))
+                         Maybe:Nil ;
+             in
+             let direct = first_val (try_key name) (try_key qualified) in
+             cond (not (is_nil direct)) direct
+                 (lookup_reexport e name g aliases))
+    ;
+;
+
+export lookup
+let lookup : Elab -> String -> Maybe GEntry
+    = @ e, name ->
+        let local = local_lookup (elab_globals e) name (elab_local_defs e) in
+        cond (not (is_nil local)) local
+            (let modname = elab_module e in
+             let g = elab_globals e in
+             let qualified = cond (Str:is_empty modname) Maybe:Nil (HashMap:get (concat modname (concat ":" name)) g) in
+             cond (not (is_nil qualified)) qualified
+                (let prelude = cond (Str:starts_with "Prelude:" name)
+                    (HashMap:get (maybe_val "" (Str:strip_prefix "Prelude:" name)) g)
+                    Maybe:Nil in
+                 cond (not (is_nil prelude)) prelude
+                    (cond (HashMap:member name g) (HashMap:get name g) (lookup_imported_go e name 0))))
+    ;
+;
+
+# ---- meta variables and rollback ----
+
+let meta_ty : MetaEntry -> Value
+    = @ ? MetaEntry:MetaEntry (t * _) -> t ;
+;
+
+let meta_has_sol : MetaEntry -> Bool
+    = @ ? MetaEntry:MetaEntry (_ * s) -> not (is_nil s) ;
+;
+
+let meta_clear : MetaEntry -> MetaEntry
+    = @ ? MetaEntry:MetaEntry (t * _) -> MetaEntry:MetaEntry (t * Maybe:Nil) ;
+;
+
+let ctx_with_metas : IntMap MetaEntry -> Ctx -> Ctx
+    = @ ? ms, Ctx:Ctx (g * d * _ * r) -> Ctx:Ctx (g * d * ms * r) ;
+;
+
+let rebuild_k : Ctx -> Kernel -> Kernel
+    = @ ? ctx, Kernel:Kernel (_ * cs * hs * m * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+
+let update_metas : (IntMap MetaEntry -> IntMap MetaEntry) -> Kernel -> Kernel
+    = @ f, k -> rebuild_k (ctx_with_metas (f (Kern:ctx_metas (Conv:k_ctx k))) (Conv:k_ctx k)) k ;
+;
+
+export meta_unsolved
+let meta_unsolved : Elab -> Int -> Bool
+    = @ e, m ->
+        let ms = Kern:ctx_metas (Conv:k_ctx (elab_k e)) in
+        cond (is_nil (IntMap:get m ms))
+            Bool:True
+            (not (meta_has_sol (maybe_val (MetaEntry:MetaEntry (Value:VType (Levels:zero) * Maybe:Nil)) (IntMap:get m ms))))
+    ;
+;
+
+export set_solution
+let set_solution : Int -> Value -> E Unit
+    = @ m, v -> e_get > bind (@ e ->
+        let k = elab_k e in
+        let k2 = update_metas (@ ? ms ->
+            let old = maybe_val (MetaEntry:MetaEntry (Value:VType (Levels:zero) * Maybe:Nil)) (IntMap:get m ms) in
+            IntMap:insert m (MetaEntry:MetaEntry (meta_ty old * Maybe:Val v)) ms ;) k in
+        let e2 = with_k k2 (with_trail (append_one m (elab_trail e)) e) in
+        e_put e2 ;
+    ) ;
+;
+
+export fresh_meta_at
+let fresh_meta_at : Int -> E Term
+    = @ depth -> e_get > bind (@ e ->
+        let k = elab_k e in
+        let ctx = Conv:k_ctx k in
+        let id = len (IntMap:keys (Kern:ctx_metas ctx)) in
+        let entry = MetaEntry:MetaEntry (Value:VType (Levels:zero) * Maybe:Nil) in
+        let k2 = update_metas (@ ms -> IntMap:insert id entry ms ;) k in
+        let e2 = with_k k2 (with_meta_spans (append_one (elab_cur_span e) (elab_meta_spans e)) e) in
+        e_put e2 > bind (@ x -> pure (meta_app_term id depth) ;) ;
+    ) ;
+;
+
+let meta_app_go : Int -> Term -> Term
+    = @ ? 0, t -> t
+        ? i, t -> meta_app_go (pred i) (Term:TApp (t * Terms:var (pred i))) ;
+;
+
+let meta_app_term : Int -> Int -> Term
+    = @ id, depth -> meta_app_go depth (Term:TMeta id) ;
+;
+
+let id_of_meta : Term -> Int
+    = @ ? Term:TMeta id -> id
+        ? Term:TApp (f * _) -> id_of_meta f
+        ? _ -> -1 ;
+;
+
+let meta_spine_go : Int -> Int -> List (Elim Value) -> List (Elim Value)
+    = @ depth, i, acc -> cond (eq i depth) acc (meta_spine_go depth (add i 1) (append_one (Elim:ElApp (Values:var i)) acc)) ;
+;
+
+let meta_spine : Int -> List (Elim Value)
+    = @ depth -> meta_spine_go depth 0 [] ;
+;
+
+export fresh_meta
+let fresh_meta : CheckCtx -> E (Term * Value)
+    = @ cx ->
+        let depth = Check:ctx_depth cx in
+        fresh_meta_at depth > bind (@ t ->
+            let id = id_of_meta t in
+            pure (t * Value:VNeutral (Head:HMeta id * meta_spine depth)) ;
+        ) ;
+;
+
+export fresh_meta_ty
+let fresh_meta_ty : CheckCtx -> E Value
+    = @ cx -> fresh_meta cx > map (@ p -> rst p ;) ;
+;
+
+export fresh_level
+let fresh_level : E Level
+    = E:E (@ e ->
+        let n = elab_next_level e in
+        let e2 = with_next_level (add n 1) e in
+        EResult:EOk (Levels:meta n * e2) ;)
+;
+
+export mark
+let mark : E (Int * Int * Int)
+    = e_get > map (@ e -> (len (elab_trail e) * len (Conv:k_constraints (elab_k e)) * len (elab_postponed e)) ;)
+;
+
+export rollback
+let rollback : (Int * Int * Int) -> E Unit
+    = @ m -> e_get > bind (@ e ->
+        let trail = elab_trail e in
+        let kept_trail = take (fst m) trail in
+        let popped = drop (fst m) trail in
+        let kept_post = take (rst (rst m)) (elab_postponed e) in
+        let e1 = with_postponed kept_post (with_trail kept_trail e) in
+        let clear_one : Int -> Kernel -> Kernel
+            = @ id, k ->
+                update_metas (@ ms ->
+                    let old = maybe_val (MetaEntry:MetaEntry (Value:VType (Levels:zero) * Maybe:Nil)) (IntMap:get id ms) in
+                    IntMap:insert id (meta_clear old) ms ;) k ;
+        in
+        let k2 = foldl (@ k, id -> clear_one id k ;) (elab_k e1) popped in
+        e_put (with_k k2 e1) > bind (@ x ->
+            e_lift_k (Conv:k_truncate_constraints (fst (rst m))) ;
+        ) ;
+    ) ;
+;

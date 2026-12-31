@@ -1,0 +1,52 @@
+# out: (Module "M" [(Binding "x" [] Int (some (Literal (Int 1))) [] none)])
+# out: (Module "M" [(ImportFile "std/str.iota") (Import ["Foo"]) (ImportAlias ["Foo" "Bar"] ["B"]) (Export ["x"])])
+# out: (Module "M" [(Binding "f" [] (Fn Int Int) (some (Fn "x" (App (App (Qualified ["add"]) (Qualified ["x"])) (Literal (Int 1))))) [] none)])
+# out: (Module "M" [(TypeDef ["T"] [] (Sum (Annot (Var "A") (Var "T")) (Annot (App (Var "B") Int) (Var "T"))) (TypeHeader [] [] (some Type) false))])
+# out: (Module "M" [(Binding "f" [] (Fn (App (Var "Maybe") Int) Int) (some (Match [(tuple [(Literal (Constructor [":Nil"]))] (Literal (Int 0))) (tuple [(Constructor [":Val"] (Variable "x"))] (Qualified ["x"]))])) [] none)])
+# out: (Module "M" [(Binding "g" [] (Fn Int Int) (some (App (App (Qualified ["Prelude" "B"]) (Qualified ["f"])) (Qualified ["h"]))) [] none)])
+# out: (Module "M" [(Binding "p" [] (Product Int Int) (some (Product (Literal (Int 1)) (Literal (Int 2)))) [] none)])
+# out: (Module "M" [(Binding "s" [] (Var "String") (some (App (Qualified ["List" "Cons"]) (Product (Literal (Char "h")) (App (Qualified ["List" "Cons"]) (Product (Literal (Char "i")) (Qualified ["List" "Nil"])))))) [] none)])
+# out: (Module "M" [(Binding "c" [] Char (some (Literal (Char "a"))) [] none)])
+# out: (Module "M" [(Binding "l" [] (App (Var "List") Int) (some (App (Qualified ["List" "Cons"]) (Product (Literal (Int 1)) (App (Qualified ["List" "Cons"]) (Product (Literal (Int 2)) (Qualified ["List" "Nil"])))))) [] none)])
+# out: (Module "M" [(Binding "y" [] Int (some (Let "z" none (Literal (Int 1)) (Qualified ["z"]))) [] none)])
+# out: error: File must start with a module declaration @ 0
+# out: error: File must start with a module declaration @ 0
+# out: error: expected `Eq`, found `Ident Int` @ 18
+# out: error: unexpected token in an expression @ 26
+# out: error: unexpected token in an expression @ 27
+# out: error: expected a top-level item, found `Ident extra` @ 31
+module Main |=
+
+import ../../src/parser/parser.iota
+import std/str.iota
+
+let describe : Either Parser:ParseError Ast:Program -> String
+    = @ ? Either:Left (msg * pos) -> concat "error: " (concat msg (concat " @ " (show pos)))
+        ? Either:Right items      -> Ast:render_program items
+    ;
+;
+
+let t : String -> IO Unit
+    = @src -> println (describe (Parser:parse src));
+;
+
+let main : IO Unit
+    = t "module M |= let x : Int = 1; ;"
+    > then (t "module M |= import std/str.iota import Foo import Foo:Bar as B export x ;")
+    > then (t "module M |= let f : Int -> Int = @x -> add x 1; ; ;")
+    > then (t "module M |= let T : Type = A + B & A : T & B : Int -> T; ;")
+    > then (t "module M |= let f : Maybe Int -> Int = @ ? :Nil -> 0 ? :Val x -> x ; ; ;")
+    > then (t "module M |= let g : Int -> Int = f ~ h; ;")
+    > then (t "module M |= let p : Int * Int = 1 * 2; ;")
+    > then (t "module M |= let s : String = \"hi\"; ;")
+    > then (t "module M |= let c : Char = 'a'; ;")
+    > then (t "module M |= let l : List Int = [1, 2]; ;")
+    > then (t "module M |= let y : Int = let z = 1 in z; ;")
+    > then (t "")
+    > then (t "let x : Int = 1;")
+    > then (t "module M |= let x Int = 1; ;")
+    > then (t "module M |= let x : Int = ; ;")
+    > then (t "module M |= let T : Type = ; ;")
+    > then (t "module M |= let x : Int = 1; ; extra")
+    ;
+;

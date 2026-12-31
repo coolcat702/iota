@@ -1,0 +1,2060 @@
+module Classes |=
+
+# Type classes by dictionary passing (`src/elab/classes.rs`).
+#
+# Rust methods that mutate `Elab` are `ElabState:E` actions here. `Goal`, `ClassInfo`,
+# `MethodInfo`, `SuperInfo`, `CurInst` and `GEntry` come from `state.iota`.
+#
+# Differences from `classes.rs`:
+#   - The self-hosted AST has no spans below items and bindings; the binding or item span is
+#     used for errors inside a class or an instance.
+#   - `kinds` vectors are threaded explicitly as `List Value` returns (Iota values are immutable).
+#   - Assumed peer interfaces: `Defs:BinderInfo` = `BinderInfo (name * qty * dom * kind)`,
+#     `Defs:FinData` = `FinData (sig * ctors * extra * np * levels)`,
+#     `Defs:elab_binders_from cx cs kinds extra -> E (cx * infos * kinds)`,
+#     `Defs:finish_data ... -> E FinData`, `Defs:finish_def ... -> E Unit`,
+#     `Defs:pi_chain`, `Defs:lam_chain`, `Defs:default_kinds`, `Defs:no_postponed`.
+#     `Expr:whnf/infer/check/infer_sort/infer_global_entry/subsume/eta_expand`,
+#     `Unify:unify/retry_postponed/narrow_postponed/tie_solved_telescopes`.
+
+import state.iota
+import expr.iota
+import unify.iota
+import defs.iota
+import termutil.iota
+import ../dtt/conv.iota
+import ../dtt/check.iota
+import ../dtt/data.iota
+import ../dtt/kernel.iota
+import ../dtt/level.iota
+import ../dtt/nbe.iota
+import ../dtt/term.iota
+import ../dtt/value.iota
+import ../parser/ast.iota
+import ../parser/lexer.iota
+import std/str.iota
+import std/hashmap.iota
+import std/sort.iota
+
+let dummy_span : Span = (0 * 0);
+
+# ---- small helpers ----
+
+let short : String -> String
+    = @ n -> maybe_str n (first_of (reverse (Str:split ':' n))) ;
+;
+
+let first_of : [a : Type] -> List a -> Maybe a
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (x * _) -> Maybe:Val x ;
+;
+
+let maybe_str : String -> Maybe String -> String
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let maybe_term : Term -> Maybe Term -> Term
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let maybe_is_nil : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let starts_hidden : String -> Bool
+    = @ s -> Str:starts_with "§" s ;
+;
+
+let starts_lower_or_underscore : String -> Bool
+    = @ ? [] -> Bool:False
+        ? List:Cons (c * _) -> or (Str:is_lower c) (eq c '_') ;
+;
+
+let repeat_list : [a : Type] -> Int -> a -> List a
+    = @ ? 0, _ -> []
+        ? n, x -> List:Cons (x * repeat_list (pred n) x) ;
+;
+
+let range : Int -> Int -> List Int
+    = @ lo, hi -> cond (gre lo hi) [] (List:Cons (lo * range (add lo 1) hi)) ;
+;
+
+let list_nth : [a : Type] -> Int -> List a -> a -> a
+    = @ ? 0, List:Cons (x * _), _ -> x
+        ? i, List:Cons (_ * xs), d -> list_nth (pred i) xs d
+        ? _, [], d -> d ;
+;
+
+let list_contains_str : String -> List String -> Bool
+    = @ n, xs -> ElabState:any_list (@ x -> eq x n ;) xs ;
+;
+
+let list_contains_pair : String -> Name -> List (String * Name) -> Bool
+    = @ v, c, xs -> ElabState:any_list (@ p -> and (eq (fst p) v) (eq (rst p) c) ;) xs ;
+;
+
+let append_one_local : [a : Type] -> a -> List a -> List a
+    = @ x, xs -> append xs [x] ;
+;
+
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let bi_name : Defs:BinderInfo -> String
+    = @ ? BinderInfo:BinderInfo (n * _ * _ * _) -> n ;
+;
+let bi_q : Defs:BinderInfo -> Qty
+    = @ ? BinderInfo:BinderInfo (_ * q * _ * _) -> q ;
+;
+let bi_dom : Defs:BinderInfo -> Term
+    = @ ? BinderInfo:BinderInfo (_ * _ * d * _) -> d ;
+;
+let bi_kind : Defs:BinderInfo -> ElabState:Binder
+    = @ ? BinderInfo:BinderInfo (_ * _ * _ * k) -> k ;
+;
+let mk_bi : String -> Qty -> Term -> ElabState:Binder -> Defs:BinderInfo
+    = @ n, q, d, k -> BinderInfo:BinderInfo (n * q * d * k) ;
+;
+
+let fin_sig : Defs:FinData -> Term
+    = @ ? FinData:FinData (s * _ * _ * _ * _) -> s ;
+;
+let fin_ctors : Defs:FinData -> List (Name * Term)
+    = @ ? FinData:FinData (_ * c * _ * _ * _) -> c ;
+;
+let fin_extra : Defs:FinData -> List Term
+    = @ ? FinData:FinData (_ * _ * e * _ * _) -> e ;
+;
+let fin_np : Defs:FinData -> Int
+    = @ ? FinData:FinData (_ * _ * _ * n * _) -> n ;
+;
+let fin_levels : Defs:FinData -> List Level
+    = @ ? FinData:FinData (_ * _ * _ * _ * l) -> l ;
+;
+
+# arity callback from the current kernel tables (empty data is a sigma: 2 fields)
+let arity_of : ElabState:Elab -> Name -> Int -> Int
+    = @ e, d, c -> cond (Str:is_empty d) 2 (arity_of_data e d c) ;
+;
+
+let arity_of_data : ElabState:Elab -> Name -> Int -> Int
+    = @ e, d, c ->
+        let dd = Names:get d (Kern:ctx_datas (Conv:k_ctx (elab_k e))) in
+        let cs = Data:data_ctors (maybe_val (DataDecl:DataDecl ("" * 0 * Terms:type_int * [] * [] * Levels:zero)) dd) in
+        let ci = list_at_m c cs in
+        cond (maybe_is_nil dd) 0
+            (cond (maybe_is_nil ci) 0
+                (Data:ctor_nfields (maybe_val (CtorDecl:CtorDecl ("" * Terms:type_int * 0 * 0)) ci))) ;
+;
+
+let list_at_m : [a : Type] -> Int -> List a -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? 0, List:Cons (x * _) -> Maybe:Val x
+        ? i, List:Cons (_ * xs) -> list_at_m (pred i) xs ;
+;
+
+# ---- monadic state helpers ----
+
+let globals_member : String -> E Bool
+    = @ key -> ElabState:e_get > map (@ e -> HashMap:member key (elab_globals e) ;) ;
+;
+
+let globals_get : String -> E (Maybe ElabState:GEntry)
+    = @ key -> ElabState:e_get > map (@ e -> HashMap:get key (elab_globals e) ;) ;
+;
+
+let globals_insert : String -> ElabState:GEntry -> E Unit
+    = @ key, v ->
+        ElabState:e_get > bind (@ e ->
+            ElabState:e_put (with_globals (HashMap:insert key v (elab_globals e)) e) ;
+        ) ;
+;
+
+let kernel_with_ctx : Ctx -> Kernel -> Kernel
+    = @ ? ctx, Kernel:Kernel (_ * cs * hs * m * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+
+let kernel_insert_global : Name -> GlobalDef -> E Unit
+    = @ name, d ->
+        ElabState:e_get > bind (@ e ->
+            let k = elab_k e in
+            let ctx = Conv:k_ctx k in
+            let gs = Names:insert name d (Kern:ctx_globals ctx) in
+            let ctx2 = Ctx:Ctx (gs * Kern:ctx_datas ctx * Kern:ctx_metas ctx * Kern:ctx_refinements ctx) in
+            ElabState:e_put (with_k (kernel_with_ctx ctx2 k) e) ;
+        ) ;
+;
+
+let kernel_remove_global : Name -> E Unit
+    = @ name ->
+        ElabState:e_get > bind (@ e ->
+            let k = elab_k e in
+            let ctx = Conv:k_ctx k in
+            let gs = Names:remove name (Kern:ctx_globals ctx) in
+            let ctx2 = Ctx:Ctx (gs * Kern:ctx_datas ctx * Kern:ctx_metas ctx * Kern:ctx_refinements ctx) in
+            ElabState:e_put (with_k (kernel_with_ctx ctx2 k) e) ;
+        ) ;
+;
+
+let kernel_global : Name -> E (Maybe GlobalDef)
+    = @ name ->
+        ElabState:e_get > map (@ e -> Names:get name (Kern:ctx_globals (Conv:k_ctx (elab_k e))) ;) ;
+;
+
+let kernel_meta_sol : Int -> E (Maybe Value)
+    = @ m ->
+        ElabState:e_get > map (@ e ->
+            let ms = Kern:ctx_metas (Conv:k_ctx (elab_k e)) in
+            let entry = IntMap:get m ms in
+            cond (maybe_is_nil entry)
+                Maybe:Nil
+                (meta_solution_of (maybe_val (MetaEntry:MetaEntry (Value:VType (Levels:zero) * Maybe:Nil)) entry)) ;
+        ) ;
+;
+
+let meta_solution_of : MetaEntry -> Maybe Value
+    = @ ? MetaEntry:MetaEntry (_ * s) -> s ;
+;
+
+let kernel_metas_len : E Int
+    = ElabState:e_get > map (@ e -> IntMap:size (Kern:ctx_metas (Conv:k_ctx (elab_k e))) ;) ;
+;
+
+let kernel_with_constraints : List LevelConstraint -> Kernel -> Kernel
+    = @ ? cs, Kernel:Kernel (ctx * _ * hs * m * op) -> Kernel:Kernel (ctx * cs * hs * m * op) ;
+;
+
+let kernel_set_constraints : List LevelConstraint -> E Unit
+    = @ cs ->
+        ElabState:e_get > bind (@ e ->
+            ElabState:e_put (with_k (kernel_with_constraints cs (elab_k e)) e) ;
+        ) ;
+;
+
+let show_in : CheckCtx -> Value -> E String
+    = @ cx, v -> ElabState:e_lift_n (Nbe:show_value (Check:ctx_depth cx) v (Check:ctx_names cx)) ;
+;
+
+let eval_in_env : Env Value -> Term -> E Value
+    = @ env, t -> ElabState:e_lift_n (Nbe:eval env t) ;
+;
+
+let inst_cl : Closure Value -> Value -> E Value
+    = @ cl, v -> ElabState:e_lift_n (Nbe:inst cl v) ;
+;
+
+let apply_val : Value -> Value -> E Value
+    = @ f, v -> ElabState:e_lift_n (Nbe:apply f v) ;
+;
+
+let eval_in_cx : CheckCtx -> Term -> E Value
+    = @ cx, t -> eval_in_env (Check:ctx_env cx) t ;
+;
+
+let unify_or_fail_at : CheckCtx -> Span -> Value -> Value -> E Unit
+    = @ cx, sp, a, b ->
+        ElabState:e_catch (Unify:unify (Check:ctx_depth cx) a b) > bind (@ r ->
+            pure r > bind (@ ? Either:Right _ -> pure unit
+                ? Either:Left er -> ElabState:e_fail (ElabState:err_at er sp) ;) ;
+        ) ;
+;
+
+let fresh_kind_with : CheckCtx -> List Value -> E (Term * Value * List Value)
+    = @ cx, kinds ->
+        ElabState:fresh_meta cx > bind (@ p ->
+            pure (fst p * rst p * append_one_local (rst p) kinds) ;
+        ) ;
+;
+
+let fresh_kind_local : List Value -> E (Term * Value * List Value)
+    = @ kinds -> fresh_kind_with (Check:ctx_new []) kinds ;
+;
+
+let def_key_of : String -> E String
+    = @ name ->
+        ElabState:e_get > map (@ e ->
+            let modname = elab_module e in
+            cond (or (Str:is_empty modname) (eq modname "Prelude")) name (concat modname (concat ":" name)) ;
+        ) ;
+;
+
+# ---- source helpers ----
+
+let head_text : Ast:Expr -> String
+    = @ ? Ast:Expr:TVar n -> n
+        ? Ast:Expr:Qual q -> Str:join ":" q
+        ? Ast:Expr:UnitT -> "Unit"
+        ? Ast:Expr:IntT -> "Int"
+        ? Ast:Expr:FloatT -> "Float"
+        ? Ast:Expr:CharT -> "Char"
+        ? Ast:Expr:TApp (f * a) -> concat (head_text f) (concat " " (head_text a))
+        ? Ast:Expr:TProd (a * b) -> concat "(" (concat (head_text a) (concat "*" (concat (head_text b) ")")))
+        ? Ast:Expr:Plus (a * b) -> concat "(" (concat (head_text a) (concat "+" (concat (head_text b) ")")))
+        ? Ast:Expr:Func (a * b) -> concat "(" (concat (head_text a) (concat "->" (concat (head_text b) ")")))
+        ? Ast:Expr:Num s -> s
+        ? Ast:Expr:Lit (Ast:Literal:LInt n) -> show n
+        ? _ -> "_"
+    ;
+;
+
+let binding_name : Ast:Binding -> String
+    = @ ? Ast:Binding:Binding (n * _ * _ * _ * _ * _ * _) -> n ;
+;
+let binding_span : Ast:Binding -> Span
+    = @ ? Ast:Binding:Binding (_ * sp * _ * _ * _ * _ * _) -> sp ;
+;
+let binding_constraints : Ast:Binding -> List Ast:Constraint
+    = @ ? Ast:Binding:Binding (_ * _ * cs * _ * _ * _ * _) -> cs ;
+;
+let binding_typ : Ast:Binding -> Ast:Typ
+    = @ ? Ast:Binding:Binding (_ * _ * _ * t * _ * _ * _) -> t ;
+;
+let binding_value : Ast:Binding -> Maybe Ast:Expr
+    = @ ? Ast:Binding:Binding (_ * _ * _ * _ * v * _ * _) -> v ;
+;
+let binding_withs : Ast:Binding -> List Ast:Binding
+    = @ ? Ast:Binding:Binding (_ * _ * _ * _ * _ * w * _) -> w ;
+;
+
+let constraint_var : Ast:Constraint -> String
+    = @ ? Ast:Constraint:Constraint (v * _ * _ * _) -> v ;
+;
+let constraint_classes : Ast:Constraint -> List String
+    = @ ? Ast:Constraint:Constraint (_ * cs * _ * _) -> cs ;
+;
+let constraint_kind : Ast:Constraint -> Maybe Ast:Kind
+    = @ ? Ast:Constraint:Constraint (_ * _ * _ * k) -> k ;
+;
+let constraint_qty : Ast:Constraint -> Quantity
+    = @ ? Ast:Constraint:Constraint (_ * _ * q * _) -> q ;
+;
+
+let free_names_ty : Ast:Expr -> List String -> List String -> List String
+    = @ ? Ast:Expr:TVar n, bound, out ->
+            cond (and (not (Str:contains ":" n)) (and (not (list_contains_str n bound)) (not (list_contains_str n out))))
+                (append_one_local n out)
+                out
+        ? Ast:Expr:Func (a * b), bound, out -> free_names_ty a bound (free_names_ty b bound out)
+        ? Ast:Expr:Plus (a * b), bound, out -> free_names_ty a bound (free_names_ty b bound out)
+        ? Ast:Expr:TProd (a * b), bound, out -> free_names_ty a bound (free_names_ty b bound out)
+        ? Ast:Expr:TApp (a * b), bound, out -> free_names_ty a bound (free_names_ty b bound out)
+        ? Ast:Expr:Annot (a * b), bound, out -> free_names_ty a bound (free_names_ty b bound out)
+        ? Ast:Expr:Pi (_ * x * a * b), bound, out ->
+            free_names_ty b (List:Cons (x * bound)) (free_names_ty a bound out)
+        ? Ast:Expr:Sigma (_ * x * a * b), bound, out ->
+            free_names_ty b (List:Cons (x * bound)) (free_names_ty a bound out)
+        ? e, bound, out -> free_names_expr e bound out
+    ;
+;
+
+let free_names_expr : Ast:Expr -> List String -> List String -> List String
+    = @ ? Ast:Expr:Qual q, bound, out ->
+            cond (and (eq (len q) 1) (and (not (list_contains_str (list_nth 0 q "") bound)) (not (list_contains_str (list_nth 0 q "") out))))
+                (append_one_local (list_nth 0 q "") out)
+                out
+        ? Ast:Expr:App (a * b), bound, out -> free_names_expr a bound (free_names_expr b bound out)
+        ? Ast:Expr:Prod (a * b), bound, out -> free_names_expr a bound (free_names_expr b bound out)
+        ? Ast:Expr:Lam (x * b), bound, out -> free_names_expr b (List:Cons (x * bound)) out
+        ? Ast:Expr:Let (x * ann * v * b), bound, out ->
+            free_names_expr b (List:Cons (x * bound)) (free_names_expr v bound (maybe_free_ann ann bound out))
+        ? Ast:Expr:Case _, bound, out -> out
+        ? Ast:Expr:Named (_ * v), bound, out -> free_names_expr v bound out
+        ? _, _, out -> out
+    ;
+;
+
+let maybe_free_ann : Maybe Ast:Typ -> List String -> List String -> List String
+    = @ ? Maybe:Nil, _, out -> out
+        ? Maybe:Val t, bound, out -> free_names_ty t bound out ;
+;
+
+let free_names_ty_collect : Ast:Expr -> List String
+    = @ t -> free_names_ty t [] [] ;
+;
+
+# ---- building class parameters, methods and superclasses ----
+
+let build_params : List String -> CheckCtx -> List Value -> List Defs:BinderInfo -> E (CheckCtx * List Defs:BinderInfo * List Value)
+    = @ ? [], cx, kinds, infos -> pure (cx * infos * kinds)
+        ? List:Cons (p * ps), cx, kinds, infos ->
+            fresh_kind_local kinds > bind (@ k3 ->
+                let kt = fst k3 in
+                let kv = fst (rst k3) in
+                let kinds2 = rst (rst k3) in
+                let info = mk_bi p Qty:QZero kt ElabState:Binder:Implicit in
+                build_params ps (Check:ctx_bind cx p kv Qty:QZero) kinds2 (append_one_local info infos) ;) ;
+;
+
+let build_methods : List Ast:Binding -> CheckCtx -> List Value -> List Term -> List Int -> List (List ElabState:Binder) -> List (String * Span) -> E (List Value * List Term * List Int * List (List ElabState:Binder) * List (String * Span))
+    = @ ? [], cx, kinds, fields, own, own_kinds, mnames -> pure (kinds * fields * own * own_kinds * mnames)
+        ? List:Cons (b * rest), cx, kinds, fields, own, own_kinds, mnames ->
+            let mname = binding_name b in
+            let mspan = binding_span b in
+            let cs = binding_constraints b in
+            let typ = binding_typ b in
+            let value = binding_value b in
+            let withs = binding_withs b in
+            cond (not (maybe_is_nil value))
+                (ElabState:eerr mspan "default methods in classes are not supported yet (this is an open design question)")
+            < cond (neq (len withs) 0)
+                (ElabState:eerr mspan "a method cannot have local `&` definitions")
+            < cond (ElabState:any_list (@ p -> eq (fst p) mname ;) mnames)
+                (ElabState:eerr mspan (concat "method `" (concat mname "` is declared twice")))
+            < def_key_of mname > bind (@ skey ->
+                globals_member skey > bind (@ exists ->
+                    cond exists
+                        (ElabState:eerr mspan (concat "`" (concat mname "` is already defined")))
+                        (Defs:elab_binders_from cx cs kinds [] > bind (@ rb ->
+                            let cx2 = fst rb in
+                            let oinfos = fst (rst rb) in
+                            let kinds2 = rst (rst rb) in
+                            Expr:infer_sort cx2 typ > bind (@ sig ->
+                                let sig_inner = fst sig in
+                                let field = Defs:pi_chain oinfos sig_inner in
+                                let own_k = map bi_kind oinfos in
+                                build_methods rest cx kinds2 (append_one_local field fields)
+                                    (append_one_local (len oinfos) own)
+                                    (append_one_local own_k own_kinds)
+                                    (append_one_local (mname * mspan) mnames) ;
+                            ) ;
+                        )) ;
+                ) ;
+            ) ;
+;
+
+let build_supers : List String -> String -> CheckCtx -> List Value -> List Term -> List Int -> List (List ElabState:Binder) -> List (String * Span) -> List Name -> Span -> E (List Value * List Term * List Int * List (List ElabState:Binder) * List (String * Span) * List Name)
+    = @ ? [], name, cx, kinds, fields, own, own_kinds, mnames, sclasses, span ->
+            pure (kinds * fields * own * own_kinds * mnames * sclasses)
+        ? List:Cons (s * rest), name, cx, kinds, fields, own, own_kinds, mnames, sclasses, span ->
+            ElabState:e_get > bind (@ e ->
+                let entry = ElabState:lookup e s in
+                cond (maybe_is_nil entry)
+                    (ElabState:eerr span (concat "`" (concat s "` is not a class, so it cannot be a superclass")))
+                    (build_supers_step (maybe_val (ElabState:GEntry:GClass "") entry) rest name cx kinds fields own own_kinds mnames sclasses span s) ;) ;
+;
+
+let build_supers_step : ElabState:GEntry -> List String -> String -> CheckCtx -> List Value -> List Term -> List Int -> List (List ElabState:Binder) -> List (String * Span) -> List Name -> Span -> String -> E (List Value * List Term * List Int * List (List ElabState:Binder) * List (String * Span) * List Name)
+    = @ ge, rest, name, cx, kinds, fields, own, own_kinds, mnames, sclasses, span, s ->
+        cond (is_class_entry ge)
+            (let sk = class_entry_name ge in
+             cond (list_contains_str sk sclasses)
+                (ElabState:eerr span (concat "`" (concat s "` is listed as a superclass twice")))
+                (dict_binder cx 0 sk span > bind (@ dt ->
+                    let f = fst dt in
+                    let nm = concat "§super_" (concat (short sk) (concat "_of_" name)) in
+                    build_supers rest name cx kinds (append_one_local f fields) (append_one_local 0 own)
+                        (append_one_local [] own_kinds) (append_one_local (nm * span) mnames)
+                        (append_one_local sk sclasses) span ;
+                )))
+            (ElabState:eerr span (concat "`" (concat s "` is not a class, so it cannot be a superclass"))) ;
+;
+
+let is_class_entry : ElabState:GEntry -> Bool
+    = @ ? ElabState:GEntry:GClass _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let class_entry_name : ElabState:GEntry -> Name
+    = @ ? ElabState:GEntry:GClass k -> k
+        ? _ -> "" ;
+;
+
+let term_pi_doms : Int -> Term -> List (Qty * Name * Term)
+    = @ k, t -> term_pi_doms_go k t [] ;
+;
+
+let term_pi_doms_go : Int -> Term -> List (Qty * Name * Term) -> List (Qty * Name * Term)
+    = @ ? 0, _, acc -> reverse acc
+        ? n, Term:TPi (q * x * a * b), acc -> term_pi_doms_go (pred n) b (List:Cons ((q * x * a) * acc))
+        ? _, _, acc -> reverse acc ;
+;
+
+let build_selectors : Int -> Name -> Int -> List Term -> List Level -> Int -> Int -> Int -> List (String * Span) -> List Int -> List (List ElabState:Binder) -> List Name -> List (Qty * Name * Term) -> ElabState:Elab -> List Defs:MethodInfo -> List Defs:SuperInfo -> E (List Defs:MethodInfo * List Defs:SuperInfo)
+    = @ j, kname, k, fextra, flevels, nm, nmeth, np, mnames, own, own_kinds, super_classes, pdoms, e, infos, sinfos ->
+        cond (gre j (len mnames))
+            (pure (infos * sinfos))
+            (let mn = list_nth j mnames ("_" * dummy_span) in
+             let mname = fst mn in
+             def_key_of mname > bind (@ skey ->
+                 let fc = arity_of e in
+                 let class_t = Terms:app_all (Term:TData (kname * flevels))
+                     (map (@ i -> Terms:var (sub k (add i 1)) ;) (range 0 k)) in
+                 let shifted_field = TermUtil:shift (list_nth j fextra (Term:TVar 0)) 1 0 fc in
+                 let inner = Term:TPi (Qty:QMany * "d" * class_t * shifted_field) in
+                 let sel_ty = foldl (@ acc, p -> Term:TPi (fst p * fst (rst p) * rst (rst p) * acc) ;) inner (reverse pdoms) in
+                 let split = Term:TSplit (kname * 0 * [(0 * Terms:var (sub (sub nm j) 1))]) in
+                 let sel_body = foldl (@ acc, p -> Term:TLam (fst p * fst (rst p) * acc) ;)
+                     (Term:TLam (Qty:QMany * "d" * split)) (reverse pdoms) in
+                 ElabState:e_lift_k (Data:add_def skey np sel_ty sel_body) > bind (@ ignored ->
+                     cond (gre j nmeth)
+                         (let si = ElabState:SuperInfo:SuperInfo (list_nth (sub j nmeth) super_classes "" * skey * j) in
+                          build_selectors (add j 1) kname k fextra flevels nm nmeth np mnames own own_kinds super_classes pdoms e infos (append_one_local si sinfos))
+                         (let own_k = list_nth j own_kinds [] in
+                          let binders = append (repeat_list k ElabState:Binder:Implicit) (List:Cons (ElabState:Binder:Instance * own_k)) in
+                          let mi = ElabState:MethodInfo:MethodInfo (mname * skey * list_nth j fextra (Term:TVar 0) * list_nth j own 0) in
+                          globals_insert skey (ElabState:GEntry:GDef (skey * binders)) > bind (@ ignored2 ->
+                              build_selectors (add j 1) kname k fextra flevels nm nmeth np mnames own own_kinds super_classes pdoms e
+                                  (append_one_local mi infos) sinfos ;
+                          )) ;
+                     ) ;
+                 )) ;
+;
+
+
+
+let elab_class : String -> List String -> List String -> List Ast:Binding -> Span -> E Unit
+    = @ name, params, supers, methods, span ->
+        def_key_of name > bind (@ key ->
+            globals_member key > bind (@ exists ->
+                cond exists
+                    (ElabState:eerr span (concat "`" (concat name "` is already defined")))
+                    (cond (neq (len params) 1)
+                        (ElabState:eerr span "a class has exactly one parameter (classes with several parameters are not supported)")
+                        (elab_class_body name params supers methods span key)) ;
+            ) ;
+        ) ;
+;
+
+let elab_class_body : String -> List String -> List String -> List Ast:Binding -> Span -> String -> E Unit
+    = @ name, params, supers, methods, span, key ->
+        let k = len params in
+        let cx0 = Check:ctx_new [] in
+        build_params params cx0 [] [] > bind (@ rp ->
+            let cx = fst rp in
+            let pinfos = fst (rst rp) in
+            let kinds0 = rst (rst rp) in
+            build_methods methods cx kinds0 [] [] [] [] > bind (@ rm ->
+                let kinds1 = fst rm in
+                let fields0 = fst (rst rm) in
+                let own = fst (rst (rst rm)) in
+                let own_kinds = fst (rst (rst (rst rm))) in
+                let mnames0 = fst (rst (rst (rst (rst rm)))) in
+                let nmeth = len fields0 in
+                build_supers supers name cx kinds1 fields0 own own_kinds mnames0 [] span > bind (@ rs ->
+                    let kinds2 = fst rs in
+                    let fields = fst (rst rs) in
+                    let own2 = fst (rst (rst rs)) in
+                    let own_kinds2 = fst (rst (rst (rst rs))) in
+                    let mnames = fst (rst (rst (rst (rst rs)))) in
+                    let super_classes = fst (rst (rst (rst (rst (rst rs))))) in
+                    finish_class_record name key k pinfos kinds2 fields mnames nmeth own2 own_kinds2 super_classes span ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let finish_class_record : String -> String -> Int -> List Defs:BinderInfo -> List Value -> List Term -> List (String * Span) -> Int -> List Int -> List (List ElabState:Binder) -> List Name -> Span -> E Unit
+    = @ name, key, k, pinfos, kinds2, fields, mnames, nmeth, own2, own_kinds2, super_classes, span ->
+        let nm = len fields in
+        ElabState:e_get > bind (@ e ->
+            let kname : Name = key in
+            ElabState:fresh_level > bind (@ level ->
+                let sig_infos = map (@ bi -> mk_bi (bi_name bi) Qty:QMany (bi_dom bi) ElabState:Binder:Explicit ;) pinfos in
+                let sig_t = Defs:pi_chain sig_infos (Term:TType level) in
+                let fc = arity_of e in
+                let cinfos0 = map (@ bi -> mk_bi (bi_name bi) Qty:QZero (bi_dom bi) ElabState:Binder:Implicit ;) pinfos in
+                let cinfos = build_class_fields nm fields mnames fc cinfos0 in
+                let result_args = map (@ i -> Terms:var (sub (add nm k) (add i 1)) ;) (range 0 k) in
+                let result = Terms:app_all (Term:TData (kname * [])) result_args in
+                let ctors = [("Mk" * Defs:pi_chain cinfos result)] in
+                let mask = map (@ i -> Bool:True ;) (range 0 k) in
+                Defs:default_kinds kinds2 > bind (@ ignored ->
+                    Defs:no_postponed span > bind (@ ignored2 ->
+                        Defs:finish_data name kname sig_t ctors mask fields span > bind (@ fin ->
+                            let fctors = fin_ctors fin in
+                            let fextra = fin_extra fin in
+                            let flevels = fin_levels fin in
+                            let np = fin_np fin in
+                            let pdoms = term_pi_doms k (list_nth 0 fctors ("" * Term:TType Levels:zero)) in
+                            build_selectors 0 kname k fextra flevels nm nmeth np mnames own2 own_kinds2 super_classes pdoms e [] [] > bind (@ rsel ->
+                                let infos = fst rsel in
+                                let sinfos = rst rsel in
+                                let modname = elab_module e in
+                                globals_insert (concat modname (concat ":" name)) (ElabState:GEntry:GClass kname) > bind (@ ignored3 ->
+                                    globals_insert name (ElabState:GEntry:GClass kname) > bind (@ ignored4 ->
+                                        ElabState:e_get > bind (@ e2 ->
+                                            let ci = ElabState:ClassInfo:ClassInfo (kname * k * infos * sinfos) in
+                                            ElabState:e_put (with_classes (HashMap:insert kname ci (elab_classes e2)) e2) ;
+                                        ) ;
+                                    ) ;
+                                ) ;
+                            ) ;
+                        ) ;
+                    ) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let build_class_fields : Int -> List Term -> List (String * Span) -> (Name -> Int -> Int) -> List Defs:BinderInfo -> List Defs:BinderInfo
+    = @ nm, fields, mnames, fc, infos ->
+        build_class_fields_go 0 nm fields mnames fc infos ;
+;
+
+let build_class_fields_go : Int -> Int -> List Term -> List (String * Span) -> (Name -> Int -> Int) -> List Defs:BinderInfo -> List Defs:BinderInfo
+    = @ ? j, nm, fields, mnames, fc, infos ->
+            cond (gre j nm)
+                infos
+                (let f = list_nth j fields (Term:TVar 0) in
+                 let entry = list_nth j mnames ("_" * dummy_span) in
+                 let info = mk_bi (fst entry) Qty:QMany (TermUtil:shift f j 0 fc) ElabState:Binder:Explicit in
+                 build_class_fields_go (add j 1) nm fields mnames fc (append_one_local info infos)) ;
+;
+
+# ---- dictionary binder ----
+
+let dict_binder : CheckCtx -> Int -> Name -> Span -> E (Term * Value)
+    = @ cx, var_level, clazz, span ->
+        Expr:infer_global_entry cx (ElabState:GEntry:GClass clazz) > bind (@ r ->
+            let ct = fst r in
+            let cty = rst r in
+            Expr:whnf cty > bind (@ f ->
+                cond (is_vpi f)
+                    (let dom = vpi_dom f in
+                     let var_kind = list_nth var_level (Check:ctx_types cx) (Value:VType Levels:zero) in
+                     unify_or_fail_at cx span dom var_kind > bind (@ ignored ->
+                         let term = Term:TApp (ct * Terms:var (sub (sub (Check:ctx_depth cx) 1) var_level)) in
+                         eval_in_cx cx term > bind (@ val ->
+                             pure (term * val) ;
+                         ) ;
+                     ))
+                    (ElabState:eerr span (concat "`" (concat clazz "` is not a class with a parameter"))) ;
+            ) ;
+        ) ;
+;
+
+let is_vpi : Value -> Bool
+    = @ ? Value:VPi _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let vpi_dom : Value -> Value
+    = @ ? Value:VPi (_ * dom * _) -> dom
+        ? _ -> Value:VType Levels:zero ;
+;
+
+# ---- instances ----
+
+let cur_inst_key : ElabState:CurInst -> Name
+    = @ ? ElabState:CurInst:CurInst (_ * key * _ * _) -> key ;
+;
+let cur_inst_class : ElabState:CurInst -> Name
+    = @ ? ElabState:CurInst:CurInst (c * _ * _ * _) -> c ;
+;
+let cur_inst_args : ElabState:CurInst -> List Value
+    = @ ? ElabState:CurInst:CurInst (_ * _ * a * _) -> a ;
+;
+let cur_inst_ninst : ElabState:CurInst -> Int
+    = @ ? ElabState:CurInst:CurInst (_ * _ * _ * n) -> n ;
+;
+
+let elab_instance : String -> List Ast:Expr -> List Ast:Binding -> Span -> E Unit
+    = @ clazz, args, bindings, span ->
+        ElabState:e_catch (elab_instance_inner clazz args bindings span) > bind (@ r ->
+            pure r > bind (@ ? Either:Right _ -> pure unit
+                ? Either:Left er ->
+                    ElabState:e_get > bind (@ e ->
+                        let ci = elab_cur_inst e in
+                        maybe_clean_inst ci > bind (@ ignored -> ElabState:e_fail er ;) ;
+                    ) ;
+            ) ;
+        ) ;
+;
+
+let maybe_clean_inst : Maybe ElabState:CurInst -> E Unit
+    = @ ? Maybe:Nil -> pure unit
+        ? Maybe:Val ci ->
+            let key = cur_inst_key ci in
+            ElabState:e_get > bind (@ e ->
+                ElabState:e_put (with_cur_inst Maybe:Nil e) > bind (@ ignored ->
+                    kernel_remove_global key > bind (@ ignored ->
+                        ElabState:e_get > bind (@ e2 ->
+                            ElabState:e_put (with_globals (HashMap:remove key (elab_globals e2)) e2) ;
+                        ) ;
+                    ) ;
+                ) ;
+            ) ;
+;
+
+let instance_key : Name -> List Ast:Expr -> String
+    = @ ckey, args -> concat ckey (concat "@" (Str:join "," (map head_text args))) ;
+;
+
+let check_aliases : ElabState:Elab -> List Ast:Expr -> Span -> E Unit
+    = @ ? _, [], _ -> pure unit
+        ? e, List:Cons (a * rest), span ->
+            let ah = alias_head e a in
+            cond (maybe_is_nil ah)
+                (check_aliases e rest span)
+                (let alias = maybe_val "" ah in
+                 ElabState:eerr span (alias_error_msg alias)) ;
+;
+
+let alias_error_msg : String -> String
+    = @ alias ->
+        concat "`" (concat alias "` is an alias, so an instance on it cannot be selected; declare a type with its own constructor instead") ;
+;
+
+let alias_head : ElabState:Elab -> Ast:Expr -> Maybe String
+    = @ e, t ->
+        let h = head_var_of_type t in
+        cond (maybe_is_nil h)
+            Maybe:Nil
+            (alias_head_var e (maybe_val "" h) (applied_count t)) ;
+;
+
+let head_var_of_type : Ast:Expr -> Maybe String
+    = @ ? Ast:Expr:TVar n -> Maybe:Val n
+        ? Ast:Expr:Qual q -> cond (eq (len q) 1) (Maybe:Val (list_nth 0 q "")) Maybe:Nil
+        ? Ast:Expr:TApp (f * _) -> head_var_of_type f
+        ? _ -> Maybe:Nil ;
+;
+
+let applied_count : Ast:Expr -> Int
+    = @ ? Ast:Expr:TApp (f * _) -> add 1 (applied_count f)
+        ? _ -> 0 ;
+;
+
+let alias_head_var : ElabState:Elab -> String -> Int -> Maybe String
+    = @ e, n, applied ->
+        alias_head_entry e n (ElabState:lookup e n) applied ;
+;
+
+let alias_head_entry : ElabState:Elab -> String -> Maybe ElabState:GEntry -> Int -> Maybe String
+    = @ e, n, entry, applied ->
+        cond (maybe_is_nil entry)
+            Maybe:Nil
+            (cond (is_global_def_entry (maybe_val (ElabState:GEntry:GData "") entry))
+                (alias_def_check e n applied (def_entry_name (maybe_val (ElabState:GEntry:GData "") entry)))
+                Maybe:Nil) ;
+;
+
+let alias_def_check : ElabState:Elab -> String -> Int -> Name -> Maybe String
+    = @ e, n, applied, kname ->
+        let def = Names:get kname (Kern:ctx_globals (Conv:k_ctx (elab_k e))) in
+        cond (maybe_is_nil def)
+            Maybe:Nil
+            (alias_def_check2 n applied (maybe_val (GlobalDef:GlobalDef (0 * Terms:type_int * Maybe:Nil * 0 * Bool:False * Bool:False)) def)) ;
+;
+
+let alias_def_check2 : String -> Int -> GlobalDef -> Maybe String
+    = @ n, applied, def ->
+        let body_m = def_body def in
+        cond (maybe_is_nil body_m)
+            Maybe:Nil
+            (let r = strip_lams (maybe_val (Term:TVar 0) body_m) 0 in
+             let params = fst r in
+             let body = rst r in
+             cond (and (ls applied params) (or (is_sigma_term body) (is_pi_term body)))
+                (Maybe:Val n)
+                Maybe:Nil) ;
+;
+
+let is_global_def_entry : ElabState:GEntry -> Bool
+    = @ ? ElabState:GEntry:GDef _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+let def_entry_name : ElabState:GEntry -> Name
+    = @ ? ElabState:GEntry:GDef (k * _) -> k
+        ? _ -> "" ;
+;
+let def_body : GlobalDef -> Maybe Term
+    = @ ? GlobalDef:GlobalDef (_ * _ * b * _ * _ * _) -> b ;
+;
+let strip_lams : Term -> Int -> (Int * Term)
+    = @ ? Term:TLam (_ * _ * b), n -> strip_lams b (add n 1)
+        ? t, n -> (n * t) ;
+;
+let is_sigma_term : Term -> Bool
+    = @ ? Term:TSigma _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+let is_pi_term : Term -> Bool
+    = @ ? Term:TPi _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+# ---- instance body helpers ----
+
+let def_nlevels : GlobalDef -> Int
+    = @ ? GlobalDef:GlobalDef (n * _ * _ * _ * _ * _) -> n ;
+;
+
+let collect_free_names : List Ast:Expr -> List String
+    = @ ? [] -> []
+        ? List:Cons (e * rest) -> append (free_names_ty_collect e) (collect_free_names rest) ;
+;
+
+let unique_strings : List String -> List String
+    = @ ? [] -> []
+        ? List:Cons (x * rest) -> cond (list_contains_str x (unique_strings rest)) (unique_strings rest) (List:Cons (x * unique_strings rest)) ;
+;
+
+let filter_instance_vars : ElabState:Elab -> List String -> List String
+    = @ e, names ->
+        let keep = filter (@ n -> and (starts_lower_or_underscore n) (maybe_is_nil (ElabState:lookup e n)) ;) names in
+        unique_strings keep ;
+;
+
+let bind_instance_vars : List String -> CheckCtx -> List Value -> List Defs:BinderInfo -> E (CheckCtx * List Defs:BinderInfo * List Value)
+    = @ ? [], cx, kinds, infos -> pure (cx * infos * kinds)
+        ? List:Cons (v * rest), cx, kinds, infos ->
+            fresh_kind_with cx kinds > bind (@ k3 ->
+                let kt = fst k3 in
+                let kv = fst (rst k3) in
+                let kinds2 = rst (rst k3) in
+                let info = mk_bi v Qty:QZero kt ElabState:Binder:Implicit in
+                bind_instance_vars rest (Check:ctx_bind cx v kv Qty:QZero) kinds2 (append_one_local info infos) ;) ;
+;
+
+let fresh_levels : Int -> E (List Level)
+    = @ n -> fresh_levels_go n [] ;
+;
+
+let fresh_levels_go : Int -> List Level -> E (List Level)
+    = @ ? 0, acc -> pure acc
+        ? n, acc -> ElabState:fresh_level > bind (@ l -> fresh_levels_go (pred n) (append_one_local l acc) ;) ;
+;
+
+let infer_instance_args : List Ast:Expr -> CheckCtx -> Value -> List Term -> List Value -> Span -> E (List Term * List Value)
+    = @ ? [], cx, sigv, terms, vals, span -> pure (terms * vals)
+        ? List:Cons (a * rest), cx, sigv, terms, vals, span ->
+            Expr:infer cx a > bind (@ r ->
+                let t = fst r in
+                let ty = rst r in
+                Expr:whnf sigv > bind (@ f ->
+                    cond (is_vpi f)
+                        (let dom = vpi_dom f in
+                         let cl = vpi_cl f in
+                         ElabState:e_catch (Expr:subsume cx ty dom span) > bind (@ sr ->
+                             pure sr > bind (@ ? Either:Left er -> ElabState:e_fail er
+                                 ? Either:Right _ ->
+                                     eval_in_cx cx t > bind (@ av ->
+                                         inst_cl cl av > bind (@ sigv2 ->
+                                             infer_instance_args rest cx sigv2 (append_one_local t terms) (append_one_local av vals) span ;
+                                         ) ;
+                                     ) ;
+                             ) ;
+                         ))
+                        (ElabState:eerr span "internal: malformed class signature") ;
+                ) ;
+            ) ;
+;
+
+let vpi_cl : Value -> Closure Value
+    = @ ? Value:VPi (_ * _ * cl) -> cl
+        ? _ -> Closure:Closure (Values:env_new [] * Term:TType Levels:zero) ;
+;
+
+let collect_ctx_constraints : List Ast:Binding -> List String -> Span -> E (List (String * Name))
+    = @ bindings, vars, span -> collect_ctx_bindings bindings vars [] span ;
+;
+
+let collect_ctx_bindings : List Ast:Binding -> List String -> List (String * Name) -> Span -> E (List (String * Name))
+    = @ ? [], vars, acc, span -> pure acc
+        ? List:Cons (b * rest), vars, acc, span ->
+            collect_ctx_binding b vars acc span > bind (@ acc2 ->
+                collect_ctx_bindings rest vars acc2 span ;) ;
+;
+
+let collect_ctx_binding : Ast:Binding -> List String -> List (String * Name) -> Span -> E (List (String * Name))
+    = @ b, vars, acc, span ->
+        let cs = binding_constraints b in
+        collect_constraints_list cs vars acc (binding_span b) ;
+;
+
+let collect_constraints_list : List Ast:Constraint -> List String -> List (String * Name) -> Span -> E (List (String * Name))
+    = @ ? [], vars, acc, sp -> pure acc
+        ? List:Cons (c * rest), vars, acc, sp ->
+            let v = constraint_var c in
+            cond (list_contains_str v vars)
+                (collect_constraint_classes (constraint_classes c) v acc sp > bind (@ acc2 ->
+                    collect_constraints_list rest vars acc2 sp ;))
+                (collect_constraints_list rest vars acc sp) ;
+;
+
+let collect_constraint_classes : List String -> String -> List (String * Name) -> Span -> E (List (String * Name))
+    = @ ? [], v, acc, sp -> pure acc
+        ? List:Cons (cn * rest), v, acc, sp ->
+            ElabState:e_get > bind (@ e ->
+                let entry = ElabState:lookup e cn in
+                cond (maybe_is_nil entry)
+                    (ElabState:eerr sp (concat "`" (concat cn "` is not a class")))
+                    (cond (is_class_entry (maybe_val (ElabState:GEntry:GClass "") entry))
+                        (let kname = class_entry_name (maybe_val (ElabState:GEntry:GClass "") entry) in
+                         let acc2 = cond (list_contains_pair v kname acc) acc (append_one_local (v * kname) acc) in
+                         collect_constraint_classes rest v acc2 sp)
+                        (ElabState:eerr sp (concat "`" (concat cn "` is not a class")))) ;
+            ) ;
+;
+
+let index_of_string : String -> List String -> Int
+    = @ ? x, [] -> 0
+        ? x, List:Cons (y * rest) -> cond (eq x y) 0 (add 1 (index_of_string x rest)) ;
+;
+
+let add_dict_binders : List (String * Name) -> List String -> CheckCtx -> List Defs:BinderInfo -> Span -> E (CheckCtx * List Defs:BinderInfo)
+    = @ ? [], vars, cx, infos, span -> pure (cx * infos)
+        ? List:Cons (p * rest), vars, cx, infos, span ->
+            let v = fst p in
+            let ck = rst p in
+            let level = index_of_string v vars in
+            dict_binder cx level ck span > bind (@ dt ->
+                let nm = concat "§dict_" (concat (short ck) (concat "_" v)) in
+                let cx2 = Check:ctx_bind cx nm (rst dt) Qty:QMany in
+                let info = mk_bi nm Qty:QMany (fst dt) ElabState:Binder:Instance in
+                add_dict_binders rest vars cx2 (append_one_local info infos) span ;
+            ) ;
+;
+
+let build_method_map : List Ast:Binding -> List Defs:MethodInfo -> String -> Span -> E (HashMap String Ast:Binding)
+    = @ bindings, minfos, clazz, span ->
+        build_method_map_add bindings minfos HashMap:empty clazz > bind (@ m ->
+            build_method_map_check minfos m clazz span ;
+        ) ;
+;
+
+let build_method_map_add : List Ast:Binding -> List Defs:MethodInfo -> HashMap String Ast:Binding -> String -> E (HashMap String Ast:Binding)
+    = @ ? [], minfos, m, clazz -> pure m
+        ? List:Cons (b * rest), minfos, m, clazz ->
+            let n = binding_name b in
+            cond (ElabState:any_list (@ mi -> eq (method_name mi) n ;) minfos)
+                (cond (HashMap:member n m)
+                    (ElabState:eerr (binding_span b) (concat "method `" (concat n "` is defined twice in this instance")))
+                    (build_method_map_add rest minfos (HashMap:insert n b m) clazz))
+                (ElabState:eerr (binding_span b) (concat "`" (concat n "` is not a method of this class"))) ;
+;
+
+let method_name : Defs:MethodInfo -> String
+    = @ ? ElabState:MethodInfo:MethodInfo (n * _ * _ * _) -> n ;
+;
+let method_field : Defs:MethodInfo -> Term
+    = @ ? ElabState:MethodInfo:MethodInfo (_ * _ * f * _) -> f ;
+;
+let method_own : Defs:MethodInfo -> Int
+    = @ ? ElabState:MethodInfo:MethodInfo (_ * _ * _ * o) -> o ;
+;
+
+let build_method_map_check : List Defs:MethodInfo -> HashMap String Ast:Binding -> String -> Span -> E Unit
+    = @ ? [], m, clazz, span -> pure unit
+        ? List:Cons (mi * rest), m, clazz, span ->
+            cond (HashMap:member (method_name mi) m)
+                (build_method_map_check rest m clazz span)
+                (ElabState:eerr span (concat "missing method `" (concat (method_name mi) "`"))) ;
+;
+
+let InstCtx : Type
+    = InstCtx
+& InstCtx : (String * String * Int * CheckCtx * Env Value * List Value * List String * List Level * Span * HashMap String Ast:Binding * List Defs:MethodInfo) -> InstCtx
+;
+
+let ic_class : InstCtx -> String = @ ? InstCtx:InstCtx (c * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> c ;
+;
+let ic_key : InstCtx -> String = @ ? InstCtx:InstCtx (_ * k * _ * _ * _ * _ * _ * _ * _ * _ * _) -> k ;
+;
+let ic_ndicts : InstCtx -> Int = @ ? InstCtx:InstCtx (_ * _ * n * _ * _ * _ * _ * _ * _ * _ * _) -> n ;
+;
+let ic_cx : InstCtx -> CheckCtx = @ ? InstCtx:InstCtx (_ * _ * _ * c * _ * _ * _ * _ * _ * _ * _) -> c ;
+;
+let ic_env : InstCtx -> Env Value = @ ? InstCtx:InstCtx (_ * _ * _ * _ * e * _ * _ * _ * _ * _ * _) -> e ;
+;
+let ic_arg_vals : InstCtx -> List Value = @ ? InstCtx:InstCtx (_ * _ * _ * _ * _ * a * _ * _ * _ * _ * _) -> a ;
+;
+let ic_vars : InstCtx -> List String = @ ? InstCtx:InstCtx (_ * _ * _ * _ * _ * _ * v * _ * _ * _ * _) -> v ;
+;
+let ic_lv : InstCtx -> List Level = @ ? InstCtx:InstCtx (_ * _ * _ * _ * _ * _ * _ * l * _ * _ * _) -> l ;
+;
+let ic_span : InstCtx -> Span = @ ? InstCtx:InstCtx (_ * _ * _ * _ * _ * _ * _ * _ * s * _ * _) -> s ;
+;
+let ic_bmap : InstCtx -> HashMap String Ast:Binding = @ ? InstCtx:InstCtx (_ * _ * _ * _ * _ * _ * _ * _ * _ * m * _) -> m ;
+;
+let ic_methods : InstCtx -> List Defs:MethodInfo = @ ? InstCtx:InstCtx (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * m) -> m ;
+;
+
+# ---- instance method elaboration ----
+
+let env_with_args : Env Value -> List Value -> Env Value
+    = @ env, vals -> foldl (@ acc, av -> Values:env_push acc av ;) env vals ;
+;
+
+let run_method_passes : InstCtx -> Int -> Int -> List Value -> List (Maybe Term) -> E (List Value * List (Maybe Term))
+    = @ ctx, pass, j, kinds, fields ->
+        cond (gr pass 1)
+            (pure (kinds * fields))
+            (let methods = ic_methods ctx in
+             cond (gre j (len methods))
+                (run_method_passes ctx (add pass 1) 0 kinds fields)
+                (run_method_passes_step ctx pass j kinds fields methods)) ;
+;
+
+let run_method_passes_step : InstCtx -> Int -> Int -> List Value -> List (Maybe Term) -> List Defs:MethodInfo -> E (List Value * List (Maybe Term))
+    = @ ctx, pass, j, kinds, fields, methods ->
+        let m = list_nth j methods (ElabState:MethodInfo:MethodInfo ("" * "" * Terms:var 0 * 0)) in
+        let bm = HashMap:get (method_name m) (ic_bmap ctx) in
+        let mb = maybe_val (Ast:Binding:Binding ("" * dummy_span * [] * Ast:Expr:THole * Maybe:Nil * [] * Maybe:Nil)) bm in
+        let is_ext = maybe_is_nil (binding_value mb) in
+        cond (maybe_is_nil bm)
+            (ElabState:eerr (ic_span ctx) (concat "missing method `" (concat (method_name m) "`")))
+            (cond (eq is_ext (eq pass 0))
+                (run_one_method ctx j m mb kinds fields > bind (@ rf ->
+                    run_method_passes ctx pass (add j 1) (fst rf) (rst rf) ;))
+                (run_method_passes ctx pass (add j 1) kinds fields)) ;
+;
+
+let either_is_right : [a : Type] -> [b : Type] -> Either a b -> Bool
+    = @ ? Either:Right _ -> Bool:True
+        ? Either:Left _ -> Bool:False ;
+;
+
+let run_one_method : InstCtx -> Int -> Defs:MethodInfo -> Ast:Binding -> List Value -> List (Maybe Term) -> E (List Value * List (Maybe Term))
+    = @ ctx, j, m, mb, kinds, fields ->
+        let cx = ic_cx ctx in
+        let env = ic_env ctx in
+        let vars = ic_vars ctx in
+        let expected = eval_in_env env (method_field m) in
+        let own_cs = filter Ast:Constraint:Constraint (@ c -> cond (list_contains_str (constraint_var c) vars) Bool:False Bool:True ;) (binding_constraints mb) in
+        Defs:elab_binders_from cx own_cs kinds [] > bind (@ rb ->
+            let cxm = fst rb in
+            let oinfos = fst (rst rb) in
+            let kinds2 = rst (rst rb) in
+            Expr:infer_sort cxm (binding_typ mb) > bind (@ sig ->
+                let sig_inner = fst sig in
+                let impl_ty_t = Defs:pi_chain oinfos sig_inner in
+                eval_in_cx cx impl_ty_t > bind (@ impl_ty_v ->
+                    ElabState:e_catch (Unify:unify (Check:ctx_depth cx) expected impl_ty_v) > bind (@ ur ->
+                        run_one_method_after ctx j m mb cx kinds2 fields expected impl_ty_v cxm oinfos sig_inner impl_ty_t ur ;
+                    ) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let run_one_method_after : InstCtx -> Int -> Defs:MethodInfo -> Ast:Binding -> CheckCtx -> List Value -> List (Maybe Term) -> Value -> Value -> CheckCtx -> List Defs:BinderInfo -> Term -> Term -> Either ElabState:ElabError Unit -> E (List Value * List (Maybe Term))
+    = @ ctx, j, m, mb, cx, kinds2, fields, expected, impl_ty_v, cxm, oinfos, sig_inner, impl_ty_t, ur ->
+        cond (either_is_right ur)
+            (method_field_term ctx m mb cxm oinfos sig_inner impl_ty_t > bind (@ field ->
+                pure (kinds2 * ElabState:list_set j (Maybe:Val field) fields) ;
+            ))
+            (show_in cx expected > bind (@ se ->
+                show_in cx impl_ty_v > bind (@ sa ->
+                    let msg = concat "method `" (concat (method_name m) (concat "` has type `" (concat sa (concat "`, but class `" (concat (ic_class ctx) "` requires it to have the class's type"))))) in
+                    ElabState:eerr (binding_span mb) msg ;
+                ) ;
+            )) ;
+;
+
+let method_field_term : InstCtx -> Defs:MethodInfo -> Ast:Binding -> CheckCtx -> List Defs:BinderInfo -> Term -> Term -> E Term
+    = @ ctx, m, mb, cxm, oinfos, sig_inner, impl_ty_t ->
+        let value = binding_value mb in
+        cond (maybe_is_nil value)
+            (cond (or (neq (len (ic_vars ctx)) 0) (neq (ic_ndicts ctx) 0))
+                (ElabState:eerr (binding_span mb) "an extern method (`= _`) of an instance with type variables is not supported: an axiom cannot depend on the instance's context")
+                (extern_method_axiom ctx m mb impl_ty_t))
+            (method_field_defined cxm oinfos sig_inner (maybe_val (Ast:Expr:Hole) value)) ;
+;
+
+let method_field_defined : CheckCtx -> List Defs:BinderInfo -> Term -> Ast:Expr -> E Term
+    = @ cxm, oinfos, sig_inner, body_expr ->
+        eval_in_cx cxm sig_inner > bind (@ sv ->
+            Expr:check cxm body_expr sv > bind (@ bt ->
+                Expr:eta_expand cxm bt sv > bind (@ bt2 ->
+                    pure (Defs:lam_chain oinfos bt2) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let extern_method_axiom : InstCtx -> Defs:MethodInfo -> Ast:Binding -> Term -> E Term
+    = @ ctx, m, mb, impl_ty_t ->
+        let akey = concat (ic_key ctx) (concat ":" (method_name m)) in
+        ElabState:e_get > bind (@ e ->
+            let saved_cs = Conv:k_constraints (elab_k e) in
+            ElabState:e_put (with_mono_levels Bool:True e) > bind (@ ignored ->
+                ElabState:e_catch (Defs:finish_def akey impl_ty_t Maybe:Nil [] Bool:False (binding_span mb)) > bind (@ r ->
+                    ElabState:e_get > bind (@ e2 ->
+                        let k2 = kernel_with_constraints saved_cs (elab_k e2) in
+                        let e3 = with_mono_levels Bool:False (with_k k2 e2) in
+                        ElabState:e_put e3 > bind (@ ignored2 ->
+                            extern_method_result akey mb r ;
+                        ) ;
+                    ) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let extern_method_result : String -> Ast:Binding -> Either ElabState:ElabError Unit -> E Term
+    = @ akey, mb, r ->
+        cond (either_is_right r)
+            (kernel_global akey > bind (@ gd ->
+                cond (maybe_is_nil gd)
+                    (ElabState:eerr (binding_span mb) "the extern method axiom was not registered")
+                    (cond (neq (def_nlevels (maybe_val (GlobalDef:GlobalDef (0 * Terms:type_int * Maybe:Nil * 0 * Bool:False * Bool:False)) gd)) 0)
+                        (ElabState:eerr (binding_span mb) "an extern method must be level-monomorphic")
+                        (pure (Terms:global akey []))) ;
+            ))
+            (ElabState:e_fail (either_left_error r)) ;
+;
+
+let either_left_error : [a : Type] -> [b : Type] -> Either ElabState:ElabError b -> ElabState:ElabError
+    = @ ? Either:Left er -> er
+        ? Either:Right _ -> ElabState:elab_error "unexpected success" ;
+;
+
+# ---- instance body ----
+
+let data_nlevels_decl : DataDecl -> Int
+    = @ ? DataDecl:DataDecl (_ * n * _ * _ * _ * _) -> n ;
+;
+
+let add_super_goals : List Defs:SuperInfo -> CheckCtx -> List Value -> Span -> List Term -> E (List Term)
+    = @ ? [], cx, arg_vals, span, acc -> pure acc
+        ? List:Cons (si * rest), cx, arg_vals, span, acc ->
+            super_goal_one si cx arg_vals > bind (@ mt ->
+                add_super_goals rest cx arg_vals span (append_one_local mt acc) ;
+            ) ;
+;
+
+let super_goal_one : Defs:SuperInfo -> CheckCtx -> List Value -> E Term
+    = @ si, cx, arg_vals ->
+        let sclass = super_class si in
+        kernel_data sclass > bind (@ dm ->
+            cond (maybe_is_nil dm)
+                (ElabState:e_fail_msg "the superclass record is missing")
+                (super_goal_with_decl sclass dm cx arg_vals) ;
+        ) ;
+;
+
+let super_goal_with_decl : Name -> Maybe DataDecl -> CheckCtx -> List Value -> E Term
+    = @ sclass, dm, cx, arg_vals ->
+        fresh_levels (data_nlevels_decl (maybe_val (DataDecl:DataDecl ("" * 0 * Terms:type_int * [] * [] * Levels:zero)) dm)) > bind (@ lvs ->
+            ElabState:fresh_meta cx > bind (@ mtv ->
+                let mt = fst mtv in
+                let mv = rst mtv in
+                let goal_ty = Value:VData (sclass * lvs * arg_vals) in
+                new_goal cx mv goal_ty > bind (@ ignored ->
+                    pure mt ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let super_class : Defs:SuperInfo -> Name
+    = @ ? ElabState:SuperInfo:SuperInfo (c * _ * _) -> c ;
+;
+
+let finish_instance_no_postponed : List Defs:SuperInfo -> String -> Span -> E Unit
+    = @ supers, clazz, span ->
+        ElabState:e_catch (Defs:no_postponed span) > bind (@ r ->
+            pure r > bind (@ ? Either:Right _ -> pure unit
+                ? Either:Left er ->
+                    cond (and (neq (len supers) 0) (Str:starts_with "no instance of" (ElabState:error_msg er)))
+                        (ElabState:e_fail (ElabState:err_help er (concat "`" (concat clazz "` has superclasses: an instance of this type is needed for each of them"))))
+                        (ElabState:e_fail er) ;
+            ) ;
+        ) ;
+;
+
+let maybe_class_info : Maybe ElabState:ClassInfo -> ElabState:ClassInfo
+    = @ ? Maybe:Nil -> ElabState:ClassInfo:ClassInfo ("" * 0 * [] * [])
+        ? Maybe:Val x -> x ;
+;
+let class_nparams : ElabState:ClassInfo -> Int = @ ? ElabState:ClassInfo:ClassInfo (_ * n * _ * _) -> n ;
+;
+let class_methods : ElabState:ClassInfo -> List Defs:MethodInfo = @ ? ElabState:ClassInfo:ClassInfo (_ * _ * m * _) -> m ;
+;
+let class_supers : ElabState:ClassInfo -> List Defs:SuperInfo = @ ? ElabState:ClassInfo:ClassInfo (_ * _ * _ * s) -> s ;
+;
+
+let elab_instance_inner : String -> List Ast:Expr -> List Ast:Binding -> Span -> E Unit
+    = @ clazz, args, bindings, span ->
+        ElabState:e_get > bind (@ e0 ->
+            let entry = ElabState:lookup e0 clazz in
+            cond (maybe_is_nil entry)
+                (ElabState:eerr span (concat "unknown class `" (concat clazz "`")))
+                (cond (is_class_entry (maybe_val (ElabState:GEntry:GClass "") entry))
+                    (instance_resolve_class e0 clazz (maybe_val (ElabState:GEntry:GClass "") entry) args bindings span)
+                    (ElabState:eerr span (concat "unknown class `" (concat clazz "`")))) ;
+        ) ;
+;
+
+let instance_resolve_class : ElabState:Elab -> String -> ElabState:GEntry -> List Ast:Expr -> List Ast:Binding -> Span -> E Unit
+    = @ e0, clazz, ge, args, bindings, span ->
+        let ckey = class_entry_name ge in
+        let cinfo = HashMap:get ckey (elab_classes e0) in
+        cond (maybe_is_nil cinfo)
+            (ElabState:eerr span (concat "`" (concat clazz "` is not a class")))
+            (instance_check_args e0 clazz ckey (maybe_class_info cinfo) args bindings span) ;
+;
+
+let instance_check_args : ElabState:Elab -> String -> Name -> ElabState:ClassInfo -> List Ast:Expr -> List Ast:Binding -> Span -> E Unit
+    = @ e0, clazz, ckey, info, args, bindings, span ->
+        let nparams = class_nparams info in
+        let methods = class_methods info in
+        let supers = class_supers info in
+        cond (neq (len args) nparams)
+            (ElabState:eerr span (instance_arity_msg clazz nparams (len args)))
+            (instance_check_name e0 clazz ckey info methods supers args bindings span) ;
+;
+
+let instance_arity_msg : String -> Int -> Int -> String
+    = @ clazz, nparams, nargs ->
+        concat "class `" (concat clazz (concat "` takes " (concat (show nparams) (concat " type argument(s), the instance gives " (show nargs))))) ;
+;
+
+let instance_check_name : ElabState:Elab -> String -> Name -> ElabState:ClassInfo -> List ElabState:MethodInfo -> List ElabState:SuperInfo -> List Ast:Expr -> List Ast:Binding -> Span -> E Unit
+    = @ e0, clazz, ckey, info, methods, supers, args, bindings, span ->
+        let inst_key = instance_key ckey args in
+        globals_member inst_key > bind (@ exists ->
+            cond exists
+                (ElabState:eerr span (concat "this instance of `" (concat clazz "` is already declared")))
+                (check_aliases e0 args span > bind (@ ignored ->
+                    let vars = filter_instance_vars e0 (collect_free_names args) in
+                    bind_instance_vars vars (Check:ctx_new []) [] [] > bind (@ rv ->
+                        let cx = fst rv in
+                        let infos = fst (rst rv) in
+                        let kinds = rst (rst rv) in
+                        instance_after_vars clazz ckey args bindings methods supers span inst_key vars cx infos kinds ;
+                    ) ;
+                )) ;
+        ) ;
+;
+
+let instance_after_vars : String -> Name -> List Ast:Expr -> List Ast:Binding -> List ElabState:MethodInfo -> List ElabState:SuperInfo -> Span -> String -> List String -> CheckCtx -> List Defs:BinderInfo -> List Value -> E Unit
+    = @ clazz, ckey, args, bindings, methods, supers, span, inst_key, vars, cx, infos, kinds ->
+        kernel_data ckey > bind (@ dm ->
+            cond (maybe_is_nil dm)
+                (ElabState:e_fail_msg "the class record is missing")
+                (instance_with_decl clazz ckey args bindings methods supers span inst_key vars cx infos kinds dm) ;
+        ) ;
+;
+
+let instance_with_decl : String -> Name -> List Ast:Expr -> List Ast:Binding -> List ElabState:MethodInfo -> List ElabState:SuperInfo -> Span -> String -> List String -> CheckCtx -> List Defs:BinderInfo -> List Value -> Maybe DataDecl -> E Unit
+    = @ clazz, ckey, args, bindings, methods, supers, span, inst_key, vars, cx, infos, kinds, dm ->
+        let d = maybe_val (DataDecl:DataDecl ("" * 0 * Terms:type_int * [] * [] * Levels:zero)) dm in
+        fresh_levels (data_nlevels_decl d) > bind (@ lv ->
+            eval_in_env (Values:env_new lv) (Data:data_sig d) > bind (@ sigv0 ->
+                infer_instance_args args cx sigv0 [] [] span > bind (@ ri ->
+                    let arg_terms = fst ri in
+                    let arg_vals = rst ri in
+                    collect_ctx_constraints bindings vars span > bind (@ ctx_cons ->
+                        add_dict_binders ctx_cons vars cx infos span > bind (@ rd ->
+                            let cx2 = fst rd in
+                            let infos2 = rst rd in
+                            instance_after_binders clazz ckey args bindings methods supers span inst_key vars arg_terms arg_vals ctx_cons cx2 infos2 lv kinds ;
+                        ) ;
+                    ) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let instance_after_binders : String -> Name -> List Ast:Expr -> List Ast:Binding -> List ElabState:MethodInfo -> List ElabState:SuperInfo -> Span -> String -> List String -> List Term -> List Value -> List (String * Name) -> CheckCtx -> List Defs:BinderInfo -> List Level -> List Value -> E Unit
+    = @ clazz, ckey, args, bindings, methods, supers, span, inst_key, vars, arg_terms, arg_vals, ctx_cons, cx2, infos2, lv, kinds ->
+        let ndicts = len ctx_cons in
+        ElabState:e_get > bind (@ e_cur ->
+            let fc = arity_of e_cur in
+            let arg_terms_in = map (@ t -> TermUtil:shift t ndicts 0 fc ;) arg_terms in
+            let key_name : Name = inst_key in
+            let ci = ElabState:CurInst:CurInst (ckey * key_name * arg_vals * len infos2) in
+            ElabState:e_put (with_cur_inst (Maybe:Val ci) e_cur) > bind (@ ignored ->
+                let class_t0 = Terms:app_all (Term:TData (ckey * lv)) arg_terms_in in
+                let sig0 = Defs:pi_chain infos2 class_t0 in
+                let gd = GlobalDef:GlobalDef (0 * sig0 * Maybe:Nil * len infos2 * Bool:True * Bool:True) in
+                kernel_insert_global key_name gd > bind (@ ignored2 ->
+                    build_method_map bindings methods clazz span > bind (@ bmap ->
+                        let env = env_with_args (Values:env_new lv) arg_vals in
+                        let ictx = InstCtx:InstCtx (clazz * inst_key * ndicts * cx2 * env * arg_vals * vars * lv * span * bmap * methods) in
+                        let fields0 = map (@ ignored_param -> Maybe:Nil ;) (range 0 (len methods)) in
+                        run_method_passes ictx 0 0 kinds fields0 > bind (@ rmp ->
+                            let kinds_f = fst rmp in
+                            let fields = rst rmp in
+                            let saved_span = elab_cur_span e_cur in
+                            instance_finish clazz ckey methods supers span inst_key key_name cx2 infos2 arg_terms_in arg_vals fields kinds_f saved_span lv ;
+                        ) ;
+                    ) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let instance_finish : String -> Name -> List ElabState:MethodInfo -> List ElabState:SuperInfo -> Span -> String -> Name -> CheckCtx -> List Defs:BinderInfo -> List Term -> List Value -> List (Maybe Term) -> List Value -> Maybe Span -> List Level -> E Unit
+    = @ clazz, ckey, methods, supers, span, inst_key, key_name, cx2, infos2, arg_terms_in, arg_vals, fields, kinds_f, saved_span, lv ->
+        ElabState:e_get > bind (@ e_pre ->
+            ElabState:e_put (with_cur_span (Maybe:Val span) e_pre) > bind (@ ignored ->
+                add_super_goals supers cx2 arg_vals span [] > bind (@ super_terms ->
+                    ElabState:e_get > bind (@ e_mid ->
+                        ElabState:e_put (with_cur_span saved_span e_mid) > bind (@ ignored2 ->
+                            let class_t = Terms:app_all (Term:TData (ckey * lv)) arg_terms_in in
+                            instance_finish_dict clazz ckey methods supers span inst_key key_name cx2 infos2 arg_terms_in arg_vals fields kinds_f class_t super_terms lv ;
+                        ) ;
+                    ) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let instance_finish_dict : String -> Name -> List ElabState:MethodInfo -> List ElabState:SuperInfo -> Span -> String -> Name -> CheckCtx -> List Defs:BinderInfo -> List Term -> List Value -> List (Maybe Term) -> List Value -> Term -> List Term -> List Level -> E Unit
+    = @ clazz, ckey, methods, supers, span, inst_key, key_name, cx2, infos2, arg_terms_in, arg_vals, fields, kinds_f, class_t, super_terms, lv ->
+        let fields_terms = map maybe_term fields in
+        let con_args = append arg_terms_in (append fields_terms super_terms) in
+        let dict = Terms:app_all (Term:TCon (ckey * 0 * lv)) con_args in
+        Defs:default_kinds kinds_f > bind (@ ignored ->
+            finish_instance_no_postponed supers clazz span > bind (@ ignored2 ->
+                let sig = Defs:pi_chain infos2 class_t in
+                let body = Defs:lam_chain infos2 dict in
+                ElabState:e_get > bind (@ e_end ->
+                    ElabState:e_put (with_cur_inst Maybe:Nil e_end) > bind (@ ignored3 ->
+                        Defs:finish_def inst_key sig (Maybe:Val body) [] Bool:True span > bind (@ ignored4 ->
+                            ElabState:e_get > bind (@ e_fin ->
+                                let old = HashMap:get_or [] ckey (elab_instances e_fin) in
+                                let insts = HashMap:insert ckey (append old [key_name]) (elab_instances e_fin) in
+                                ElabState:e_put (with_instances insts e_fin) ;
+                            ) ;
+                        ) ;
+                    ) ;
+                ) ;
+            ) ;
+        ) ;
+;
+# ---- goals ----
+
+let new_goal : CheckCtx -> Value -> Value -> E Unit
+    = @ cx, meta, ty ->
+        cond (is_meta_value meta)
+            (ElabState:e_get > bind (@ e ->
+                let g = ElabState:Goal:Goal (meta_value_id meta * ty * cx * elab_cur_span e * Bool:False) in
+                ElabState:e_put (with_goals (append_one_local g (elab_goals e)) e) ;
+            ))
+            (pure unit) ;
+;
+
+let is_meta_value : Value -> Bool
+    = @ ? Value:VNeutral (Head:HMeta _ * _) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let meta_value_id : Value -> Int
+    = @ ? Value:VNeutral (Head:HMeta id * _) -> id
+        ? _ -> -1 ;
+;
+
+let goal_meta_value : Int -> Int -> Value
+    = @ id, depth ->
+        let spine = map (@ l -> Elim:ElApp (Values:var l) ;) (range 0 depth) in
+        Value:VNeutral (Head:HMeta id * spine) ;
+;
+
+let goal_meta : ElabState:Goal -> Int = @ ? ElabState:Goal:Goal (m * _ * _ * _ * _) -> m ;
+;
+let goal_ty : ElabState:Goal -> Value = @ ? ElabState:Goal:Goal (_ * t * _ * _ * _) -> t ;
+;
+let goal_cx : ElabState:Goal -> CheckCtx = @ ? ElabState:Goal:Goal (_ * _ * c * _ * _) -> c ;
+;
+let goal_span : ElabState:Goal -> Maybe Span = @ ? ElabState:Goal:Goal (_ * _ * _ * s * _) -> s ;
+;
+let goal_solved : ElabState:Goal -> Bool = @ ? ElabState:Goal:Goal (_ * _ * _ * _ * s) -> s ;
+;
+
+let goal_at : Int -> E (Maybe ElabState:Goal)
+    = @ i -> ElabState:e_get > map (@ e -> ElabState:list_at i (elab_goals e) ;) ;
+;
+
+let class_of_state : Value -> E (Maybe (Name * List Value))
+    = @ ty ->
+        Expr:whnf ty > bind (@ t ->
+            ElabState:e_get > bind (@ e ->
+                pure (match_class_value_m t (elab_classes e)) ;
+            ) ;
+        ) ;
+;
+
+let match_class_value_m : Value -> HashMap Name ElabState:ClassInfo -> Maybe (Name * List Value)
+    = @ ? Value:VData (n * _ * args), cs ->
+            cond (HashMap:member n cs) (Maybe:Val (n * args)) Maybe:Nil
+        ? _, _ -> Maybe:Nil ;
+;
+
+let unify_all_ok : Int -> List Value -> List Value -> E Bool
+    = @ ? _, [], [] -> pure Bool:True
+        ? _, List:Cons (_ * _), [] -> pure Bool:False
+        ? _, [], List:Cons (_ * _) -> pure Bool:False
+        ? d, List:Cons (x * xs), List:Cons (y * ys) ->
+            ElabState:e_catch (Unify:unify d x y) > bind (@ r ->
+                cond (either_is_right r) (unify_all_ok d xs ys) (pure Bool:False) ;
+            ) ;
+;
+
+let super_selector : Defs:SuperInfo -> Name
+    = @ ? ElabState:SuperInfo:SuperInfo (_ * sel * _) -> sel ;
+;
+
+let super_path : ElabState:Elab -> Name -> Name -> Maybe (List Name)
+    = @ e, from, to ->
+        let ci = HashMap:get from (elab_classes e) in
+        cond (maybe_is_nil ci)
+            Maybe:Nil
+            (super_path_list (class_supers (maybe_class_info ci)) from to e) ;
+;
+
+let super_path_list : List Defs:SuperInfo -> Name -> Name -> ElabState:Elab -> Maybe (List Name)
+    = @ ? [], from, to, e -> Maybe:Nil
+        ? List:Cons (s * rest), from, to, e ->
+            let sc = super_class s in
+            cond (eq sc to)
+                (Maybe:Val [super_selector s])
+                (super_path_rest (super_path e sc to) s rest from to e) ;
+;
+
+let super_path_rest : Maybe (List Name) -> Defs:SuperInfo -> List Defs:SuperInfo -> Name -> Name -> ElabState:Elab -> Maybe (List Name)
+    = @ ? Maybe:Val p, s, rest, from, to, e -> Maybe:Val (List:Cons (super_selector s * p))
+        ? Maybe:Nil, s, rest, from, to, e -> super_path_list rest from to e ;
+;
+
+let project_supers : List Name -> List Value -> Value -> E Value
+    = @ ? [], args, d -> pure d
+        ? List:Cons (sel * rest), args, d ->
+            kernel_global sel > bind (@ gm ->
+                cond (maybe_is_nil gm)
+                    (ElabState:e_fail_msg "internal: a superclass selector is not defined")
+                    (let nl = def_nlevels (maybe_val (GlobalDef:GlobalDef (0 * Terms:type_int * Maybe:Nil * 0 * Bool:False * Bool:False)) gm) in
+                     fresh_levels nl > bind (@ lvs ->
+                         let head = Term:TGlobal (sel * lvs) in
+                         eval_in_env (Values:env_new lvs) head > bind (@ f0 ->
+                             apply_args f0 args > bind (@ f ->
+                                 apply_val f d > bind (@ next ->
+                                     project_supers rest args next ;
+                                 ) ;
+                             ) ;
+                         ) ;
+                     )) ;
+            ) ;
+;
+
+let apply_args : Value -> List Value -> E Value
+    = @ ? f, [] -> pure f
+        ? f, List:Cons (a * rest) -> apply_val f a > bind (@ f2 -> apply_args f2 rest ;) ;
+;
+
+let instance_specificity : ElabState:Elab -> Name -> Int
+    = @ e, ikey ->
+        let def = Names:get ikey (Kern:ctx_globals (Conv:k_ctx (elab_k e))) in
+        cond (maybe_is_nil def)
+            0
+            (let d = maybe_val (GlobalDef:GlobalDef (0 * Terms:type_int * Maybe:Nil * 0 * Bool:False * Bool:False)) def in
+             specificity_spine (strip_pis (def_ty d))) ;
+;
+
+let def_ty : GlobalDef -> Term
+    = @ ? GlobalDef:GlobalDef (_ * t * _ * _ * _ * _) -> t ;
+;
+
+let strip_pis : Term -> Term
+    = @ ? Term:TPi (_ * _ * _ * b) -> strip_pis b
+        ? t -> t ;
+;
+
+let specificity_spine : Term -> Int
+    = @ ? Term:TApp (f * a) -> add (specificity_nodes a) (specificity_spine f)
+        ? _ -> 0 ;
+;
+
+let specificity_nodes : Term -> Int
+    = @ ? Term:TVar _ -> 0
+        ? Term:TApp (a * b) -> add (specificity_nodes a) (specificity_nodes b)
+        ? _ -> 1 ;
+;
+
+let insert_instance : ElabState:Elab -> Name -> List Name -> List Name
+    = @ ? e, x, [] -> [x]
+        ? e, x, List:Cons (y * ys) ->
+            cond (gr (instance_specificity e x) (instance_specificity e y))
+                (List:Cons (x * List:Cons (y * ys)))
+                (List:Cons (y * insert_instance e x ys)) ;
+;
+
+let sort_instances : ElabState:Elab -> List Name -> List Name
+    = @ e, xs -> foldl (@ acc, x -> insert_instance e x acc ;) [] xs ;
+;
+
+let show_goal : CheckCtx -> Name -> List Value -> E String
+    = @ cx, cname, args ->
+        ElabState:e_get > bind (@ e ->
+            show_goal_args cx args (elab_module e) (short cname) ;
+        ) ;
+;
+
+let show_goal_args : CheckCtx -> List Value -> String -> String -> E String
+    = @ ? cx, [], modname, acc -> pure acc
+        ? cx, List:Cons (a * rest), modname, acc ->
+            show_in cx a > bind (@ t ->
+                let t2 = cond (Str:is_empty modname) t (Str:replace (concat modname ":") "" t) in
+                let piece = cond (and (Str:contains " " t2) (not (Str:starts_with "(" t2)))
+                    (concat "(" (concat t2 ")")) t2 in
+                show_goal_args cx rest modname (concat acc (concat " " piece)) ;
+            ) ;
+;
+
+let ctx_type_at : CheckCtx -> Int -> Maybe Value
+    = @ cx, pos -> ElabState:list_at pos (Check:ctx_types cx) ;
+;
+
+let ctx_name_at : CheckCtx -> Int -> Maybe String
+    = @ cx, pos -> ElabState:list_at pos (Check:ctx_names cx) ;
+;
+
+let is_vdata : Value -> Bool
+    = @ ? Value:VData _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+let vdata_name : Value -> Name
+    = @ ? Value:VData (n * _ * _) -> n
+        ? _ -> "" ;
+;
+let vdata_args : Value -> List Value
+    = @ ? Value:VData (_ * _ * a) -> a
+        ? _ -> [] ;
+;
+
+let try_scope : ElabState:Goal -> Name -> List Value -> Value -> E Bool
+    = @ g, cname, gargs, meta_val ->
+        try_scope_pos g cname gargs meta_val (sub (Check:ctx_depth (goal_cx g)) 1) ;
+;
+
+let try_scope_pos : ElabState:Goal -> Name -> List Value -> Value -> Int -> E Bool
+    = @ g, cname, gargs, meta_val, pos ->
+        cond (ls pos 0)
+            (pure Bool:False)
+            (cond (maybe_is_nil (ctx_type_at (goal_cx g) pos))
+                (try_scope_pos g cname gargs meta_val (pred pos))
+                (try_scope_with_type g cname gargs meta_val pos
+                    (maybe_val (Value:VType Levels:zero) (ctx_type_at (goal_cx g) pos)))) ;
+;
+
+let try_scope_with_type : ElabState:Goal -> Name -> List Value -> Value -> Int -> Value -> E Bool
+    = @ g, cname, gargs, meta_val, pos, t0 ->
+        let d = Check:ctx_depth (goal_cx g) in
+        Expr:whnf t0 > bind (@ t ->
+            cond (is_vdata t)
+                (try_scope_vdata g cname gargs meta_val pos d (vdata_name t) (vdata_args t))
+                (try_scope_pos g cname gargs meta_val (pred pos)) ;
+        ) ;
+;
+
+let try_scope_vdata : ElabState:Goal -> Name -> List Value -> Value -> Int -> Int -> Name -> List Value -> E Bool
+    = @ g, cname, gargs, meta_val, pos, d, n2, a2 ->
+        cond (neq n2 cname)
+            (try_scope_super g cname gargs meta_val pos d n2 a2)
+            (try_scope_direct g cname gargs meta_val pos d a2) ;
+;
+
+let try_scope_super : ElabState:Goal -> Name -> List Value -> Value -> Int -> Int -> Name -> List Value -> E Bool
+    = @ g, cname, gargs, meta_val, pos, d, n2, a2 ->
+        ElabState:e_get > bind (@ e ->
+            let path = super_path e n2 cname in
+            cond (maybe_is_nil path)
+                (try_scope_pos g cname gargs meta_val (pred pos))
+                (ElabState:mark > bind (@ mark ->
+                    unify_all_ok d gargs a2 > bind (@ ok ->
+                        cond ok
+                            (try_scope_super_found g cname gargs meta_val pos d mark (maybe_val [] path) a2)
+                            (ElabState:rollback ElabState:mark > bind (@ ignored ->
+                                try_scope_pos g cname gargs meta_val (pred pos) ;
+                            )) ;
+                    ) ;
+                )) ;
+        ) ;
+;
+
+let try_scope_super_found : ElabState:Goal -> Name -> List Value -> Value -> Int -> Int -> (Int * Int * Int) -> List Name -> List Value -> E Bool
+    = @ g, cname, gargs, meta_val, pos, d, mark, path, a2 ->
+        project_supers path a2 (Values:var pos) > bind (@ v ->
+            Unify:unify d meta_val v > bind (@ ignored ->
+                pure Bool:True ;
+            ) ;
+        ) ;
+;
+
+let try_scope_direct : ElabState:Goal -> Name -> List Value -> Value -> Int -> Int -> List Value -> E Bool
+    = @ g, cname, gargs, meta_val, pos, d, a2 ->
+        ElabState:mark > bind (@ mark ->
+            unify_all_ok d gargs a2 > bind (@ ok ->
+                cond ok
+                    (Unify:unify d meta_val (Values:var pos) > bind (@ ignored ->
+                        pure Bool:True ;
+                    ))
+                    (ElabState:rollback ElabState:mark > bind (@ ignored ->
+                        try_scope_pos g cname gargs meta_val (pred pos) ;
+                    )) ;
+            ) ;
+        ) ;
+;
+
+let try_cur_inst : ElabState:Goal -> Name -> List Value -> Value -> E Bool
+    = @ g, cname, gargs, meta_val ->
+        ElabState:e_get > bind (@ e ->
+            let ci = elab_cur_inst e in
+            cond (maybe_is_nil ci)
+                (pure Bool:False)
+                (let c = maybe_val (ElabState:CurInst:CurInst ("" * "" * [] * 0)) ci in
+                 cond (eq (cur_inst_class c) cname)
+                    (try_cur_inst_do g c gargs meta_val)
+                    (pure Bool:False)) ;
+        ) ;
+;
+
+let cur_inst_value : ElabState:CurInst -> Value
+    = @ c ->
+        let sp = map (@ l -> Elim:ElApp (Values:var l) ;) (range 0 (cur_inst_ninst c)) in
+        Value:VNeutral (Head:HGlobal (cur_inst_key c * []) * sp) ;
+;
+
+let try_cur_inst_do : ElabState:Goal -> ElabState:CurInst -> List Value -> Value -> E Bool
+    = @ g, c, gargs, meta_val ->
+        ElabState:mark > bind (@ mark ->
+            let d = Check:ctx_depth (goal_cx g) in
+            unify_all_ok d gargs (cur_inst_args c) > bind (@ ok ->
+                cond ok
+                    (Unify:unify d meta_val (cur_inst_value c) > bind (@ ignored ->
+                        pure Bool:True ;
+                    ))
+                    (ElabState:rollback ElabState:mark > bind (@ ignored ->
+                        pure Bool:False ;
+                    )) ;
+            ) ;
+        ) ;
+;
+
+let InstResult : Type
+    = InstSolved + InstBlocked + InstNone
+& InstSolved : InstResult
+& InstBlocked : InstResult
+& InstNone : InstResult
+;
+
+let try_global_instances : ElabState:Goal -> Name -> List Value -> Value -> E InstResult
+    = @ g, cname, gargs, meta_val ->
+        ElabState:e_get > bind (@ e0 ->
+            let insts = sort_instances e0 (HashMap:get_or [] cname (elab_instances e0)) in
+            let n0 = IntMap:size (Kern:ctx_metas (Conv:k_ctx (elab_k e0))) in
+            let ngoals = len (elab_goals e0) in
+            try_inst_list g cname gargs meta_val insts n0 ngoals Bool:False ;
+        ) ;
+;
+
+let try_inst_list : ElabState:Goal -> Name -> List Value -> Value -> List Name -> Int -> Int -> Bool -> E InstResult
+    = @ ? g, cname, gargs, meta_val, [], n0, ngoals, blocked ->
+            cond blocked (pure InstResult:InstBlocked) (pure InstResult:InstNone)
+        ? g, cname, gargs, meta_val, List:Cons (ikey * rest), n0, ngoals, blocked ->
+            try_inst_one g cname gargs meta_val ikey rest n0 ngoals blocked ;
+;
+
+let either_right_val : [a : Type] -> [b : Type] -> b -> Either a b -> b
+    = @ ? d, Either:Left _ -> d
+        ? _, Either:Right x -> x ;
+;
+
+let try_inst_one : ElabState:Goal -> Name -> List Value -> Value -> Name -> List Name -> Int -> Int -> Bool -> E InstResult
+    = @ g, cname, gargs, meta_val, ikey, rest, n0, ngoals, blocked ->
+        ElabState:mark > bind (@ mark ->
+            ElabState:e_catch (try_instance g ikey cname gargs meta_val) > bind (@ r ->
+                cond (either_is_right r)
+                    (try_inst_after_attempt g cname gargs meta_val rest n0 ngoals blocked mark (either_right_val Bool:False r))
+                    (ElabState:e_fail (either_left_error r)) ;
+            ) ;
+        ) ;
+;
+
+let try_inst_after_attempt : ElabState:Goal -> Name -> List Value -> Value -> List Name -> Int -> Int -> Bool -> (Int * Int * Int) -> Bool -> E InstResult
+    = @ g, cname, gargs, meta_val, rest, n0, ngoals, blocked, mark, ok ->
+        cond (not ok)
+            (try_inst_rollback_retry g cname gargs meta_val rest n0 ngoals blocked mark)
+            (ElabState:e_get > bind (@ e ->
+                let touched = ElabState:any_list (@ m -> and (ls m n0) (neq m (goal_meta g)) ;)
+                    (drop (fst mark) (elab_trail e)) in
+                cond touched
+                    (try_inst_rollback_retry g cname gargs meta_val rest n0 ngoals Bool:True mark)
+                    (cond (and blocked (not (elab_solving_final e)))
+                        (try_inst_rollback_blocked mark ngoals)
+                        (pure InstResult:InstSolved)) ;
+            )) ;
+;
+
+let try_inst_rollback_retry : ElabState:Goal -> Name -> List Value -> Value -> List Name -> Int -> Int -> Bool -> (Int * Int * Int) -> E InstResult
+    = @ g, cname, gargs, meta_val, rest, n0, ngoals, blocked, mark ->
+        ElabState:rollback ElabState:mark > bind (@ ignored ->
+            ElabState:e_get > bind (@ e ->
+                ElabState:e_put (with_goals (take ngoals (elab_goals e)) e) > bind (@ ignored2 ->
+                    try_inst_list g cname gargs meta_val rest n0 ngoals blocked ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let try_inst_rollback_blocked : (Int * Int * Int) -> Int -> E InstResult
+    = @ mark, ngoals ->
+        ElabState:rollback ElabState:mark > bind (@ ignored ->
+            ElabState:e_get > bind (@ e ->
+                ElabState:e_put (with_goals (take ngoals (elab_goals e)) e) > bind (@ ignored2 ->
+                    pure InstResult:InstBlocked ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let try_instance : ElabState:Goal -> Name -> Name -> List Value -> Value -> E Bool
+    = @ g, ikey, cname, gargs, meta_val ->
+        kernel_global ikey > bind (@ gm ->
+            cond (maybe_is_nil gm)
+                (ElabState:e_fail_msg "internal: an instance is not in the kernel")
+                (try_instance_with_global g cname gargs meta_val ikey gm) ;
+        ) ;
+;
+
+let try_instance_with_global : ElabState:Goal -> Name -> List Value -> Value -> Name -> Maybe GlobalDef -> E Bool
+    = @ g, cname, gargs, meta_val, ikey, gm ->
+        let def = maybe_val (GlobalDef:GlobalDef (0 * Terms:type_int * Maybe:Nil * 0 * Bool:False * Bool:False)) gm in
+        fresh_levels (def_nlevels def) > bind (@ lvs ->
+            eval_in_env (Values:env_new lvs) (def_ty def) > bind (@ ty0 ->
+                let t0 = Term:TGlobal (ikey * lvs) in
+                let d = Check:ctx_depth (goal_cx g) in
+                try_instance_loop g cname gargs meta_val d ty0 t0 [] ;
+            ) ;
+        ) ;
+;
+
+let try_instance_loop : ElabState:Goal -> Name -> List Value -> Value -> Int -> Value -> Term -> List (Value * Value) -> E Bool
+    = @ g, cname, gargs, meta_val, d, ty, t, subs ->
+        Expr:whnf ty > bind (@ f ->
+            cond (is_vpi f)
+                (try_instance_pi g cname gargs meta_val d t f subs)
+                (try_instance_rigid g cname gargs meta_val d t f subs) ;
+        ) ;
+;
+
+let try_instance_pi : ElabState:Goal -> Name -> List Value -> Value -> Int -> Term -> Value -> List (Value * Value) -> E Bool
+    = @ g, cname, gargs, meta_val, d, t, f, subs ->
+        let dom = vpi_dom f in
+        let cl = vpi_cl f in
+        ElabState:fresh_meta (goal_cx g) > bind (@ mtv ->
+            let mt = fst mtv in
+            let mv = rst mtv in
+            class_of_state dom > bind (@ co ->
+                let subs2 = cond (not (maybe_is_nil co)) (append_one_local (mv * dom) subs) subs in
+                inst_cl cl mv > bind (@ ty2 ->
+                    try_instance_loop g cname gargs meta_val d ty2 (Term:TApp (t * mt)) subs2 ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let try_instance_rigid : ElabState:Goal -> Name -> List Value -> Value -> Int -> Term -> Value -> List (Value * Value) -> E Bool
+    = @ g, cname, gargs, meta_val, d, t, f, subs ->
+        cond (is_vdata f)
+            (cond (eq (vdata_name f) cname)
+                (unify_all_ok d (vdata_args f) gargs > bind (@ ok ->
+                    cond ok
+                        (try_instance_apply g d t subs meta_val)
+                        (pure Bool:False) ;
+                ))
+                (pure Bool:False))
+            (pure Bool:False) ;
+;
+
+let try_instance_apply : ElabState:Goal -> Int -> Term -> List (Value * Value) -> Value -> E Bool
+    = @ g, d, t, subs, meta_val ->
+        eval_in_cx (goal_cx g) t > bind (@ val ->
+            Unify:unify d meta_val val > bind (@ ignored ->
+                add_subs_goals g subs > bind (@ ignored2 ->
+                    pure Bool:True ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let add_subs_goals : ElabState:Goal -> List (Value * Value) -> E Unit
+    = @ ? g, [] -> pure unit
+        ? g, List:Cons ((mv * dom) * rest) ->
+            new_goal (goal_cx g) mv dom > bind (@ ignored -> add_subs_goals g rest ;) ;
+;
+
+let is_var_neutral : Value -> Bool
+    = @ ? Value:VNeutral (Head:HVar _ * []) -> Bool:True
+        ? _ -> Bool:False ;
+;
+let var_neutral_level : Value -> Int
+    = @ ? Value:VNeutral (Head:HVar l * _) -> l
+        ? _ -> 0 ;
+;
+
+let no_instance_error : ElabState:Goal -> Name -> List Value -> E Unit
+    = @ g, cname, gargs ->
+        show_goal (goal_cx g) cname gargs > bind (@ shown ->
+            let sp = maybe_val dummy_span (goal_span g) in
+            let er0 = ElabState:err_at (ElabState:elab_error (concat "no instance of `" (concat shown "`"))) sp in
+            cond (eq (len gargs) 1)
+                (no_instance_one_arg g cname er0 (list_nth 0 gargs (Value:VType Levels:zero)))
+                (ElabState:e_fail er0) ;
+        ) ;
+;
+
+let no_instance_one_arg : ElabState:Goal -> Name -> ElabState:ElabError -> Value -> E Unit
+    = @ g, cname, er0, a0 ->
+        Expr:whnf a0 > bind (@ a ->
+            cond (is_var_neutral a)
+                (no_instance_var g cname er0 (var_neutral_level a))
+                (ElabState:e_fail er0) ;
+        ) ;
+;
+
+let no_instance_var : ElabState:Goal -> Name -> ElabState:ElabError -> Int -> E Unit
+    = @ g, cname, er0, l ->
+        cond (maybe_is_nil (ctx_name_at (goal_cx g) l))
+            (ElabState:e_fail er0)
+            (no_instance_named g cname er0 (maybe_val "" (ctx_name_at (goal_cx g) l))) ;
+;
+
+let no_instance_named : ElabState:Goal -> Name -> ElabState:ElabError -> String -> E Unit
+    = @ g, cname, er0, n ->
+        cond (starts_hidden n)
+            (ElabState:e_fail er0)
+            (let help = concat "the constraint `(" (concat n (concat " : " (concat (short cname) "` is inferred for a definition's own type variable"))) in
+             ElabState:e_fail (ElabState:err_help (ElabState:err_with_needs er0 [(n * cname)]) help)) ;
+;
+
+let any_meta_in_args : List Value -> E Bool
+    = @ cases ->
+        cond (len cases > 0) (any_meta_in_args_list cases) (pure Bool:False) ;
+;
+
+let any_meta_in_args_list : List Value -> E Bool
+    = @ ? [] -> pure Bool:False
+        ? List:Cons (a * rest) ->
+            Expr:whnf a > bind (@ w ->
+                cond (is_meta_value w)
+                    (pure Bool:True)
+                    (any_meta_in_args_list rest) ;
+            ) ;
+;
+
+let is_inst_solved : InstResult -> Bool
+    = @ ? InstResult:InstSolved -> Bool:True
+        ? _ -> Bool:False ;
+;
+let is_inst_blocked : InstResult -> Bool
+    = @ ? InstResult:InstBlocked -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let try_goal : Int -> E Bool
+    = @ i ->
+        goal_at i > bind (@ gm ->
+            cond (maybe_is_nil gm)
+                (pure Bool:False)
+                (try_goal_obj (maybe_val (ElabState:Goal:Goal (0 * Value:VType Levels:zero * Check:ctx_new [] * Maybe:Nil * Bool:False)) gm)) ;
+        ) ;
+;
+
+let try_goal_obj : ElabState:Goal -> E Bool
+    = @ g ->
+        kernel_meta_sol (goal_meta g) > bind (@ sol ->
+            cond (not (maybe_is_nil sol))
+                (pure Bool:True)
+                (try_goal_unsolved g) ;
+        ) ;
+;
+
+let try_goal_unsolved : ElabState:Goal -> E Bool
+    = @ g ->
+        class_of_state (goal_ty g) > bind (@ co ->
+            cond (maybe_is_nil co)
+                (ElabState:e_fail_msg "internal: a goal that is not a class constraint")
+                (let pair = maybe_val ("" * []) co in
+                 try_goal_class g (fst pair) (rst pair)) ;
+        ) ;
+;
+
+let try_goal_class : ElabState:Goal -> Name -> List Value -> E Bool
+    = @ g, cname, gargs ->
+        any_meta_in_args gargs > bind (@ has_meta ->
+            cond has_meta
+                (pure Bool:False)
+                (let d = Check:ctx_depth (goal_cx g) in
+                 let meta_val = goal_meta_value (goal_meta g) d in
+                 try_goal_three g cname gargs meta_val) ;
+        ) ;
+;
+
+let try_goal_three : ElabState:Goal -> Name -> List Value -> Value -> E Bool
+    = @ g, cname, gargs, meta_val ->
+        try_scope g cname gargs meta_val > bind (@ scoped ->
+            cond scoped
+                (pure Bool:True)
+                (try_goal_cur g cname gargs meta_val) ;
+        ) ;
+;
+
+let try_goal_cur : ElabState:Goal -> Name -> List Value -> Value -> E Bool
+    = @ g, cname, gargs, meta_val ->
+        try_cur_inst g cname gargs meta_val > bind (@ cur ->
+            cond cur
+                (pure Bool:True)
+                (try_goal_global g cname gargs meta_val) ;
+        ) ;
+;
+
+let try_goal_global : ElabState:Goal -> Name -> List Value -> Value -> E Bool
+    = @ g, cname, gargs, meta_val ->
+        try_global_instances g cname gargs meta_val > bind (@ res ->
+            cond (is_inst_solved res)
+                (pure Bool:True)
+                (cond (is_inst_blocked res)
+                    (pure Bool:False)
+                    (no_instance_error g cname gargs > bind (@ ignored -> pure Bool:False ;))) ;
+        ) ;
+;
+
+let mark_goal_solved_at : Int -> E Unit
+    = @ i ->
+        ElabState:e_get > bind (@ e ->
+            let gs = elab_goals e in
+            let gm = ElabState:list_at i gs in
+            cond (maybe_is_nil gm)
+                (pure unit)
+                (let g = maybe_val (ElabState:Goal:Goal (0 * Value:VType Levels:zero * Check:ctx_new [] * Maybe:Nil * Bool:False)) gm in
+                 let solved_g = ElabState:Goal:Goal (goal_meta g * goal_ty g * goal_cx g * goal_span g * Bool:True) in
+                 ElabState:e_put (with_goals (ElabState:list_set i solved_g gs) e)) ;
+        ) ;
+;
+
+let solve_goal_indices : Bool -> Int -> Int -> List (String * Name) -> Maybe ElabState:ElabError -> Bool -> E (List (String * Name) * Maybe ElabState:ElabError * Bool)
+    = @ final_, i, n, needs, fe, progress ->
+        cond (gre i n)
+            (pure (needs * fe * progress))
+            (solve_goal_at_index final_ i n needs fe progress) ;
+;
+
+let solve_goal_at_index : Bool -> Int -> Int -> List (String * Name) -> Maybe ElabState:ElabError -> Bool -> E (List (String * Name) * Maybe ElabState:ElabError * Bool)
+    = @ final_, i, n, needs, fe, progress ->
+        goal_at i > bind (@ gm ->
+            cond (maybe_is_nil gm)
+                (solve_goal_indices final_ (add i 1) n needs fe progress)
+                (solve_goal_if_unsolved final_ i n needs fe progress
+                    (maybe_val (ElabState:Goal:Goal (0 * Value:VType Levels:zero * Check:ctx_new [] * Maybe:Nil * Bool:False)) gm)) ;
+        ) ;
+;
+
+let solve_goal_if_unsolved : Bool -> Int -> Int -> List (String * Name) -> Maybe ElabState:ElabError -> Bool -> ElabState:Goal -> E (List (String * Name) * Maybe ElabState:ElabError * Bool)
+    = @ final_, i, n, needs, fe, progress, g ->
+        cond (goal_solved g)
+            (solve_goal_indices final_ (add i 1) n needs fe progress)
+            (ElabState:e_catch (try_goal i) > bind (@ r ->
+                solve_goal_after_try final_ i n needs fe progress r ;
+            )) ;
+;
+
+let solve_goal_after_try : Bool -> Int -> Int -> List (String * Name) -> Maybe ElabState:ElabError -> Bool -> Either ElabState:ElabError Bool -> E (List (String * Name) * Maybe ElabState:ElabError * Bool)
+    = @ final_, i, n, needs, fe, progress, r ->
+        cond (either_is_right r)
+            (solve_goal_solved_result final_ i n needs fe progress (either_right_val Bool:False r))
+            (solve_goal_error_result final_ i n needs fe progress (either_left_error r)) ;
+;
+
+let solve_goal_solved_result : Bool -> Int -> Int -> List (String * Name) -> Maybe ElabState:ElabError -> Bool -> Bool -> E (List (String * Name) * Maybe ElabState:ElabError * Bool)
+    = @ final_, i, n, needs, fe, progress, solved ->
+        cond solved
+            (mark_goal_solved_at i > bind (@ ignored ->
+                solve_goal_indices final_ (add i 1) n needs fe Bool:True ;
+            ))
+            (solve_goal_indices final_ (add i 1) n needs fe progress) ;
+;
+
+let solve_goal_error_result : Bool -> Int -> Int -> List (String * Name) -> Maybe ElabState:ElabError -> Bool -> ElabState:ElabError -> E (List (String * Name) * Maybe ElabState:ElabError * Bool)
+    = @ final_, i, n, needs, fe, progress, er ->
+        cond (and final_ (neq (len (ElabState:error_needs er)) 0))
+            (mark_goal_solved_at i > bind (@ ignored ->
+                let fe2 = cond (maybe_is_nil fe) (Maybe:Val er) fe in
+                solve_goal_indices final_ (add i 1) n (append needs (ElabState:error_needs er)) fe2 progress ;
+            ))
+            (ElabState:e_fail er) ;
+;
+
+let solve_goals_loop : Bool -> List (String * Name) -> Maybe ElabState:ElabError -> E (List (String * Name) * Maybe ElabState:ElabError)
+    = @ final_, needs, fe ->
+        ElabState:e_get > bind (@ e0 ->
+            let n = len (elab_goals e0) in
+            solve_goal_indices final_ 0 n needs fe Bool:False > bind (@ r ->
+                let needs2 = fst r in
+                let fe2 = fst (rst r) in
+                let progress = rst (rst r) in
+                cond progress
+                    (solve_goals_loop final_ needs2 fe2)
+                    (pure (needs2 * fe2)) ;
+            ) ;
+        ) ;
+;
+
+let find_unsolved_goal : List ElabState:Goal -> Maybe ElabState:Goal
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (g * rest) ->
+            cond (goal_solved g) (find_unsolved_goal rest) (Maybe:Val g) ;
+;
+
+let set_error_span_maybe : ElabState:ElabError -> Maybe Span -> ElabState:ElabError
+    = @ er, sp -> cond (maybe_is_nil sp) er (ElabState:err_at er (maybe_val dummy_span sp)) ;
+;
+
+let solve_goals : Bool -> E Unit
+    = @ final_ ->
+        ElabState:e_get > bind (@ e ->
+            ElabState:e_put (with_solving_final final_ e) > bind (@ ignored ->
+                solve_goals_after_loop final_ ;
+            ) ;
+        ) ;
+;
+
+let solve_goals_after_loop : Bool -> E Unit
+    = @ final_ ->
+        solve_goals_loop final_ [] Maybe:Nil > bind (@ r ->
+            solve_goals_check final_ (fst r) (rst r) ;
+        ) ;
+;
+
+let solve_goals_check : Bool -> List (String * Name) -> Maybe ElabState:ElabError -> E Unit
+    = @ final_, needs, fe ->
+        cond (neq (len needs) 0)
+            (let er0 = maybe_val (ElabState:elab_error "") fe in
+             ElabState:e_fail (ElabState:err_with_needs er0 needs))
+            (cond final_
+                (solve_goals_ambiguous)
+                (pure unit)) ;
+;
+
+let solve_goals_ambiguous : E Unit
+    = ElabState:e_get > bind (@ e2 ->
+        let gu = find_unsolved_goal (elab_goals e2) in
+        cond (maybe_is_nil gu)
+            (pure unit)
+            (solve_goals_ambiguous_goal
+                (maybe_val (ElabState:Goal:Goal (0 * Value:VType Levels:zero * Check:ctx_new [] * Maybe:Nil * Bool:False)) gu)) ;
+    ) ;
+
+let solve_goals_ambiguous_goal : ElabState:Goal -> E Unit
+    = @ g ->
+        class_of_state (goal_ty g) > bind (@ co ->
+            cond (maybe_is_nil co)
+                (ElabState:e_fail_msg "internal: a goal that is not a class constraint")
+                (let pair = maybe_val ("" * []) co in
+                 show_goal (goal_cx g) (fst pair) (rst pair) > bind (@ shown ->
+                    let er = set_error_span_maybe
+                        (ElabState:err_help (ElabState:elab_error (concat "cannot determine which instance of `" (concat shown "` to use: the type is ambiguous"))) "add a type annotation")
+                        (goal_span g) in
+                    ElabState:e_fail er ;
+                 )) ;
+        ) ;
+;

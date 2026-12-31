@@ -1,0 +1,79 @@
+# out: @ x -> #2 ;
+# out: @ x -> #1 ;
+# out: @ x -> f ;
+# out: @ x -> f.{u0} ;
+# out: (x : A.{u0, u0}) -> Type u0
+# out: 3
+# out: 3
+# out: 3
+# out: 2
+# out: (x : f) -> x
+# out: 2
+module Main |=
+
+# Tests for compiler/src/elab/termutil.iota. They cover shifting, substitution, mapping
+# levels, collecting levels, and the branch arity passed to the shared traversal.
+
+import ../../src/elab/termutil.iota
+import ../../src/dtt/term.iota
+import ../../src/dtt/level.iota
+import std/str.iota
+
+let fc : Terms:Name -> Int -> Int
+    = @d, i -> cond (and (eq d "D") (eq i 0)) 2 0 ;
+;
+
+let u : Int -> Level
+    = @i -> Levels:param i ;
+;
+
+let lamv : Int -> Term
+    = @v -> Terms:lam "x" (Terms:var v) ;
+;
+
+let closed : Term = Terms:global "f" [];
+let yes : Term = Terms:global "f" [u 0];
+
+# shift free variables at and above a cutoff, including the variable of a split
+let split_term : Term
+    = Term:TSplit ("D" * 1 * [(0 * Terms:var 0), (1 * Terms:var 0)])
+;
+
+let split_shift : Term
+    = TermUtil:shift split_term 1 0 fc
+;
+
+# levels and their order: global levels, then Type, then the branches
+let with_levels : Term
+    = Terms:pi "x" (Terms:global "A" [u 0, u 1]) (Terms:ty (u 2))
+;
+
+let split_var : Term -> Int
+    = @ ? Term:TSplit (_ * v * _) -> v
+        ? _ -> -1
+    ;
+;
+
+let lines : List String
+    = [ Terms:show_term (TermUtil:shift (lamv 1) 1 0 fc)
+      , Terms:show_term (TermUtil:shift (lamv 1) 1 1 fc)
+      , Terms:show_term (TermUtil:subst (lamv 1) 0 closed fc)
+      , Terms:show_term (TermUtil:subst (lamv 1) 0 yes fc)
+      , Terms:show_term (TermUtil:map_levels with_levels fc (@l -> u 0 ;))
+      , show (len (TermUtil:levels_of with_levels fc))
+      , show (len (TermUtil:levels_of (Term:TLet ("x" * Terms:global "A" [u 0] * Terms:global "B" [u 1] * Term:TApp (Terms:global "f" [u 2] * Terms:var 0))) fc))
+      , show (len (TermUtil:levels_of (Term:TUsing (Terms:global "e" [u 0] * [Terms:global "h1" [u 1], Terms:global "h2" [u 2]])) fc))
+      , show (split_var split_shift)
+      , Terms:show_term (TermUtil:map_children (Terms:pi "x" (Terms:global "f" []) (Terms:var 0)) 0 fc (@c, d -> c ;))
+      , show (fc "D" 0)
+    ]
+;
+
+let run : List String -> IO Unit
+    = @ ? [] -> return unit
+        ? List:Cons (s * ss) -> println s > then (run ss) ;
+;
+
+let main : IO Unit
+    = run lines
+;

@@ -1,0 +1,1143 @@
+module Expr |=
+
+# Bidirectional elaboration of the merged surface AST (`src/elab/expr.rs`).
+#
+# Differences from `expr.rs`:
+#   - The parser AST has one `Ast:Expr` type for terms and types, and expressions carry no
+#     spans. `S` is an alias for `Ast:Expr`; errors use the current item span or `(0 * 0)`.
+#   - The state is the `ElabState:E` monad instead of `&mut Elab`.
+#   - `annotate` and the public entry points are ordinary top-level functions.
+
+import ../parser/lexer.iota
+import ../parser/ast.iota
+import ../dtt/level.iota
+import ../dtt/term.iota
+import ../dtt/value.iota
+import ../dtt/nbe.iota
+import ../dtt/conv.iota
+import ../dtt/check.iota
+import ../dtt/data.iota
+import ../dtt/kernel.iota
+import ../dtt/namemap.iota
+import ../util/intmap.iota
+import state.iota
+import termutil.iota
+import unify.iota
+import classes.iota
+import matching.iota
+import std/str.iota
+import std/hashmap.iota
+import std/hashset.iota
+
+export S
+let S : Type = Ast:Expr;
+
+let dummy_span : Span = (0 * 0);
+
+let apply_fn : [a : Type] -> [b : Type] -> (a -> b) -> a -> b
+    = @ f, x -> f x ;
+;
+
+# ---- helpers ----
+
+let at_error : [a : Type] -> Span -> E a -> E a
+    = @ sp, p -> ElabState:e_catch p > bind (@ r ->
+        apply_fn (@ ? Either:Right x -> pure x
+           ? Either:Left er -> ElabState:e_fail (ElabState:err_at er sp) ;) r ;) ;
+;
+
+let is_empty_maybe : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let maybe_or : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let maybe_map_local : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b
+    = @ ? _, Maybe:Nil -> Maybe:Nil
+        ? f, Maybe:Val x -> Maybe:Val (f x) ;
+;
+
+let join_colon : List String -> String
+    = @ q -> Str:join ":" q ;
+;
+
+let qty_of : Ast:Quantity -> Qty
+    = @ ? Ast:Quantity:Zero -> Qty:QZero
+        ? Ast:Quantity:One -> Qty:QOne
+        ? Ast:Quantity:Omega -> Qty:QMany ;
+;
+
+let lit_nat_t : Int -> Term
+    = @ n -> Term:TLit (Lit:LNat n) ;
+;
+
+let term_app : Term -> Term -> Term
+    = @ f, a -> Term:TApp (f * a) ;
+;
+
+let get_global_def : ElabState:Elab -> Terms:Name -> Maybe GlobalDef
+    = @ e, n -> Names:get n (Kern:ctx_globals (Conv:k_ctx (ElabState:elab_k e))) ;
+;
+
+let get_data_decl : ElabState:Elab -> Terms:Name -> Maybe DataDecl
+    = @ e, n -> Names:get n (Kern:ctx_datas (Conv:k_ctx (ElabState:elab_k e))) ;
+;
+
+let get_meta_entry : ElabState:Elab -> Int -> Maybe MetaEntry
+    = @ e, m -> IntMap:get m (Kern:ctx_metas (Conv:k_ctx (ElabState:elab_k e))) ;
+;
+
+# constructor field arity callback: the kernel's field_count, read directly
+let field_arity : ElabState:Elab -> Terms:Name -> Int -> Int
+    = @ e, d, c ->
+        cond (Str:is_empty d)
+            2
+            (let md = get_data_decl e d in
+             apply_fn (@ ? Maybe:Val decl ->
+                    apply_fn (@ ? Maybe:Val ctor -> Data:ctor_nfields ctor
+                       ? Maybe:Nil -> 0 ;) (ElabState:list_at c (Data:data_ctors decl))
+               ? Maybe:Nil -> 0 ;) md) ;
+;
+
+let arity_fn : ElabState:Elab -> (Terms:Name -> Int -> Int)
+    = @ e -> @ d, c -> field_arity e d c ; ;
+;
+
+# ---- weak head normal form and basic helpers ----
+
+export whnf
+let whnf : Value -> E Value
+    = @ v -> ElabState:e_lift_n (Nbe:force v) > bind (@ f -> whnf_at f 64 ;) ;
+;
+
+let whnf_at : Value -> Int -> E Value
+    = @ ? Value:VNeutral (Head:HGlobal (n * lv) * sp), fuel ->
+            cond (lse fuel 0)
+                (pure (Value:VNeutral (Head:HGlobal (n * lv) * sp)))
+                (ElabState:e_lift_n (Nbe:unfold_raw n lv sp) > bind (@ r ->
+                    apply_fn (@ ? Maybe:Val u ->
+                            ElabState:e_lift_n (Nbe:force u) > bind (@ fu -> whnf_at fu (sub fuel 1) ;)
+                       ? Maybe:Nil -> pure (Value:VNeutral (Head:HGlobal (n * lv) * sp)) ;) r ;))
+        ? v, _ -> pure v ;
+;
+
+export eval_closed
+let eval_closed : Term -> E Value
+    = @ t -> ElabState:e_lift_n (Nbe:eval (Values:env_new []) t) ;
+;
+
+let global_ty : String -> E Value
+    = @ n -> eval_closed (Terms:global n []) ;
+;
+
+let is_nat : Value -> Bool
+    = @ ? Value:VData (n * _ * a) -> cond (and (eq n "Nat") (eq (len a) 0)) Bool:True Bool:False
+        ? _ -> Bool:False ;
+;
+
+export show_in
+let show_in : CheckCtx -> Value -> E String
+    = @ cx, v ->
+        ElabState:e_lift_n (Nbe:show_value (Check:ctx_depth cx) v (Check:ctx_names cx)) ;
+;
+
+# find the innermost visible binder with this name; gives its context level
+let local_level : CheckCtx -> String -> Maybe Int
+    = @ cx, name ->
+        let depth = Check:ctx_depth cx in
+        let go : Int -> List Terms:Name -> Maybe Int
+            = @ ? _, [] -> Maybe:Nil
+                ? idx, List:Cons (n * ns) ->
+                    cond (and (eq n name) (not (Str:starts_with "§" n)))
+                        (Maybe:Val (sub depth (add idx 1)))
+                        (go (add idx 1) ns) ;
+        in go 0 (Check:ctx_names cx) ;
+;
+
+let find_alias : String -> List (String * Int) -> Maybe Int
+    = @ name, aliases ->
+        foldl (@ acc, p ->
+            cond (eq (fst p) name) (Maybe:Val (rst p)) acc ;) Maybe:Nil aliases ;
+;
+
+let max_int : Int -> Int -> Int
+    = @ a, b -> cond (gr a b) a b ;
+;
+
+export annotate
+let annotate : Term -> Term -> Term
+    = @ t, ty -> Term:TLet ("f" * ty * t * Term:TVar 0) ;
+;
+
+# ---- infer ----
+
+export infer
+let infer : CheckCtx -> Ast:Expr -> E (Term * Value)
+    = @ cx, s -> infer_inner cx s ;
+;
+
+let infer_inner : CheckCtx -> Ast:Expr -> E (Term * Value)
+    = @ ? cx, Ast:Expr:Qual q -> infer_name cx (join_colon q) dummy_span
+        ? cx, Ast:Expr:Num digits ->
+            let n = digits_to_int digits in
+            global_ty "Nat" > bind (@ nat -> pure (lit_nat_t n * nat ) ;)
+        ? cx, Ast:Expr:Lit l -> infer_literal cx l
+        ? cx, Ast:Expr:Lam (x * body) ->
+            ElabState:fresh_meta_ty cx > bind (@ dom ->
+            let cx2 = Check:ctx_bind cx x dom Qty:QMany in
+            infer cx2 body > bind (@ r ->
+            let bt = fst r in
+            let bty = rst r in
+            ElabState:e_lift_n (Nbe:quote (Check:ctx_depth cx2) bty) > bind (@ bty_t ->
+            let pi = Value:VPi (Qty:QMany * dom * Closure:Closure (Check:ctx_env cx * bty_t)) in
+            let lam = Term:TLam (Qty:QMany * x * bt) in
+            ElabState:e_lift_n (Nbe:quote (Check:ctx_depth cx) pi) > bind (@ pi_t ->
+                pure (annotate lam pi_t * pi ) ;) ;) ;) ;)
+        ? cx, Ast:Expr:Let (x * ann * val * body) ->
+            let_head cx ann val > bind (@ h ->
+            let tt = fst h in
+            let vt = fst (rst h) in
+            let vty = rst (rst h) in
+            ElabState:e_lift_n (Nbe:eval (Check:ctx_env cx) vt) > bind (@ vv ->
+            let cx2 = Check:ctx_define cx x vty vv in
+            infer cx2 body > bind (@ r ->
+                pure (Term:TLet (x * tt * vt * fst r) * rst r ) ;) ;) ;)
+        ? cx, Ast:Expr:App (f * a) ->
+            apply_fn (@ ? Maybe:Val src ->
+                    ElabState:fresh_meta_ty cx > bind (@ res ->
+                        elab_match_app cx src a res > bind (@ t -> pure (t * res ) ;) ;)
+               ? Maybe:Nil -> elab_app cx (Ast:Expr:App (f * a)) Maybe:Nil ;)
+                (match_src_of f)
+        ? cx, Ast:Expr:Func (a * b) -> pi_type cx "_" Qty:QMany a b Bool:False
+        ? cx, Ast:Expr:Pi (q * x * a * b) -> pi_type cx x (qty_of q) a b Bool:False
+        ? cx, Ast:Expr:Sigma (q * x * a * b) -> pi_type cx x (qty_of q) a b Bool:True
+        ? cx, Ast:Expr:TProd (a * b) ->
+            infer_sort cx a > bind (@ r ->
+                sigma_rest cx (fst r) (rst r) b ;)
+        ? cx, Ast:Expr:Prod (a * b) ->
+            infer cx a > bind (@ ra ->
+            let at = fst ra in
+            let aty0 = rst ra in
+            whnf aty0 > bind (@ aty ->
+            apply_fn (@ ? Value:VType l1 -> sigma_rest cx at l1 b
+               ? _ ->
+                    infer cx b > bind (@ rb ->
+                    let bt = fst rb in
+                    let bty = rst rb in
+                    ElabState:e_lift_n (Nbe:quote (Check:ctx_depth cx) bty) > bind (@ bty_t ->
+                    ElabState:e_get > bind (@ e ->
+                    let fc = arity_fn e in
+                    let bty_s = TermUtil:shift bty_t 1 0 fc in
+                    let sig = Value:VSigma (Qty:QMany * aty * Closure:Closure (Check:ctx_env cx * bty_s)) in
+                    pure (Term:TPair (at * bt) * sig ) ;) ;) ;) ;) aty ;) ;)
+        ? cx, Ast:Expr:Plus (a * b) ->
+            ElabState:fresh_level > bind (@ lvl ->
+            check_type_at cx a lvl > bind (@ at ->
+            check_type_at cx b lvl > bind (@ bt ->
+            let t = Terms:app_all (Terms:data "Sum" [lvl]) [at, bt] in
+                pure (t * Value:VType lvl ) ;) ;) ;)
+        ? cx, Ast:Expr:Hole ->
+            ElabState:fresh_meta cx > bind (@ mt ->
+            ElabState:fresh_meta_ty cx > bind (@ ty -> pure (fst mt * ty ) ;) ;)
+        ? cx, Ast:Expr:Case cs -> Matching:elab_match_infer cx (Matching:MatchSrc:E cs) dummy_span
+        ? cx, Ast:Expr:Clauses cs -> Matching:elab_match_infer cx (Matching:MatchSrc:T cs) dummy_span
+        ? cx, Ast:Expr:Named (n * v) ->
+            eerr dummy_span (concat "`[" (concat n " = ..]` names an implicit parameter, so it must follow the function it is passed to"))
+        ? cx, Ast:Expr:Annot (i * r) ->
+            eerr dummy_span "a constructor result annotation (`C x : T`) is only allowed in a `type` declaration"
+        ? cx, Ast:Expr:UnitT -> infer_name cx "Unit" dummy_span
+        ? cx, Ast:Expr:IntT -> infer_name cx "Int" dummy_span
+        ? cx, Ast:Expr:FloatT -> infer_name cx "Float" dummy_span
+        ? cx, Ast:Expr:CharT -> infer_name cx "Char" dummy_span
+        ? cx, Ast:Expr:TVar n -> infer_name cx n dummy_span
+        ? cx, Ast:Expr:THole ->
+            ElabState:fresh_meta cx > bind (@ mt ->
+            ElabState:fresh_meta_ty cx > bind (@ ty -> pure (fst mt * ty ) ;) ;)
+    ;
+;
+
+let digits_to_int : String -> Int
+    = @ s ->
+        let digit : Char -> Maybe Int
+            = @ ? '0' -> Maybe:Val 0
+                ? '1' -> Maybe:Val 1
+                ? '2' -> Maybe:Val 2
+                ? '3' -> Maybe:Val 3
+                ? '4' -> Maybe:Val 4
+                ? '5' -> Maybe:Val 5
+                ? '6' -> Maybe:Val 6
+                ? '7' -> Maybe:Val 7
+                ? '8' -> Maybe:Val 8
+                ? '9' -> Maybe:Val 9
+                ? _ -> Maybe:Nil ;
+        in
+        let go : Int -> String -> Int
+            = @ ? acc, [] -> acc
+                ? acc, List:Cons (c * cs) -> go (add (mul acc 10) (maybe_or 0 (digit c))) cs ;
+        in go 0 s ;
+;
+
+let float_of_string : String -> Float
+    = @ s ->
+        let digit : Char -> Maybe Float
+            = @ ? '0' -> Maybe:Val 0.0
+                ? '1' -> Maybe:Val 1.0
+                ? '2' -> Maybe:Val 2.0
+                ? '3' -> Maybe:Val 3.0
+                ? '4' -> Maybe:Val 4.0
+                ? '5' -> Maybe:Val 5.0
+                ? '6' -> Maybe:Val 6.0
+                ? '7' -> Maybe:Val 7.0
+                ? '8' -> Maybe:Val 8.0
+                ? '9' -> Maybe:Val 9.0
+                ? _ -> Maybe:Nil ;
+        in
+        let frac : Float -> Float -> String -> Maybe Float
+            = @ ? _, acc, [] -> Maybe:Val acc
+                ? scale, acc, List:Cons (c * cs) ->
+                    bind (@ d -> frac (div scale 10.0) (add acc (mul scale d)) cs ;)
+                         (digit c) ;
+        in
+        let intp : Float -> String -> Maybe Float
+            = @ ? acc, [] -> Maybe:Val acc
+                ? acc, List:Cons ('.' * cs) -> frac 0.1 acc cs
+                ? acc, List:Cons (c * cs) ->
+                    bind (@ d -> intp (add (mul acc 10.0) d) cs ;) (digit c) ;
+        in
+        let unsigned : String -> Maybe Float
+            = @ ? [] -> Maybe:Nil
+                ? s -> intp 0.0 s ;
+        in
+        apply_fn (@ ? List:Cons ('-' * ds) -> maybe_or 0.0 (maybe_map neg (unsigned ds))
+            ? List:Cons ('+' * ds) -> maybe_or 0.0 (unsigned ds)
+            ? s -> maybe_or 0.0 (unsigned s) ;) s ;
+;
+
+let infer_literal : CheckCtx -> Ast:Literal -> E (Term * Value)
+    = @ cx, l ->
+        apply_fn (@ ? Ast:Literal:LInt i -> global_ty "Int" > bind (@ ty -> pure (Term:TLit (Lit:LInt i) * ty ) ;)
+            ? Ast:Literal:LFloat s -> global_ty "Float" > bind (@ ty -> pure (Term:TLit (Lit:LFloat (float_of_string s)) * ty ) ;)
+            ? Ast:Literal:LChar c -> global_ty "Char" > bind (@ ty -> pure (Term:TLit (Lit:LChar c) * ty ) ;)
+            ? Ast:Literal:LCtor q -> infer_name cx (join_colon q) dummy_span ;) l ;
+;
+
+export infer_sort
+let infer_sort : CheckCtx -> Ast:Expr -> E (Term * Level)
+    = @ cx, s ->
+        infer cx s > bind (@ r ->
+        let t = fst r in
+        let ty = rst r in
+        whnf ty > bind (@ f ->
+        apply_fn (@ ? Value:VType lvl -> pure (t * lvl )
+           ? Value:VNeutral (Head:HMeta _ * _) ->
+                ElabState:fresh_level > bind (@ lvl ->
+                at_error dummy_span (Unify:unify (Check:ctx_depth cx) f (Value:VType lvl)) > bind (@ ignored ->
+                    pure (t * lvl ) ;) ;)
+           ? _ ->
+                show_in cx f > bind (@ shown ->
+                    eerr dummy_span (concat "expected a type, but this has type `" (concat shown "`")) ;) ;) f ;) ;) ;
+;
+
+let check_type_at : CheckCtx -> Ast:Expr -> Level -> E Term
+    = @ cx, s, lvl ->
+        infer_sort cx s > bind (@ r ->
+        let t = fst r in
+        let l1 = rst r in
+        at_error dummy_span (ElabState:e_lift_k (Conv:level_leq l1 lvl "the parts of a sum live in one universe")) > bind (@ ignored ->
+            pure t ;) ;) ;
+;
+
+let pi_type : CheckCtx -> String -> Qty -> Ast:Expr -> Ast:Expr -> Bool -> E (Term * Value)
+    = @ cx, x, q, a, b, sigma ->
+        infer_sort cx a > bind (@ ra ->
+        let at = fst ra in
+        let l1 = rst ra in
+        ElabState:e_lift_n (Nbe:eval (Check:ctx_env cx) at) > bind (@ av ->
+        let cx2 = Check:ctx_bind cx x av Qty:QMany in
+        infer_sort cx2 b > bind (@ rb ->
+        let bt = fst rb in
+        let l2 = rst rb in
+        let t = cond sigma (Term:TSigma (q * x * at * bt)) (Term:TPi (q * x * at * bt)) in
+            pure (t * Value:VType (Levels:lmax l1 l2)) ;) ;) ;) ;
+;
+
+let sigma_rest : CheckCtx -> Term -> Level -> Ast:Expr -> E (Term * Value)
+    = @ cx, at, l1, b ->
+        ElabState:e_lift_n (Nbe:eval (Check:ctx_env cx) at) > bind (@ av ->
+        let cx2 = Check:ctx_bind cx "_" av Qty:QMany in
+        infer_sort cx2 b > bind (@ rb ->
+        let bt = fst rb in
+        let l2 = rst rb in
+            pure (Term:TSigma (Qty:QMany * "_" * at * bt) * Value:VType (Levels:lmax l1 l2)) ;
+        ) ;) ;
+;
+
+# ---- eta expansion ----
+
+export eta_expand
+let eta_expand : CheckCtx -> Term -> Value -> E Term
+    = @ cx, body, ty ->
+        eta_collect cx ty 0 [] [ty] > bind (@ collected ->
+        let qs = fst collected in
+        let rest = rst collected in
+        let peeled = peel_lams body [] in
+        let lams = fst peeled in
+        let inner = rst peeled in
+        cond (lse (len qs) (len lams))
+            (pure body)
+            (ElabState:e_get > bind (@ e ->
+                let extra = sub (len qs) (len lams) in
+                cond (is_split_or_pair inner)
+                    (ElabState:e_lift_n (Nbe:quote (add (Check:ctx_depth cx) (len lams)) (nth_or rest (len lams) ty)) > bind (@ ty_t ->
+                        finish_eta e cx (annotate inner ty_t) extra qs lams ;))
+                    (finish_eta e cx inner extra qs lams) ;)) ;) ;
+;
+
+let eta_collect : CheckCtx -> Value -> Int -> List Qty -> List Value -> E (List Qty * List Value)
+    = @ cx, cur, n, qs, rest ->
+        cond (gr n 64)
+            (pure (qs * rest ))
+            (whnf cur > bind (@ f ->
+                apply_fn (@ ? Value:VPi (q * dom * cl) ->
+                        let depth = add (Check:ctx_depth cx) (len qs) in
+                        ElabState:e_lift_n (Nbe:inst cl (Values:var depth)) > bind (@ next ->
+                            eta_collect cx next (add n 1) (append qs [q]) (append rest [next] ) ;)
+                   ? _ -> pure (qs * rest ) ;) f ;)) ;
+;
+
+let peel_lams : Term -> List (Qty * Terms:Name) -> (List (Qty * Terms:Name) * Term)
+    = @ ? Term:TLam (q * x * b), acc -> peel_lams b (append acc [(q * x)])
+        ? t, acc -> (acc * t) ;
+;
+
+let is_split_or_pair : Term -> Bool
+    = @ ? Term:TSplit _ -> Bool:True
+        ? Term:TPair _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let nth_or : [a : Type] -> List a -> Int -> a -> a
+    = @ ? [], _, d -> d
+        ? List:Cons (x * xs), 0, _ -> x
+        ? List:Cons (_ * xs), n, d -> nth_or xs (pred n) d ;
+;
+
+let range : Int -> List Int
+    = @ n ->
+        let go : Int -> List Int -> List Int
+            = @ ? 0, acc -> acc
+                ? i, acc -> go (pred i) (List:Cons (pred i * acc)) ;
+        in go n [] ;
+;
+
+let finish_eta : ElabState:Elab -> CheckCtx -> Term -> Int -> List Qty -> List (Qty * Terms:Name) -> E Term
+    = @ e, cx, inner, extra, qs, lams ->
+        let fc = arity_fn e in
+        let t0 = TermUtil:shift inner extra 0 fc in
+        let t1 = foldl (@ acc, i -> Term:TApp (acc * Terms:var i) ;) t0 (reverse (range extra)) in
+        let t2 = foldl (@ acc, q -> Term:TLam (q * "x" * acc) ;) t1 (reverse (drop (len lams) qs)) in
+        let t3 = foldl (@ acc, p -> Term:TLam (fst p * rst p * acc) ;) t2 (reverse lams) in
+        pure t3 ;
+;
+
+# ---- names and globals ----
+
+let infer_name : CheckCtx -> String -> Span -> E (Term * Value)
+    = @ cx, name, sp ->
+        ElabState:e_get > bind (@ e ->
+        let alias = find_alias name (ElabState:elab_aliases e) in
+        let local = local_level cx name in
+        let level = apply_fn (@ ? (Maybe:Val a * Maybe:Val l) -> Maybe:Val (max_int a l)
+                        ? (Maybe:Val a * Maybe:Nil) -> Maybe:Val a
+                        ? (Maybe:Nil * l) -> l ;) (alias * local) in
+        apply_fn (@ ? Maybe:Val lv ->
+                let depth = Check:ctx_depth cx in
+                let i = sub depth (add lv 1) in
+                let ty = maybe_or (Value:VType (Levels:zero)) (ElabState:list_at i (Check:ctx_types cx)) in
+                let t = Terms:var i in
+                apply_fn (@ ? Maybe:Val binders -> insert_implicits cx t ty binders
+                   ? Maybe:Nil -> pure (t * ty ) ;) (find_self_ref lv (ElabState:elab_self_refs e))
+           ? Maybe:Nil ->
+                cond (eq name "Type")
+                    (ElabState:fresh_level > bind (@ l ->
+                        pure (Term:TType l * Value:VType (Levels:succ_level l) ) ;))
+                    (cond (Str:starts_with ":" name)
+                        (eerr sp (concat "cannot infer the constructor type for `" (concat name "`; write `Type:Ctor`")))
+                        (apply_fn (@ ? Maybe:Val entry -> infer_global_entry cx entry
+                             ? Maybe:Nil -> eerr sp (concat "unbound name `" (concat name "`")) ;)
+                            (ElabState:lookup e name))) ;) level ;) ;
+;
+
+let find_self_ref : Int -> List (Int * List ElabState:Binder) -> Maybe (List ElabState:Binder)
+    = @ lv, refs ->
+        foldl (@ acc, p -> cond (eq (fst p) lv) (Maybe:Val (rst p)) acc ;) Maybe:Nil refs ;
+;
+
+let fresh_levels : Int -> E (List Level)
+    = @ n ->
+        let go : Int -> List Level -> E (List Level)
+            = @ ? 0, acc -> pure acc
+                ? i, acc -> ElabState:fresh_level > bind (@ l ->
+                    go (pred i) (append acc [l] ) ;) ;
+        in go n [] ;
+;
+
+export infer_global_entry
+let infer_global_entry : CheckCtx -> ElabState:GEntry -> E (Term * Value)
+    = @ cx, entry ->
+        ElabState:e_get > bind (@ e ->
+        apply_fn (@ ? ElabState:GDef (kname * binders) ->
+                apply_fn (@ ? Maybe:Nil -> eerr dummy_span (concat "`" (concat kname "` is not defined yet"))
+                   ? Maybe:Val def ->
+                        fresh_levels (global_nlevels def) > bind (@ lv ->
+                        ElabState:e_lift_n (Nbe:eval (Values:env_new lv) (Data:global_ty def)) > bind (@ ty ->
+                            insert_implicits cx (Terms:global kname lv) ty binders ;) ;) ;)
+                    (get_global_def e kname)
+           ? ElabState:GData kname ->
+                apply_fn (@ ? Maybe:Nil -> eerr dummy_span (concat "`" (concat kname "` is not defined yet"))
+                   ? Maybe:Val d ->
+                        fresh_levels (Data:data_nlevels d) > bind (@ lv ->
+                        ElabState:e_lift_n (Nbe:eval (Values:env_new lv) (Data:data_sig d)) > bind (@ ty ->
+                            pure (Terms:data kname lv * ty ) ;) ;) ;)
+                    (get_data_decl e kname)
+           ? ElabState:GCtor (data * idx * binders) ->
+                apply_fn (@ ? Maybe:Nil -> eerr dummy_span (concat "`" (concat data "` is not defined yet"))
+                   ? Maybe:Val d ->
+                        apply_fn (@ ? Maybe:Nil -> eerr dummy_span "malformed constructor"
+                           ? Maybe:Val ctor ->
+                                fresh_levels (Data:data_nlevels d) > bind (@ lv ->
+                                ElabState:e_lift_n (Nbe:eval (Values:env_new lv) (Data:ctor_ty ctor)) > bind (@ ty ->
+                                    insert_implicits cx (Terms:con data idx lv) ty binders ;) ;) ;)
+                            (ElabState:list_at idx (Data:data_ctors d)) ;)
+                    (get_data_decl e data)
+           ? ElabState:GPrim p ->
+                ElabState:e_lift_k (Check:prim_type p) > bind (@ ty ->
+                    pure (Term:TPrim p * ty ) ;)
+           ? ElabState:GPending (kname * sig) -> pure (Terms:data kname [] * sig )
+           ? ElabState:GClass kname ->
+                apply_fn (@ ? Maybe:Nil -> eerr dummy_span (concat "`" (concat kname "` is not defined yet"))
+                   ? Maybe:Val d ->
+                        fresh_levels (Data:data_nlevels d) > bind (@ lv ->
+                        ElabState:e_lift_n (Nbe:eval (Values:env_new lv) (Data:data_sig d)) > bind (@ ty ->
+                            pure (Terms:data kname lv * ty ) ;) ;) ;)
+                    (get_data_decl e kname) ;) entry ;) ;
+;
+
+let global_nlevels : GlobalDef -> Int
+    = @ ? GlobalDef:GlobalDef (nl * _ * _ * _ * _ * _) -> nl ;
+;
+
+let is_kind_value : Value -> Bool
+    = @ ? Value:VType _ -> Bool:True
+        ? Value:VPi (_ * _ * c) ->
+            apply_fn (@ ? Term:TType _ -> Bool:True
+                ? Term:TPi _ -> Bool:True
+                ? _ -> Bool:False ;) (Values:closure_body c)
+        ? _ -> Bool:False ;
+;
+
+let meta_id_of_value : Value -> Maybe Int
+    = @ ? Value:VNeutral (Head:HMeta m * _) -> Maybe:Val m
+        ? _ -> Maybe:Nil ;
+;
+
+let is_explicit : ElabState:Binder -> Bool
+    = @ ? ElabState:Explicit -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let register_meta : CheckCtx -> Value -> Int -> Value -> ElabState:Binder -> E Unit
+    = @ cx, dom, mid, mv, b ->
+        ElabState:e_get > bind (@ e ->
+        let decl = HashMap:insert mid (dom * Check:ctx_depth cx) (ElabState:elab_meta_decl e) in
+        let e2 = ElabState:with_meta_decl decl e in
+        ElabState:e_put e2 > bind (@ ignored ->
+        cond (is_instance_binder b)
+            (Classes:new_goal cx mv dom)
+            (cond (and (is_implicit_binder b) (is_kind_value dom))
+                (ElabState:e_get > bind (@ e3 ->
+                    let tm = HashSet:insert mid (ElabState:elab_type_metas e3) in
+                    ElabState:e_put (ElabState:with_type_metas tm e3) ;))
+                (pure unit)) ;) ;) ;
+;
+
+let is_instance_binder : ElabState:Binder -> Bool
+    = @ ? ElabState:Instance -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_implicit_binder : ElabState:Binder -> Bool
+    = @ ? ElabState:Implicit -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let insert_implicits : CheckCtx -> Term -> Value -> List ElabState:Binder -> E (Term * Value)
+    = @ cx, t, ty, binders ->
+        let go : Term -> Value -> List ElabState:Binder -> E (Term * Value)
+            = @ ? t, ty, [] -> pure (t * ty)
+                ? t, ty, List:Cons (b * rest) ->
+                    cond (is_explicit b)
+                        (pure (t * ty ))
+                        (whnf ty > bind (@ f ->
+                        apply_fn (@ ? Value:VPi (_ * dom * cl) ->
+                                ElabState:fresh_meta cx > bind (@ p ->
+                                let mt = fst p in
+                                let mv = rst p in
+                                apply_fn (@ ? Maybe:Val mid ->
+                                        register_meta cx dom mid mv b > bind (@ ignored ->
+                                            ElabState:e_lift_n (Nbe:inst cl mv) > bind (@ ty2 ->
+                                                go (term_app t mt) ty2 rest ;) ;)
+                                   ? Maybe:Nil ->
+                                        ElabState:e_lift_n (Nbe:inst cl mv) > bind (@ ty2 ->
+                                            go (term_app t mt) ty2 rest ;) ;) (meta_id_of_value mv) ;)
+                           ? _ -> pure (t * ty ) ;) f ;)) ;
+        in go t ty binders ;
+;
+
+let pi_names : Term -> List String
+    = @ t ->
+        let go : Term -> List String -> List String
+            = @ ? Term:TPi (_ * x * _ * b), acc -> go b (append acc [x])
+                ? _, acc -> acc ;
+        in go t [] ;
+;
+
+let collect_named : List Ast:Expr -> List (String * Ast:Expr)
+    = @ args ->
+        foldl (@ acc, a ->
+            apply_fn (@ ? Ast:Expr:Named (n * v) -> append acc [(n * v)]
+                ? _ -> acc ;) a ;) [] args ;
+;
+
+let remove_at : [a : Type] -> Int -> List a -> Maybe (a * List a)
+    = @ ? _, [] -> Maybe:Nil
+        ? 0, List:Cons (x * xs) -> Maybe:Val (x * xs)
+        ? i, List:Cons (x * xs) ->
+            apply_fn (@ ? Maybe:Val (y * ys) -> Maybe:Val (y * List:Cons (x * ys))
+                ? Maybe:Nil -> Maybe:Nil ;) (remove_at (pred i) xs) ;
+;
+
+let implicit_avail : List ElabState:Binder -> List String -> List String
+    = @ ? [], _ -> []
+        ? _, [] -> []
+        ? List:Cons (ElabState:Explicit * _), _ -> []
+        ? List:Cons (ElabState:Implicit * bs), List:Cons (n * ns) ->
+            cond (Str:starts_with "§" n) (implicit_avail bs ns) (List:Cons (n * implicit_avail bs ns))
+        ? List:Cons (_ * bs), List:Cons (_ * ns) -> implicit_avail bs ns ;
+;
+
+let infer_head_named : CheckCtx -> Ast:Expr -> List Ast:Expr -> E (Term * Value)
+    = @ cx, head, named ->
+        apply_fn (@ ? Ast:Expr:Qual q ->
+                let n = join_colon q in
+                ElabState:e_get > bind (@ e ->
+                    cond (not (is_empty_maybe (local_level cx n)))
+                        (eerr dummy_span (concat "`" (concat n "` is a local variable: only definitions take implicit arguments by name")))
+                        (apply_fn (@ ? Maybe:Nil -> eerr dummy_span (concat "unbound name `" (concat n "`"))
+                             ? Maybe:Val entry ->
+                                    entry_meta entry e n > bind (@ r ->
+                                    let t = fst (fst r) in
+                                    let ty = rst (fst r) in
+                                    let binders = fst (rst r) in
+                                    let sig = rst (rst r) in
+                                        insert_implicits_named cx t ty binders (pi_names sig) named n ;) ;)
+                            (ElabState:lookup e n)) ;)
+           ? _ -> eerr dummy_span "implicit arguments can only be passed by name to a function that is named" ;) head ;
+;
+
+let entry_meta : ElabState:GEntry -> ElabState:Elab -> String -> E ((Term * Value) * (List ElabState:Binder * Term))
+    = @ entry, e, n ->
+        apply_fn (@ ? ElabState:GDef (kname * binders) ->
+                apply_fn (@ ? Maybe:Nil -> eerr dummy_span (concat "`" (concat kname "` is not defined yet"))
+                   ? Maybe:Val def ->
+                        fresh_levels (global_nlevels def) > bind (@ lv ->
+                        ElabState:e_lift_n (Nbe:eval (Values:env_new lv) (Data:global_ty def)) > bind (@ ty ->
+                            pure ((Terms:global kname lv * ty) * (binders * Data:global_ty def) ) ;) ;) ;)
+                    (get_global_def e kname)
+           ? ElabState:GCtor (data * idx * binders) ->
+                apply_fn (@ ? Maybe:Nil -> eerr dummy_span (concat "`" (concat data "` is not defined yet"))
+                   ? Maybe:Val d ->
+                        apply_fn (@ ? Maybe:Nil -> eerr dummy_span "malformed constructor"
+                           ? Maybe:Val ctor ->
+                                fresh_levels (Data:data_nlevels d) > bind (@ lv ->
+                                ElabState:e_lift_n (Nbe:eval (Values:env_new lv) (Data:ctor_ty ctor)) > bind (@ ty ->
+                                    pure ((Terms:con data idx lv * ty) * (binders * Data:ctor_ty ctor) ) ;) ;) ;)
+                            (ElabState:list_at idx (Data:data_ctors d)) ;)
+                    (get_data_decl e data)
+           ? _ -> eerr dummy_span (concat "`" (concat n "` has no implicit parameters to pass by name")) ;) entry ;
+;
+
+let find_pending_index : String -> List (String * Ast:Expr) -> Maybe Int
+    = @ nm, pending ->
+        let go : Int -> List (String * Ast:Expr) -> Maybe Int
+            = @ ? _, [] -> Maybe:Nil
+                ? i, List:Cons ((n * _) * rest) ->
+                    cond (eq n nm) (Maybe:Val i) (go (add i 1) rest) ;
+        in go 0 pending ;
+;
+
+let insert_implicits_named : CheckCtx -> Term -> Value -> List ElabState:Binder -> List String -> List Ast:Expr -> String -> E (Term * Value)
+    = @ cx, t, ty, binders, names, named, fname ->
+        let pending0 = collect_named named in
+        let go : Term -> Value -> List ElabState:Binder -> List String -> List (String * Ast:Expr) -> E (Term * Value * List (String * Ast:Expr))
+            = @ ? t, ty, [], ns, pending -> pure (t * ty * pending)
+                ? t, ty, List:Cons (b * rest), ns, pending ->
+                    cond (is_explicit b)
+                        (pure (t * ty * pending ))
+                        (whnf ty > bind (@ f ->
+                        apply_fn (@ ? Value:VPi (_ * dom * cl) ->
+                                let given = apply_fn (@ ? (Bool:True * List:Cons (nm * _)) -> find_pending_index nm pending
+                                                ? _ -> Maybe:Nil ;) (is_implicit_binder b * ns) in
+                                apply_fn (@ ? Maybe:Val idx ->
+                                        apply_fn (@ ? Maybe:Val (chosen * pending2) ->
+                                                check cx (rst chosen) dom > bind (@ at ->
+                                                ElabState:e_lift_n (Nbe:eval (Check:ctx_env cx) at) > bind (@ av ->
+                                                ElabState:e_lift_n (Nbe:inst cl av) > bind (@ ty2 ->
+                                                    go (term_app t at) ty2 rest (drop 1 ns) pending2 ;) ;) ;)
+                                           ? Maybe:Nil -> pure (t * ty * pending ) ;) (remove_at idx pending)
+                                   ? Maybe:Nil ->
+                                        ElabState:fresh_meta cx > bind (@ p ->
+                                        let mt = fst p in
+                                        let mv = rst p in
+                                        apply_fn (@ ? Maybe:Val mid ->
+                                                register_meta cx dom mid mv b > bind (@ ignored ->
+                                                    ElabState:e_lift_n (Nbe:inst cl mv) > bind (@ ty2 ->
+                                                        go (term_app t mt) ty2 rest (drop 1 ns) pending ;) ;)
+                                           ? Maybe:Nil ->
+                                                ElabState:e_lift_n (Nbe:inst cl mv) > bind (@ ty2 ->
+                                                    go (term_app t mt) ty2 rest (drop 1 ns) pending ;) ;) (meta_id_of_value mv) ;) ;) given
+                           ? _ -> pure (t * ty * pending ) ;) f ;)) ;
+        in
+        go t ty binders names pending0 > bind (@ r ->
+        let t2 = fst (fst r) in
+        let ty2 = rst (fst r) in
+        let pending = rst (rst r) in
+        apply_fn (@ ? [] -> pure (t2 * ty2 )
+           ? List:Cons ((pn * pv) * _) ->
+                let avail = implicit_avail binders names in
+                let help = cond (eq (len avail) 0)
+                    (concat "`" (concat fname "` has no implicit parameters"))
+                    (concat "its implicit parameters are: " (Str:join ", " avail)) in
+                ElabState:e_fail (ElabState:err_help
+                    (ElabState:err_at (ElabState:elab_error (concat "`" (concat fname (concat "` has no implicit parameter `" (concat pn "` (or it is given twice)"))))) dummy_span)
+                    help) ;) pending ;) ;
+;
+
+# ---- applications ----
+
+let collect_app : Ast:Expr -> (Ast:Expr * List Ast:Expr)
+    = @ s ->
+        let go : Ast:Expr -> List Ast:Expr -> (Ast:Expr * List Ast:Expr)
+            = @ ? Ast:Expr:App (f * a), acc -> go f (List:Cons (a * acc))
+                ? h, acc -> (h * reverse acc) ;
+        in go s [] ;
+;
+
+let is_named_arg : Ast:Expr -> Bool
+    = @ ? Ast:Expr:Named _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let partition_named : List Ast:Expr -> (List Ast:Expr * List Ast:Expr)
+    = @ args ->
+        foldl (@ acc, a ->
+            cond (is_named_arg a)
+                (append_one a (fst acc) * rst acc)
+                (fst acc * append_one a (rst acc)) ;) ([] * []) args ;
+;
+
+let match_src_of : Ast:Expr -> Maybe MatchSrc
+    = @ ? Ast:Expr:Case cs -> Maybe:Val (Matching:MatchSrc:E cs)
+        ? Ast:Expr:Clauses cs -> Maybe:Val (Matching:MatchSrc:T cs)
+        ? _ -> Maybe:Nil ;
+;
+
+let elab_app : CheckCtx -> Ast:Expr -> Maybe Value -> E (Term * Value)
+    = @ cx, s, expected -> elab_app_once cx s expected ;
+;
+
+let ctor_entry_in_data : ElabState:Elab -> Terms:Name -> String -> Maybe ElabState:GEntry
+    = @ e, data, ctor ->
+        apply_fn (@ ? Maybe:Nil -> Maybe:Nil
+           ? Maybe:Val d ->
+                apply_fn (@ ? Maybe:Nil -> Maybe:Nil
+                   ? Maybe:Val i ->
+                        apply_fn (@ ? Maybe:Val bs -> Maybe:Val (ElabState:GCtor (data * i * bs))
+                           ? Maybe:Nil -> Maybe:Nil ;)
+                            (find_ctor_binders data i (HashMap:values (ElabState:elab_globals e))) ;) ;)
+            (ctor_index ctor (Data:data_ctors (maybe_or (DataDecl:DataDecl ("" * 0 * Terms:type_int * [] * [] * Levels:zero)) (get_data_decl e data))) 0) ;
+;
+
+let ctor_index : String -> List CtorDecl -> Int -> Maybe Int
+    = @ ? _, [], _ -> Maybe:Nil
+        ? name, List:Cons (c * cs), i ->
+            cond (eq (Data:ctor_name c) name) (Maybe:Val i) (ctor_index name cs (add i 1)) ;
+;
+
+let find_ctor_binders : Terms:Name -> Int -> List ElabState:GEntry -> Maybe (List ElabState:Binder)
+    = @ data, idx, entries ->
+        foldl (@ acc, entry ->
+            apply_fn (@ ? ElabState:GCtor (dd * ii * bs) ->
+                    cond (and (eq dd data) (eq ii idx)) (Maybe:Val bs) acc
+               ? _ -> acc ;) entry ;) Maybe:Nil entries ;
+;
+
+let expected_data_head : CheckCtx -> Value -> Span -> E Terms:Name
+    = @ cx, exp, sp ->
+        let go : Value -> Int -> E Terms:Name
+            = @ cur, n ->
+                whnf cur > bind (@ f ->
+                apply_fn (@ ? Value:VData (name * _ * _) -> pure name
+                   ? Value:VPi (_ * _ * cl) ->
+                        cond (lse n 0)
+                            (expected_head_fail cx f sp)
+                            (ElabState:e_lift_n (Nbe:inst cl (Values:var (Check:ctx_depth cx))) > bind (@ next -> go next (pred n) ;))
+                   ? Value:VNeutral (Head:HMeta _ * _) ->
+                        eerr sp "cannot infer the constructor type; write `Type:Ctor`"
+                   ? _ -> expected_head_fail cx f sp ;) f ;) ;
+        in go exp 64 ;
+;
+
+let expected_head_fail : CheckCtx -> Value -> Span -> E Terms:Name
+    = @ cx, v, sp ->
+        show_in cx v > bind (@ shown ->
+            eerr sp (concat "expected a data type for `:Ctor`, found `" (concat shown "`; write `Type:Ctor`")) ;
+        ) ;
+;
+
+let last_binder : List ElabState:Binder -> Maybe ElabState:Binder
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (b * rest) -> cond (eq (len rest) 0) (Maybe:Val b) (last_binder rest) ;
+;
+
+let last_is_explicit : List ElabState:Binder -> Bool
+    = @ bs -> apply_fn (@ ? Maybe:Val ElabState:Explicit -> Bool:True
+                  ? _ -> Bool:False ;) (last_binder bs) ;
+;
+
+let resolve_inferred_ctor : CheckCtx -> String -> Value -> Span -> E (ElabState:GEntry * Terms:Name * Int * Bool)
+    = @ cx, name, exp, sp ->
+        let ctor = apply_fn (@ ? Maybe:Val c -> c
+                      ? Maybe:Nil -> name ;) (Str:strip_prefix ":" name) in
+        whnf exp > bind (@ w ->
+        apply_fn (@ ? Value:VNeutral (Head:HMeta _ * _) ->
+                eerr sp "cannot infer the constructor type; write `Type:Ctor`"
+           ? _ ->
+                expected_data_head cx exp sp > bind (@ dname ->
+                ElabState:e_get > bind (@ e ->
+                apply_fn (@ ? Maybe:Nil -> eerr sp (concat "data type `" (concat dname (concat "` has no constructor `" (concat ctor "`"))))
+                   ? Maybe:Val entry ->
+                        let idx = apply_fn (@ ? ElabState:GCtor (_ * i * _) -> i
+                                     ? _ -> -1 ;) entry in
+                        let binders = apply_fn (@ ? ElabState:GCtor (_ * _ * bs) -> bs
+                                          ? _ -> [] ;) entry in
+                        let has_field = cond (HashMap:member (dname * idx) (ElabState:elab_ctor_fields e))
+                            (maybe_or Bool:False (HashMap:get (dname * idx) (ElabState:elab_ctor_fields e)))
+                            (last_is_explicit binders) in
+                        pure (entry * dname * idx * has_field ) ;) (ctor_entry_in_data e dname ctor) ;) ;) ;) w ;) ;
+;
+
+let is_pi_or_meta : Value -> Bool
+    = @ ? Value:VPi _ -> Bool:True
+        ? Value:VNeutral (Head:HMeta _ * _) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let type_level_arg : Ast:Expr -> Maybe Int
+    = @ ? Ast:Expr:Num digits -> Maybe:Val (digits_to_int digits)
+        ? Ast:Expr:Lit (Ast:Literal:LInt n) -> cond (gre n 0) (Maybe:Val n) Maybe:Nil
+        ? _ -> Maybe:Nil ;
+;
+
+let elab_app_once : CheckCtx -> Ast:Expr -> Maybe Value -> E (Term * Value)
+    = @ cx, s, expected ->
+        let collected = collect_app s in
+        let head = fst collected in
+        let args0 = rst collected in
+        let parts = partition_named args0 in
+        let named = fst parts in
+        let args = rst parts in
+        let type_head = apply_fn (@ ? Ast:Expr:Qual q -> Maybe:Val (join_colon q)
+                            ? _ -> Maybe:Nil ;) head in
+        let handle_type_n =
+            apply_fn (@ ? Maybe:Val n ->
+                    cond (and (eq n "Type") (is_empty_maybe (local_level cx "Type")))
+                        (apply_fn (@ ? (List:Cons (arg * []) * _) ->
+                                apply_fn (@ ? Maybe:Val lvl ->
+                                        pure (Maybe:Val (Term:TType (Levels:konst lvl) * Value:VType (Levels:succ_level (Levels:konst lvl))))
+                                   ? Maybe:Nil -> eerr dummy_span "the level of `Type` must be a number" ;) (type_level_arg arg)
+                           ? ([] * _) -> eerr dummy_span "`Type` takes one level argument: `Type 0`, `Type 1`, ..." ;) (args * named))
+                        (pure Maybe:Nil)
+               ? Maybe:Nil -> pure Maybe:Nil ;) type_head in
+        handle_type_n > bind (@ tn ->
+        apply_fn (@ ? Maybe:Val r -> pure r
+           ? Maybe:Nil ->
+                let inferred_head = apply_fn (@ ? Ast:Expr:Qual q ->
+                                        let n = join_colon q in
+                                        cond (Str:starts_with ":" n) (Maybe:Val n) Maybe:Nil
+                                    ? Ast:Expr:Lit (Ast:Literal:LCtor q) ->
+                                        cond (and (eq (len q) 1) (Str:starts_with ":" (nth_or q 0 ""))) (Maybe:Val (nth_or q 0 "")) Maybe:Nil
+                                    ? _ -> Maybe:Nil ;) head in
+                apply_fn (@ ? Maybe:Val n ->
+                        cond (not (eq (len named) 0))
+                            (eerr dummy_span "`[name = ..]` implicit arguments cannot be passed to an inferred constructor")
+                            (apply_fn (@ ? Maybe:Nil -> eerr dummy_span (concat "cannot infer the constructor type for `" (concat n "`; write `Type:Ctor`"))
+                                ? Maybe:Val exp ->
+                                    resolve_inferred_ctor cx n exp dummy_span > bind (@ rc ->
+                                        infer_global_entry cx (fst (fst (fst rc))) ;) ;) expected)
+                   ? Maybe:Nil ->
+                        cond (eq (len named) 0)
+                            (infer cx head)
+                            (infer_head_named cx head named) ;) inferred_head > bind (@ hd ->
+                propagate_expected cx args expected (rst hd) > bind (@ ignored ->
+                    elab_args cx (fst hd) (rst hd) args 0 (len args) ;) ;) ;) tn ;) ;
+;
+
+let propagate_expected : CheckCtx -> List Ast:Expr -> Maybe Value -> Value -> E Unit
+    = @ cx, args, expected, fty0 ->
+        apply_fn (@ ? Maybe:Nil -> pure unit
+           ? Maybe:Val exp ->
+                ElabState:mark > bind (@ mark0 ->
+                    let go : Value -> List Ast:Expr -> E (Bool * Value)
+                        = @ ? ty, [] -> pure (Bool:True * ty)
+                            ? ty, List:Cons (_ * rest) ->
+                                whnf ty > bind (@ f ->
+                                apply_fn (@ ? Value:VPi (_ * _ * c) ->
+                                        ElabState:fresh_meta_ty cx > bind (@ ph ->
+                                        ElabState:e_lift_n (Nbe:inst c ph) > bind (@ ty2 -> go ty2 rest ;) ;)
+                                   ? _ -> pure (Bool:False * ty ) ;) f ;) ;
+                    in
+                    go fty0 args > bind (@ r ->
+                        cond (fst r)
+                            (ElabState:e_catch (Unify:unify (Check:ctx_depth cx) (rst r) exp) > bind (@ u ->
+                                apply_fn (@ ? Either:Left _ -> ElabState:rollback mark0
+                                   ? Either:Right _ -> pure unit ;) u ;))
+                            (pure unit) ;) ;) ;) expected ;
+;
+
+let settle_arity : Value -> Int -> E Value
+    = @ f, remaining ->
+        cond (is_pi_or_meta f)
+            (pure f)
+            (Unify:blocking_arity_meta f > bind (@ b ->
+                apply_fn (@ ? Maybe:Nil -> pure f
+                   ? Maybe:Val _ ->
+                        at_error dummy_span (Unify:retry_postponed) > bind (@ ignored ->
+                        at_error dummy_span (Unify:narrow_postponed Bool:False 0) > bind (@ did ->
+                        cond did (at_error dummy_span (Unify:retry_postponed)) (pure unit) > bind (@ ignored ->
+                        whnf f > bind (@ f2 ->
+                        cond (is_pi_or_meta f2)
+                            (pure f2)
+                            (Unify:arity_from_args f2 remaining > bind (@ settled ->
+                            cond settled (whnf f2) (pure f2) ;)) ;) ;) ;) ;) ;) b ;)) ;
+;
+
+let arg_for_pi : CheckCtx -> Term -> Ast:Expr -> Value -> Closure Value -> E (Term * Value)
+    = @ cx, ft, arg, dom, cl ->
+        check cx arg dom > bind (@ at ->
+        ElabState:e_lift_k (Check:closure_uses_arg cl) > bind (@ uses ->
+        let mav = cond uses
+            (ElabState:e_lift_n (Nbe:eval (Check:ctx_env cx) at))
+            (pure (Values:var (Check:ctx_depth cx))) in
+        mav > bind (@ av ->
+        ElabState:e_lift_n (Nbe:inst cl av) > bind (@ fty2 ->
+        at_error dummy_span (Unify:retry_postponed) > bind (@ ignored ->
+        at_error dummy_span (Classes:solve_goals Bool:False) > bind (@ ignored ->
+            pure (Term:TApp (ft * at) * fty2) ;) ;) ;) ;) ;) ;) ;
+;
+
+let arg_for_meta : CheckCtx -> Term -> Ast:Expr -> Value -> E (Term * Value)
+    = @ cx, ft, arg, f1 ->
+        ElabState:fresh_meta_ty cx > bind (@ dom ->
+        let cx2 = Check:ctx_bind cx "_" dom Qty:QMany in
+        ElabState:fresh_meta cx2 > bind (@ cod ->
+        let cl = Closure:Closure (Check:ctx_env cx * fst cod) in
+        let pi = Value:VPi (Qty:QMany * dom * cl) in
+        at_error dummy_span (Unify:unify (Check:ctx_depth cx) f1 pi) > bind (@ ignored ->
+        arg_for_pi cx ft arg dom cl ;) ;) ;) ;
+;
+
+let value_arg_dispatch : CheckCtx -> Term -> Ast:Expr -> Value -> E (Term * Value)
+    = @ ? cx, ft, arg, Value:VPi (_ * dom0 * cl0) -> arg_for_pi cx ft arg dom0 cl0
+        ? cx, ft, arg, v $ Value:VNeutral (Head:HMeta _ * _) -> arg_for_meta cx ft arg v
+        ? cx, ft, arg, f1 ->
+            show_in cx f1 > bind (@ shown ->
+                eerr dummy_span (concat "`" (concat (Terms:show_term ft) (concat "` is applied to too many arguments: it has type `" (concat shown "`")))) ;) ;
+;
+
+let elab_arg_step : CheckCtx -> Term -> Value -> Ast:Expr -> Int -> Int -> E (Term * Value)
+    = @ cx, ft, fty, arg, i, nargs ->
+        whnf fty > bind (@ f0 ->
+        settle_arity f0 (sub nargs i) > bind (@ f1 ->
+            value_arg_dispatch cx ft arg f1 ;) ;) ;
+;
+
+let elab_args : CheckCtx -> Term -> Value -> List Ast:Expr -> Int -> Int -> E (Term * Value)
+    = @ ? cx, ft, fty, [], i, nargs -> pure (ft * fty)
+        ? cx, ft, fty, List:Cons (arg * rest), i, nargs ->
+            elab_arg_step cx ft fty arg i nargs > bind (@ r ->
+                elab_args cx (fst r) (rst r) rest (add i 1) nargs ;) ;
+;
+
+# ---- checking ----
+
+export check
+let check : CheckCtx -> Ast:Expr -> Value -> E Term
+    = @ cx, s, expected ->
+        whnf expected > bind (@ exp -> check_inner cx s exp ;) ;
+;
+
+let check_inner : CheckCtx -> Ast:Expr -> Value -> E Term
+    = @ ? cx, Ast:Expr:Qual q, exp ->
+            let n = join_colon q in
+            cond (Str:starts_with ":" n)
+                (check_inferred_ctor cx n exp)
+                (infer_then_subsume cx (Ast:Expr:Qual q) exp)
+        ? cx, Ast:Expr:TVar n, exp ->
+            cond (Str:starts_with ":" n)
+                (check_inferred_ctor cx n exp)
+                (infer_then_subsume cx (Ast:Expr:TVar n) exp)
+        ? cx, Ast:Expr:Lit (Ast:Literal:LCtor q), exp ->
+            cond (and (eq (len q) 1) (Str:starts_with ":" (nth_or q 0 "")))
+                (check_inferred_ctor cx (nth_or q 0 "") exp)
+                (infer_then_subsume cx (Ast:Expr:Lit (Ast:Literal:LCtor q)) exp)
+        ? cx, Ast:Expr:Lam (x * body), exp ->
+            apply_fn (@ ? Value:VPi (q * dom * cl) ->
+                    let cx2 = Check:ctx_bind cx x dom q in
+                    ElabState:e_lift_n (Nbe:inst cl (Values:var (Check:ctx_depth cx))) > bind (@ ret ->
+                    check cx2 body ret > bind (@ bt -> pure (Term:TLam (q * x * bt) ) ;) ;)
+               ? _ -> infer_then_subsume cx (Ast:Expr:Lam (x * body)) exp ;) exp
+        ? cx, Ast:Expr:Let (x * ann * val * body), exp ->
+            let_head cx ann val > bind (@ h ->
+            let tt = fst h in
+            let vt = fst (rst h) in
+            let vty = rst (rst h) in
+            ElabState:e_lift_n (Nbe:eval (Check:ctx_env cx) vt) > bind (@ vv ->
+            let cx2 = Check:ctx_define cx x vty vv in
+            check cx2 body exp > bind (@ bt ->
+                pure (Term:TLet (x * tt * vt * bt) ) ;) ;) ;)
+        ? cx, Ast:Expr:Prod (a * b), exp ->
+            apply_fn (@ ? Value:VSigma (_ * dom * cl) ->
+                    check cx a dom > bind (@ at ->
+                    ElabState:e_lift_n (Nbe:eval (Check:ctx_env cx) at) > bind (@ av ->
+                    ElabState:e_lift_n (Nbe:inst cl av) > bind (@ bty ->
+                    check cx b bty > bind (@ bt -> pure (Term:TPair (at * bt) ) ;) ;) ;) ;)
+               ? _ -> infer_then_subsume cx (Ast:Expr:Prod (a * b)) exp ;) exp
+        ? cx, Ast:Expr:Hole, exp -> ElabState:fresh_meta cx > map (@ p -> fst p ;)
+        ? cx, Ast:Expr:Case cs, exp -> Matching:elab_match_check cx (Matching:MatchSrc:E cs) exp dummy_span
+        ? cx, Ast:Expr:Clauses cs, exp -> Matching:elab_match_check cx (Matching:MatchSrc:T cs) exp dummy_span
+        ? cx, Ast:Expr:Lit (Ast:Literal:LInt n), exp ->
+            cond (is_nat exp)
+                (cond (ls n 0)
+                    (eerr dummy_span "a negative number where a `Nat` is expected")
+                    (pure (lit_nat_t n)))
+                (infer_then_subsume cx (Ast:Expr:Lit (Ast:Literal:LInt n)) exp)
+        ? cx, Ast:Expr:App (f * a), exp ->
+            apply_fn (@ ? Maybe:Val src -> elab_match_app cx src a exp
+               ? Maybe:Nil ->
+                    elab_app cx (Ast:Expr:App (f * a)) (Maybe:Val exp) > bind (@ r ->
+                        subsume cx (rst r) exp dummy_span > bind (@ ignored -> pure (fst r) ;) ;) ;)
+                (match_src_of f)
+        ? cx, s, exp -> infer_then_subsume cx s exp ;
+;
+
+let check_inferred_ctor : CheckCtx -> String -> Value -> E Term
+    = @ cx, n, exp ->
+        resolve_inferred_ctor cx n exp dummy_span > bind (@ rc ->
+        let entry = fst (fst (fst rc)) in
+        let has_field = rst (rst (rst rc)) in
+        cond (and has_field (is_data_value exp))
+            (let ctor = maybe_or n (Str:strip_prefix ":" n) in
+             eerr dummy_span (concat "constructor `" (concat ctor (concat "` needs a field; write `" (concat n " (...)`")))))
+            (infer_global_entry cx entry > bind (@ r ->
+                subsume cx (rst r) exp dummy_span > bind (@ ignored -> pure (fst r) ;) ;)) ;) ;
+;
+
+let is_data_value : Value -> Bool
+    = @ ? Value:VData _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let infer_then_subsume : CheckCtx -> Ast:Expr -> Value -> E Term
+    = @ cx, s, exp ->
+        infer cx s > bind (@ r ->
+            subsume cx (rst r) exp dummy_span > bind (@ ignored -> pure (fst r) ;) ;) ;
+;
+
+export subsume
+let subsume : CheckCtx -> Value -> Value -> Span -> E Unit
+    = @ cx, actual, expected, sp ->
+        whnf actual > bind (@ a ->
+        whnf expected > bind (@ e ->
+        apply_fn (@ ? (Value:VType l1 * Value:VType l2) ->
+                at_error sp (ElabState:e_lift_k (Conv:level_leq l1 l2 "cumulativity"))
+           ? (Value:VPi (_ * d1 * c1) * Value:VPi (_ * d2 * c2)) ->
+                unify_expect cx d2 d1 sp > bind (@ ignored ->
+                let x = Values:var (Check:ctx_depth cx) in
+                ElabState:e_lift_n (Nbe:inst c1 x) > bind (@ r1 ->
+                ElabState:e_lift_n (Nbe:inst c2 x) > bind (@ r2 ->
+                let cx2 = Check:ctx_bind cx "_" d1 Qty:QMany in
+                subsume cx2 r1 r2 sp ;) ;) ;)
+           ? _ -> unify_expect cx expected actual sp ;) (a * e) ;) ;) ;
+;
+
+let same_err_kind : ElabState:ErrKind -> ElabState:ErrKind -> Bool
+    = @ ? ElabState:General, ElabState:General -> Bool:True
+        ? ElabState:Occurs, ElabState:Occurs -> Bool:True
+        ? ElabState:Scope, ElabState:Scope -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+export unify_expect
+let unify_expect : CheckCtx -> Value -> Value -> Span -> E Unit
+    = @ cx, expected, actual, sp ->
+        ElabState:e_catch (Unify:unify (Check:ctx_depth cx) expected actual) > bind (@ u ->
+        apply_fn (@ ? Either:Right _ -> at_error sp (Unify:retry_postponed)
+           ? Either:Left e ->
+                show_in cx expected > bind (@ se ->
+                show_in cx actual > bind (@ sa ->
+                let is_occurs = same_err_kind (ElabState:error_kind e) ElabState:Occurs in
+                let base = concat "type mismatch: expected `" (concat se (concat "`, found `" (concat sa "`"))) in
+                let msg2 = cond is_occurs
+                    (concat "cannot construct an infinite type: expected `" (concat se (concat "`, found `" (concat sa "`"))))
+                    base in
+                let er0 = ElabState:err_kind (ElabState:err_at (ElabState:elab_error msg2) sp) (ElabState:error_kind e) in
+                let er = cond (and (not is_occurs) (not (Str:starts_with "cannot unify" (ElabState:error_msg e))))
+                    (ElabState:err_help er0 (ElabState:error_msg e))
+                    er0 in
+                ElabState:e_fail er ;) ;) ;) u ;) ;
+;
+
+# ---- match application and helpers ----
+
+let elab_match_app : CheckCtx -> MatchSrc -> Ast:Expr -> Value -> E Term
+    = @ cx, src, arg, res ->
+        infer cx arg > bind (@ r ->
+        let at = fst r in
+        let aty = rst r in
+        ElabState:e_lift_n (Nbe:quote (add (Check:ctx_depth cx) 1) res) > bind (@ res_t ->
+        let pi = Value:VPi (Qty:QMany * aty * Closure:Closure (Check:ctx_env cx * res_t)) in
+        Matching:elab_match_check cx src pi dummy_span > bind (@ m ->
+        ElabState:e_lift_n (Nbe:quote (Check:ctx_depth cx) pi) > bind (@ pi_t ->
+            pure (Term:TApp (annotate m pi_t * at)) ;) ;) ;) ;) ;
+;
+
+let let_head : CheckCtx -> Maybe Ast:Expr -> Ast:Expr -> E (Term * Term * Value)
+    = @ cx, ann, val ->
+        apply_fn (@ ? Maybe:Val t ->
+                infer_sort cx t > bind (@ r ->
+                let tt = fst r in
+                ElabState:e_lift_n (Nbe:eval (Check:ctx_env cx) tt) > bind (@ tv ->
+                check cx val tv > bind (@ vt ->
+                    pure (tt * vt * tv ) ;) ;) ;)
+           ? Maybe:Nil ->
+                infer cx val > bind (@ r ->
+                let vt = fst r in
+                let vty = rst r in
+                ElabState:e_lift_n (Nbe:quote (Check:ctx_depth cx) vty) > bind (@ tt ->
+                    pure (tt * vt * vty ) ;) ;) ;) ann ;
+;

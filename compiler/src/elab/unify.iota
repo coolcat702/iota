@@ -1,0 +1,1646 @@
+module Unify |=
+
+# Unification (`src/elab/unify.rs`): Miller pattern unification with pruning, first-order
+# approximation against rigid heads, flex-flex, arithmetic cancellation and postponed
+# constraints. The Rust methods on `Elab` become `E` state actions here.
+#
+# Differences from `unify.rs`:
+#   - No `Rc::ptr_eq` or `BigUint`: values are compared structurally and Nat literals are `Int`.
+#   - `show` is `Nbe:show_value`; level equality is two `Conv:level_leq` calls.
+#   - Telescope helpers read the kernel's `DataDecl`/`CtorDecl` tables directly.
+
+import state.iota
+import classes.iota
+import ../dtt/conv.iota
+import ../dtt/level.iota
+import ../dtt/term.iota
+import ../dtt/value.iota
+import ../dtt/nbe.iota
+import ../dtt/kernel.iota
+import ../dtt/data.iota
+import ../dtt/namemap.iota
+import ../parser/lexer.iota
+import std/str.iota
+import std/hashmap.iota
+import std/hashset.iota
+
+# ---- small helpers ----
+
+let nil_list : [a : Type] -> List a -> Bool
+    = @ ? [] -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let min_int : Int -> Int -> Int
+    = @ a, b -> cond (ls a b) a b ;
+;
+
+let mem_int : Int -> List Int -> Bool
+    = @ ? x, [] -> Bool:False
+        ? x, List:Cons (y * ys) -> cond (eq x y) Bool:True (mem_int x ys) ;
+;
+
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let nil_maybe : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let either_ok : [a : Type] -> Either ElabError a -> Bool
+    = @ ? Either:Right _ -> Bool:True
+        ? Either:Left _ -> Bool:False ;
+;
+
+let either_err : [a : Type] -> Either ElabError a -> ElabError
+    = @ ? Either:Left e -> e
+        ? Either:Right _ -> ElabState:elab_error "" ;
+;
+
+let catch_bool : [a : Type] -> E (Either ElabError a) -> E Bool
+    = @ p -> e_catch p > map (@ r -> either_ok r ;) ;
+;
+
+let show_val : Int -> Value -> E String
+    = @ d, v -> e_lift_n (Nbe:show_value d v []) ;
+;
+
+let force_val : Value -> E Value
+    = @ v -> e_lift_n (Nbe:force v) ;
+;
+
+let apply_val : Value -> Value -> E Value
+    = @ f, a -> e_lift_n (Nbe:apply f a) ;
+;
+
+let inst_val : Closure Value -> Value -> E Value
+    = @ c, a -> e_lift_n (Nbe:inst c a) ;
+;
+
+let eval_val : Env Value -> Term -> E Value
+    = @ env, t -> e_lift_n (Nbe:eval env t) ;
+;
+
+let level_eq : Level -> Level -> E Unit
+    = @ a, b -> e_lift_k (
+        Conv:level_leq a b "equal levels"
+        > then (Conv:level_leq b a "equal levels")
+      ) ;
+;
+
+let level_eq_list : List Level -> List Level -> E Unit
+    = @ ? [], [] -> pure unit
+        ? List:Cons (x * xs), List:Cons (y * ys) ->
+            level_eq x y > then (level_eq_list xs ys)
+        ? _, _ -> pure unit ;
+;
+
+let mismatch : Int -> Value -> Value -> E ElabError
+    = @ d, a, b ->
+        show_val d a > bind (@ sa ->
+            show_val d b > bind (@ sb ->
+                let msg = concat "cannot unify `" (concat sa (concat "` with `" (concat sb "`"))) in
+                pure (ElabState:elab_error msg) ;
+            ) ;
+        ) ;
+;
+
+let mismatch_err : Int -> Value -> Value -> E Unit
+    = @ d, a, b -> mismatch d a b > bind (@ er -> e_fail er;) ;
+;
+
+let kind_is_general : ErrKind -> Bool
+    = @ ? ErrKind:General -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_meta_neutral : Value -> Bool
+    = @ ? Value:VNeutral (Head:HMeta _ * _), -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_neutral : Value -> Bool
+    = @ ? Value:VNeutral _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let neutral_parts : Value -> (Head Value * List (Elim Value))
+    = @ ? Value:VNeutral (h * sp) -> (h * sp)
+        ? _ -> (Head:HPrim Prim:NatAdd * []) ;
+;
+
+let meta_parts : Value -> (Int * List (Elim Value))
+    = @ ? Value:VNeutral (Head:HMeta m * sp) -> (m * sp)
+        ? _ -> (0 * []) ;
+;
+
+let meta_sol_entry : Maybe MetaEntry -> Maybe Value
+    = @ ? Maybe:Nil -> Maybe:Nil
+        ? Maybe:Val (MetaEntry:MetaEntry (_ * s)) -> s ;
+;
+
+let meta_solved : Int -> E (Maybe Value)
+    = @ m -> e_get > map (@ e ->
+        meta_sol_entry (IntMap:get m (Kern:ctx_metas (Conv:k_ctx (ElabState:elab_k e)))) ;
+    ) ;
+;
+
+let push_postponed : Postponed -> E Unit
+    = @ p -> e_get > bind (@ e ->
+        e_put (ElabState:with_postponed (ElabState:append_one p (ElabState:elab_postponed e)) e) ;
+    ) ;
+;
+
+let postpone : Int -> Value -> Value -> E Unit
+    = @ d, a, b -> push_postponed (Postponed:Postponed (d * a * b)) ;
+;
+
+# ---- force_meta ----
+
+export UnifyRec
+let UnifyRec : Type = Int -> Value -> Value -> E Unit;
+
+export force_meta
+let force_meta : Value -> E Value
+    = @ v ->
+        cond (is_meta_neutral v)
+            (let p = meta_parts v in
+             meta_solved (fst p) > bind (@ sol ->
+                 cond (nil_maybe sol)
+                     (pure v)
+                     (e_lift_n (Nbe:apply_spine (maybe_val v sol) (rst p)) > bind force_meta);))
+            (pure v) ;
+;
+
+# ---- pattern spines ----
+
+let is_app : Elim Value -> Bool
+    = @ ? Elim:ElApp _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let app_arg : Elim Value -> Value
+    = @ ? Elim:ElApp a -> a
+        ? _ -> Value:VLit (Lit:LNat 0) ;
+;
+
+let written_var : Value -> Maybe Int
+    = @ ? Value:VNeutral (Head:HVar l * []), -> Maybe:Val l
+        ? _ -> Maybe:Nil ;
+;
+
+let pattern_vars : List (Elim Value) -> E (Maybe (List Int))
+    = @ sp -> pattern_vars_go sp [] ;
+;
+
+let pattern_vars_go : List (Elim Value) -> List Int -> E (Maybe (List Int))
+    = @ ? [], acc -> pure (Maybe:Val (reverse acc))
+        ? List:Cons (e * es), acc ->
+            cond (is_app e)
+                (force_meta (app_arg e) > bind (@ v ->
+                 let w = written_var v in
+                 cond (nil_maybe w)
+                     (pure Maybe:Nil)
+                     (let l = maybe_val 0 w in
+                      cond (mem_int l acc)
+                          (pure Maybe:Nil)
+                          (pattern_vars_go es (List:Cons (l * acc))));))
+                (pure Maybe:Nil) ;
+;
+
+# ---- PRen ----
+
+export PRen
+let PRen : Type
+    = PRen
+& PRen : (Int * Int * Int * HashMap Int Int) -> PRen
+;
+
+let pren_occ : PRen -> Int
+    = @ ? PRen:PRen (o * _ * _ * _) -> o ;
+;
+
+let pren_dom : PRen -> Int
+    = @ ? PRen:PRen (_ * d * _ * _) -> d ;
+;
+
+let pren_cod : PRen -> Int
+    = @ ? PRen:PRen (_ * _ * c * _) -> c ;
+;
+
+let pren_ren : PRen -> HashMap Int Int
+    = @ ? PRen:PRen (_ * _ * _ * r) -> r ;
+;
+
+let pren_with_dom : Int -> PRen -> PRen
+    = @ ? d, PRen:PRen (o * _ * c * r) -> PRen:PRen (o * d * c * r) ;
+;
+
+let pren_with_cod : Int -> PRen -> PRen
+    = @ ? c, PRen:PRen (o * d * _ * r) -> PRen:PRen (o * d * c * r) ;
+;
+
+let pren_insert : Int -> Int -> PRen -> PRen
+    = @ k, v, pr -> PRen:PRen (pren_occ pr * pren_dom pr * pren_cod pr
+        * HashMap:insert k v (pren_ren pr)) ;
+;
+
+let pren_lookup : Int -> PRen -> Maybe Int
+    = @ l, pr -> HashMap:get l (pren_ren pr) ;
+;
+
+let rename_under : PRen -> Closure Value -> E Term
+    = @ pr, c ->
+        let old_cod = pren_cod pr in
+        let old_dom = pren_dom pr in
+        let pr2 = pren_insert old_cod old_dom
+            (pren_with_cod (add old_cod 1) (pren_with_dom (add old_dom 1) pr)) in
+        inst_val c (Values:var old_cod) > bind (@ body -> rename pr2 body;) ;
+;
+
+let rename : PRen -> Value -> E Term
+    = @ pr, v ->
+        e_lift_n Kern:tick > then (
+        force_val v > bind (@ fv -> rename_value pr fv;)) ;
+;
+
+let rename_value : PRen -> Value -> E Term
+    = @ ? pr, Value:VType l -> pure (Term:TType l)
+        ? pr, Value:VPi (q * a * c) ->
+            rename pr a > bind (@ a2 ->
+            rename_under pr c > bind (@ b2 ->
+                pure (Term:TPi (q * "x" * a2 * b2)) ;);)
+        ? pr, Value:VSigma (q * a * c) ->
+            rename pr a > bind (@ a2 ->
+            rename_under pr c > bind (@ b2 ->
+                pure (Term:TSigma (q * "x" * a2 * b2)) ;);)
+        ? pr, Value:VLam (q * c) ->
+            rename_under pr c > map (@ b2 -> Term:TLam (q * "x" * b2) ;)
+        ? pr, Value:VPair (a * b) ->
+            rename pr a > bind (@ a2 ->
+            rename pr b > map (@ b2 -> Term:TPair (a2 * b2) ;);)
+        ? pr, Value:VLit l -> pure (Term:TLit l)
+        ? pr, Value:VData (n * lv * args) ->
+            rename_args pr args > bind (@ ts ->
+                pure (foldl (@ t, a -> Term:TApp (t * a) ;) (Term:TData (n * lv)) ts) ;)
+        ? pr, Value:VCon (n * i * lv * args) ->
+            rename_args pr args > bind (@ ts ->
+                pure (foldl (@ t, a -> Term:TApp (t * a) ;) (Term:TCon (n * i * lv)) ts) ;)
+        ? pr, Value:VNeutral (Head:HMeta m2 * sp) -> rename_meta pr m2 sp
+        ? pr, Value:VNeutral (h * sp) -> rename_neutral pr h sp v ;
+;
+
+let rename_args : PRen -> List Value -> E (List Term)
+    = @ ? _, [] -> pure []
+        ? pr, List:Cons (a * rest) ->
+            rename pr a > bind (@ t ->
+            rename_args pr rest > map (@ ts -> List:Cons (t * ts) ;);) ;
+;
+
+let rename_meta : PRen -> Int -> List (Elim Value) -> E Term
+    = @ pr, m2, sp ->
+        cond (eq m2 (pren_occ pr))
+            (e_fail (ElabState:err_kind
+                (ElabState:elab_error "the solution would contain the metavariable itself (an infinite type)")
+                ErrKind:Occurs))
+            (rename_meta_spine pr m2 sp [] Bool:False) ;
+;
+
+let rename_meta_spine : PRen -> Int -> List (Elim Value) -> List (Maybe Term) -> Bool -> E Term
+    = @ ? pr, m2, [], acc, pruned -> rename_meta_finish pr m2 acc pruned
+        ? pr, m2, List:Cons (e * rest), acc, pruned ->
+            cond (is_app e)
+                (rename_meta_arg pr m2 rest (app_arg e) acc pruned)
+                (e_fail (ElabState:elab_error "a projection of a metavariable")) ;
+;
+
+let rename_meta_arg : PRen -> Int -> List (Elim Value) -> Value -> List (Maybe Term) -> Bool -> E Term
+    = @ pr, m2, rest, a, acc, pruned ->
+        force_meta a > bind (@ written ->
+        let w = written_var written in
+        cond (not (nil_maybe w))
+            (let l = maybe_val 0 w in
+             cond (nil_maybe (pren_lookup l pr))
+                 (rename_meta_spine pr m2 rest (ElabState:append_one Maybe:Nil acc) Bool:True)
+                 (let tl = maybe_val 0 (pren_lookup l pr) in
+                  let t = Term:TVar (sub (sub (pren_dom pr) 1) tl) in
+                  rename_meta_spine pr m2 rest (ElabState:append_one (Maybe:Val t) acc) pruned))
+            (e_catch (rename pr a) > bind (@ r ->
+                handle_renamed_arg pr m2 rest a acc pruned r;));) ;
+;
+
+let handle_renamed_arg : PRen -> Int -> List (Elim Value) -> Value -> List (Maybe Term) -> Bool -> Either ElabError Term -> E Term
+    = @ ? pr, m2, rest, a, acc, pruned, Either:Right t ->
+            rename_meta_spine pr m2 rest (ElabState:append_one (Maybe:Val t) acc) pruned
+        ? pr, m2, rest, a, acc, pruned, Either:Left er ->
+            cond (eq_scope (ElabState:error_kind er))
+                (force_meta a > bind (@ af ->
+                 cond (not (nil_maybe (written_var af)))
+                     (rename_meta_spine pr m2 rest (ElabState:append_one Maybe:Nil acc) Bool:True)
+                     (e_fail er);))
+                (e_fail er) ;
+;
+
+let eq_scope : ErrKind -> Bool
+    = @ ? ErrKind:Scope -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let rename_meta_finish : PRen -> Int -> List (Maybe Term) -> Bool -> E Term
+    = @ pr, m2, acc, pruned ->
+        let kept = filter_maybe acc in
+        let keep_idx = kept_indices acc in
+        cond pruned
+            (solve_with_kept m2 (len acc) keep_idx > bind (@ m3 ->
+                pure (apply_meta m3 kept);))
+            (pure (apply_meta m2 kept)) ;
+;
+
+let filter_maybe : [a : Type] -> List (Maybe a) -> List a
+    = @ ? [] -> []
+        ? List:Cons (Maybe:Val x * xs) -> List:Cons (x * filter_maybe xs)
+        ? List:Cons (Maybe:Nil * xs) -> filter_maybe xs ;
+;
+
+let kept_indices : List (Maybe Term) -> List Int
+    = @ m -> kept_indices_go m 0 [] ;
+;
+
+let kept_indices_go : List (Maybe Term) -> Int -> List Int -> List Int
+    = @ ? [], i, acc -> reverse acc
+        ? List:Cons (Maybe:Nil * xs), i, acc -> kept_indices_go xs (add i 1) acc
+        ? List:Cons (Maybe:Val _ * xs), i, acc -> kept_indices_go xs (add i 1) (List:Cons (i * acc)) ;
+;
+
+let apply_meta : Int -> List Term -> Term
+    = @ m, args -> foldl (@ t, a -> Term:TApp (t * a) ;) (Term:TMeta m) args ;
+;
+
+let rename_neutral : PRen -> Head Value -> List (Elim Value) -> Value -> E Term
+    = @ pr, h, sp, whole ->
+        head_to_term pr h whole > bind (@ t0 -> rename_elims pr t0 sp;) ;
+;
+
+let head_to_term : PRen -> Head Value -> Value -> E Term
+    = @ ? pr, Head:HVar l, whole ->
+            cond (nil_maybe (pren_lookup l pr))
+                (show_val (pren_cod pr) whole > bind (@ name ->
+                    e_fail (ElabState:err_kind
+                        (ElabState:elab_error (concat "`" (concat name "` is not in scope where the metavariable was created")))
+                        ErrKind:Scope);))
+                (let tl = maybe_val 0 (pren_lookup l pr) in
+                 pure (Term:TVar (sub (sub (pren_dom pr) 1) tl)))
+        ? _, Head:HGlobal (name * lv), _ -> pure (Term:TGlobal (name * lv))
+        ? _, Head:HPrim p, _ -> pure (Term:TPrim p)
+        ? _, Head:HMeta _, _ -> e_fail (ElabState:elab_error "unexpected metavariable in a spine")
+        ? _, _, _ ->
+            e_fail (ElabState:elab_error "cannot solve a metavariable through a stuck match") ;
+;
+
+let rename_elims : PRen -> Term -> List (Elim Value) -> E Term
+    = @ ? pr, t, [] -> pure t
+        ? pr, t, List:Cons (e * rest) ->
+            cond (is_app e)
+                (rename pr (app_arg e) > bind (@ a2 ->
+                 rename_elims pr (Term:TApp (t * a2)) rest;))
+                (cond (is_fst e)
+                    (rename_elims pr (Term:TFst t) rest)
+                    (rename_elims pr (Term:TSnd t) rest)) ;
+;
+
+let is_fst : Elim Value -> Bool
+    = @ ? Elim:ElFst -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+# ---- solve_with_kept ----
+
+let meta_id_of : Term -> Int
+    = @ ? Term:TMeta id -> id
+        ? Term:TApp (f * _) -> meta_id_of f
+        ? _ -> -1 ;
+;
+
+let wrap_lams : Int -> Term -> Term
+    = @ ? 0, t -> t
+        ? n, t -> Term:TLam (Qty:QMany * "x" * wrap_lams (pred n) t) ;
+;
+
+let solve_with_kept : Int -> Int -> List Int -> E Int
+    = @ m, n, kept ->
+        ElabState:fresh_meta_at 0 > bind (@ mt ->
+            let m2 = meta_id_of mt in
+            let body = foldl (@ t, i -> Term:TApp (t * Terms:var (sub (sub n 1) i)) ;) mt kept in
+            let wrapped = wrap_lams n body in
+            eval_val (Values:env_new []) wrapped > bind (@ sol ->
+                ElabState:set_solution m sol > bind (@ x -> pure m2 ;););) ;
+;
+
+# ---- solve_pattern / solve_flex / solve_nonpattern ----
+
+let enumerate_ren : List Int -> List (Int * Int)
+    = @ vars ->
+        let go : List Int -> Int -> List (Int * Int)
+            = @ ? [], i -> []
+                ? List:Cons (l * rest), i -> List:Cons ((l * i) * go rest (add i 1)) ;
+        in go vars 0
+    ;
+;
+
+let solve_pattern : Int -> Int -> List Int -> Value -> E Unit
+    = @ d, m, vars, rhs ->
+        let pr = PRen:PRen (m * len vars * d * HashMap:from_list (enumerate_ren vars)) in
+        rename pr rhs > bind (@ body ->
+            let wrapped = wrap_lams (len vars) body in
+            eval_val (Values:env_new []) wrapped > bind (@ sol ->
+                ElabState:set_solution m sol;);) ;
+;
+
+let solve_flex : UnifyRec -> Int -> Int -> List (Elim Value) -> Value -> Value -> E Unit
+    = @ rec, d, m, sp, rhs, flex ->
+        pattern_vars sp > bind (@ pv ->
+            cond (nil_maybe pv)
+                (solve_nonpattern rec d m sp rhs flex)
+                (solve_pattern d m (maybe_val [] pv) rhs);) ;
+;
+
+let longest_prefix : List (Elim Value) -> List Int -> E (List Int * List (Elim Value))
+    = @ ? [], acc -> pure (reverse acc * [])
+        ? List:Cons (e * es), acc ->
+            cond (is_app e)
+                (force_meta (app_arg e) > bind (@ v ->
+                 let w = written_var v in
+                 cond (nil_maybe w)
+                     (pure (reverse acc * List:Cons (e * es)))
+                     (let l = maybe_val 0 w in
+                      cond (mem_int l acc)
+                          (pure (reverse acc * List:Cons (e * es)))
+                          (longest_prefix es (List:Cons (l * acc))));))
+                (pure (reverse acc * List:Cons (e * es))) ;
+;
+
+let has_projection : List (Elim Value) -> Bool
+    = @ ? [] -> Bool:False
+        ? List:Cons (e * es) -> cond (is_app e) (has_projection es) Bool:True ;
+;
+
+let all_app : List (Elim Value) -> Bool
+    = @ ? [] -> Bool:True
+        ? List:Cons (e * es) -> cond (is_app e) (all_app es) Bool:False ;
+;
+
+let neutral_rigid : Head Value -> Bool
+    = @ ? Head:HMeta _ -> Bool:False
+        ? Head:HCase _ -> Bool:False
+        ? Head:HPat _ -> Bool:False
+        ? _ -> Bool:True ;
+;
+
+let split_rhs : Value -> Int -> E (Maybe (Value * List Value))
+    = @ ? Value:VData (n * lv * args), k ->
+            cond (gre (len args) k)
+                (let at = sub (len args) k in
+                 pure (Maybe:Val (Value:VData (n * lv * take at args) * drop at args)))
+                (pure Maybe:Nil)
+        ? Value:VCon (n * i * lv * args), k ->
+            cond (gre (len args) k)
+                (let at = sub (len args) k in
+                 pure (Maybe:Val (Value:VCon (n * i * lv * take at args) * drop at args)))
+                (pure Maybe:Nil)
+        ? Value:VNeutral (h * sp), k ->
+            cond (and (neutral_rigid h) (and (gre (len sp) k) (all_app sp)))
+                (let at = sub (len sp) k in
+                 pure (Maybe:Val (Value:VNeutral (h * take at sp) * map app_arg (drop at sp))))
+                (pure Maybe:Nil)
+        ? _, _ -> pure Maybe:Nil ;
+;
+
+let unify_pairs : UnifyRec -> Int -> List Value -> List Value -> E Unit
+    = @ ? rec, _, [], _ -> pure unit
+        ? rec, _, _, [] -> pure unit
+        ? rec, d, List:Cons (x * xs), List:Cons (y * ys) ->
+            rec d x y > then (unify_pairs rec d xs ys) ;
+;
+
+let solve_nonpattern : UnifyRec -> Int -> Int -> List (Elim Value) -> Value -> Value -> E Unit
+    = @ rec, d, m, sp, rhs, flex ->
+        longest_prefix sp [] > bind (@ r ->
+            let prefix = fst r in
+            let rest = rst r in
+            cond (has_projection rest)
+                (postpone d flex rhs)
+                (let rest_vals = map app_arg rest in
+                 let k = len rest_vals in
+                 force_val rhs > bind (@ frhs ->
+                 split_rhs frhs k > bind (@ split ->
+                     cond (nil_maybe split)
+                         (postpone d flex frhs)
+                         (let pair = maybe_val (Value:VLit (Lit:LNat 0) * []) split in
+                          let head = fst pair in
+                          let tail = rst pair in
+                          unify_pairs rec d rest_vals tail > then (
+                          solve_pattern d m prefix head)););));) ;
+;
+
+# ---- flex_same ----
+
+let kept_positions : List Int -> List Int -> List Int
+    = @ a, b ->
+        let go : List Int -> List Int -> Int -> List Int
+            = @ ? [], _, _ -> []
+                ? _, [], _ -> []
+                ? List:Cons (x * xs), List:Cons (y * ys), i ->
+                    cond (eq x y)
+                        (List:Cons (i * go xs ys (add i 1)))
+                        (go xs ys (add i 1)) ;
+        in go a b 0
+    ;
+;
+
+let flex_same : Int -> Int -> List (Elim Value) -> List (Elim Value) -> Value -> Value -> E Unit
+    = @ d, m, s1, s2, a, b ->
+        cond (neq (len s1) (len s2))
+            (mismatch_err d a b)
+            (pattern_vars s1 > bind (@ p1 ->
+             pattern_vars s2 > bind (@ p2 ->
+             cond (nil_maybe p1)
+                 (postpone d a b)
+                 (cond (nil_maybe p2)
+                     (postpone d a b)
+                     (let v1 = maybe_val [] p1 in
+                      let v2 = maybe_val [] p2 in
+                      cond (eq v1 v2)
+                          (pure unit)
+                          (let kept = kept_positions v1 v2 in
+                           solve_with_kept m (len v1) kept > map (@ x -> unit ;)))););)) ;
+;
+
+# ---- rigid unification ----
+
+let prim_same : Prim -> Prim -> Bool
+    = @ p, q -> eq (Terms:show_prim p) (Terms:show_prim q) ;
+;
+
+let lit_eq : Lit -> Lit -> Bool
+    = @ ? Lit:LNat a, Lit:LNat b -> eq a b
+        ? Lit:LInt a, Lit:LInt b -> eq a b
+        ? Lit:LFloat a, Lit:LFloat b -> eq a b
+        ? Lit:LChar a, Lit:LChar b -> eq a b
+        ? _, _ -> Bool:False ;
+;
+
+let is_add : Value -> Bool
+    = @ ? Value:VNeutral (Head:HPrim p * sp) ->
+            and (or (prim_same p Prim:NatAdd) (prim_same p Prim:NatMul)) (eq (len sp) 2)
+        ? _ -> Bool:False ;
+;
+
+let is_arith : Value -> Bool
+    = @ ? Value:VLit (Lit:LNat _) -> Bool:True
+        ? Value:VCon (n * 1 * _ * args) -> and (eq n "Nat") (eq (len args) 1)
+        ? Value:VNeutral (Head:HPrim p * sp) ->
+            and (or (prim_same p Prim:NatAdd) (prim_same p Prim:NatMul)) (eq (len sp) 2)
+        ? _ -> Bool:False ;
+;
+
+let cancel_add : Int -> List (Elim Value) -> E (Maybe (Value * Value))
+    = @ n, sp ->
+        cond (neq (len sp) 2)
+            (pure Maybe:Nil)
+            (cancel_add_pair n (head_elim sp) (head_elim (drop 1 sp))) ;
+;
+
+let head_elim : List (Elim Value) -> Elim Value
+    = @ ? List:Cons (e * _) -> e
+        ? [] -> Elim:ElFst ;
+;
+
+let cancel_add_pair : Int -> Elim Value -> Elim Value -> E (Maybe (Value * Value))
+    = @ n, e1, e2 ->
+        cond (and (is_app e1) (is_app e2))
+            (let x = app_arg e1 in
+             force_val (app_arg e2) > bind (@ fy ->
+                 cond (is_lit_nat fy)
+                     (let k = lit_nat_of fy in
+                      cond (gre n k)
+                          (pure (Maybe:Val (x * Values:lit_nat (sub n k))))
+                          (pure Maybe:Nil))
+                     (pure Maybe:Nil);))
+            (pure Maybe:Nil) ;
+;
+
+let is_lit_nat : Value -> Bool
+    = @ ? Value:VLit (Lit:LNat _) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let lit_nat_of : Value -> Int
+    = @ ? Value:VLit (Lit:LNat k) -> k
+        ? _ -> 0 ;
+;
+
+let is_lit : Value -> Bool
+    = @ ? Value:VLit _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let lit_of : Value -> Lit
+    = @ ? Value:VLit l -> l
+        ? _ -> Lit:LNat 0 ;
+;
+
+let unify_list : UnifyRec -> Int -> List Value -> List Value -> E Unit
+    = @ ? rec, _, [], [] -> pure unit
+        ? rec, d, List:Cons (x * xs), List:Cons (y * ys) ->
+            rec d x y > then (unify_list rec d xs ys)
+        ? rec, _, _, _ -> pure unit ;
+;
+
+let unify_rigid : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ ? rec, d, Value:VType l1, Value:VType l2 -> level_eq l1 l2
+        ? rec, d, Value:VPi (_ * d1 * c1), Value:VPi (_ * d2 * c2) ->
+            rec d d1 d2 > then (
+            let x = Values:var d in
+            inst_val c1 x > bind (@ r1 ->
+            inst_val c2 x > bind (@ r2 -> rec (add d 1) r1 r2 ;);))
+        ? rec, d, Value:VSigma (_ * d1 * c1), Value:VSigma (_ * d2 * c2) ->
+            rec d d1 d2 > then (
+            let x = Values:var d in
+            inst_val c1 x > bind (@ r1 ->
+            inst_val c2 x > bind (@ r2 -> rec (add d 1) r1 r2 ;);))
+        ? rec, d, Value:VLam (_ * c1), Value:VLam (_ * c2) ->
+            let x = Values:var d in
+            inst_val c1 x > bind (@ r1 ->
+            inst_val c2 x > bind (@ r2 -> rec (add d 1) r1 r2 ;);)
+        ? rec, d, Value:VLam (_ * c), b ->
+            let x = Values:var d in
+            inst_val c x > bind (@ r1 ->
+            apply_val b x > bind (@ r2 -> rec (add d 1) r1 r2 ;);)
+        ? rec, d, a, Value:VLam (_ * c) ->
+            let x = Values:var d in
+            inst_val c x > bind (@ r2 ->
+            apply_val a x > bind (@ r1 -> rec (add d 1) r1 r2 ;);)
+        ? rec, d, Value:VPair (a1 * b1), Value:VPair (a2 * b2) ->
+            rec d a1 a2 > then (rec d b1 b2)
+        ? rec, d, Value:VPair (a1 * b1), b ->
+            e_lift_n (Nbe:val_fst b) > bind (@ f ->
+            e_lift_n (Nbe:val_snd b) > bind (@ s ->
+                rec d a1 f > then (rec d b1 s) ;);)
+        ? rec, d, a, Value:VPair (a2 * b2) ->
+            e_lift_n (Nbe:val_fst a) > bind (@ f ->
+            e_lift_n (Nbe:val_snd a) > bind (@ s ->
+                rec d f a2 > then (rec d s b2) ;);)
+        ? rec, d, a $ Value:VLit x, b $ Value:VLit y ->
+            cond (lit_eq x y) (pure unit) (rigid_rest rec d a b)
+        ? rec, d, a $ Value:VData (n1 * l1 * a1), b $ Value:VData (n2 * l2 * a2) ->
+            cond (and (eq n1 n2) (eq (len a1) (len a2)))
+                (level_eq_list l1 l2 > then (unify_list rec d a1 a2))
+                (rigid_rest rec d a b)
+        ? rec, d, a $ Value:VCon (n1 * i1 * _ * a1), b $ Value:VCon (n2 * i2 * _ * a2) ->
+            cond (and (eq n1 n2) (and (eq i1 i2) (eq (len a1) (len a2))))
+                (unify_list rec d a1 a2)
+                (rigid_rest rec d a b)
+        ? rec, d, a, b -> rigid_rest rec d a b ;
+;
+
+let offset_unify : UnifyRec -> Int -> Value -> Value -> E Bool
+    = @ rec, d, a, b ->
+        e_lift_k (Conv:nat_residual d a b) > bind (@ r ->
+            cond (nil_maybe r)
+                (pure Bool:False)
+                (offset_res rec d a b (maybe_val (NatRes:NatResEqual) r));) ;
+;
+
+let offset_res : UnifyRec -> Int -> Value -> Value -> NatRes -> E Bool
+    = @ ? rec, d, a, b, NatRes:NatResEqual -> pure Bool:True
+        ? rec, d, a, b, NatRes:NatResClash -> mismatch_err d a b > then (pure Bool:True)
+        ? rec, d, _, _, NatRes:NatResResidual (x * y) -> rec d x y > then (pure Bool:True) ;
+;
+
+let rigid_rest : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        cond (and (or (is_add a) (is_add b)) (and (is_arith a) (is_arith b)))
+            (offset_rec d a b > bind (@ ok ->
+                cond ok (pure unit) (rigid_chain rec d a b) ;))
+            (rigid_chain rec d a b) ;
+;
+
+let nat_lit_operands : Value -> Value -> Maybe (Int * Value)
+    = @ ? Value:VLit (Lit:LNat n), Value:VCon (c * 1 * _ * List:Cons (arg * [])) ->
+            cond (and (eq c "Nat") (gr n 0)) (Maybe:Val (n * arg)) Maybe:Nil
+        ? Value:VCon (c * 1 * _ * List:Cons (arg * [])), Value:VLit (Lit:LNat n) ->
+            cond (and (eq c "Nat") (gr n 0)) (Maybe:Val (n * arg)) Maybe:Nil
+        ? _, _ -> Maybe:Nil ;
+;
+
+let add_operands : Value -> Value -> Maybe (Int * List (Elim Value))
+    = @ ? Value:VLit (Lit:LNat n), Value:VNeutral (Head:HPrim p * sp) ->
+            cond (and (prim_same p Prim:NatAdd) (eq (len sp) 2)) (Maybe:Val (n * sp)) Maybe:Nil
+        ? Value:VNeutral (Head:HPrim p * sp), Value:VLit (Lit:LNat n) ->
+            cond (and (prim_same p Prim:NatAdd) (eq (len sp) 2)) (Maybe:Val (n * sp)) Maybe:Nil
+        ? _, _ -> Maybe:Nil ;
+;
+
+let rigid_chain : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        let lit_ops = nat_lit_operands a b in
+        cond (not (nil_maybe lit_ops))
+            (let ops = maybe_val (0 * Value:VLit (Lit:LNat 0)) lit_ops in
+             rec d (Values:lit_nat (sub (fst ops) 1)) (rst ops))
+            (let add_ops = add_operands a b in
+             cond (not (nil_maybe add_ops))
+                 (let ops = maybe_val (0 * []) add_ops in
+                  cancel_add (fst ops) (rst ops) > bind (@ cr ->
+                      cond (nil_maybe cr)
+                          (rigid_chain2 rec d a b)
+                          (let pair = maybe_val (Value:VLit (Lit:LNat 0) * Value:VLit (Lit:LNat 0)) cr in
+                           rec d (fst pair) (rst pair)) ;
+                  ))
+                 (rigid_chain2 rec d a b)) ;
+;
+
+let rigid_chain2 : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        cond (and (is_neutral a) (is_neutral b))
+            (unify_neutral rec d a b)
+            (cond (or (neutral_global a) (neutral_global b))
+                (unfold_rec d a b)
+                (finish_conv d a b)) ;
+;
+
+let neutral_global : Value -> Bool
+    = @ ? Value:VNeutral (Head:HGlobal _ * _), -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+# ---- neutral equality ----
+
+let head_same : Head Value -> Head Value -> Bool
+    = @ ? Head:HVar x, Head:HVar y -> eq x y
+        ? Head:HGlobal (x * _), Head:HGlobal (y * _) -> eq x y
+        ? Head:HPrim x, Head:HPrim y -> prim_same x y
+        ? Head:HCase (StuckCase:StuckCase (d1 * _ * b1)), Head:HCase (StuckCase:StuckCase (d2 * _ * b2)) ->
+            and (eq d1 d2) (eq (len b1) (len b2))
+        ? _, _ -> Bool:False ;
+;
+
+let head_global : Head Value -> Bool
+    = @ ? Head:HGlobal _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let head_prim : Head Value -> Bool
+    = @ ? Head:HPrim _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let unify_neutral : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        let p1 = neutral_parts a in
+        let p2 = neutral_parts b in
+        let h1 = fst p1 in
+        let h2 = fst p2 in
+        let s1 = rst p1 in
+        let s2 = rst p2 in
+        cond (and (head_same h1 h2) (eq (len s1) (len s2)))
+            (ElabState:mark > bind (@ mark ->
+             e_catch (unify_neutral_body rec d h1 h2 s1 s2) > bind (@ r ->
+                 cond (either_ok r)
+                     (pure unit)
+                     (let er = either_err r in
+                      ElabState:rollback mark > bind (@ ignored ->
+                      cond (or (head_global h1) (head_prim h1))
+                          (if_global_then rec d a b)
+                          (e_fail er) ;)););))
+            (if_global_then rec d a b) ;
+;
+
+let if_global_then : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        let p1 = neutral_parts a in
+        let p2 = neutral_parts b in
+        cond (or (head_global (fst p1)) (head_global (fst p2)))
+            (unfold_rec d a b)
+            (finish_conv d a b) ;
+;
+
+let unify_neutral_body : UnifyRec -> Int -> Head Value -> Head Value -> List (Elim Value) -> List (Elim Value) -> E Unit
+    = @ rec, d, h1, h2, s1, s2 ->
+        neutral_heads d h1 h2 > then (
+        case_heads rec d h1 h2 > then (
+        neutral_elims rec d s1 s2)) ;
+;
+
+let neutral_heads : Int -> Head Value -> Head Value -> E Unit
+    = @ ? d, Head:HGlobal (_ * l1), Head:HGlobal (_ * l2) -> level_eq_list l1 l2
+        ? _, _, _ -> pure unit ;
+;
+
+let case_heads : UnifyRec -> Int -> Head Value -> Head Value -> E Unit
+    = @ ? rec, d, Head:HCase c1, Head:HCase c2 -> unify_cases rec d c1 c2
+        ? rec, _, _, _ -> pure unit ;
+;
+
+let neutral_elims : UnifyRec -> Int -> List (Elim Value) -> List (Elim Value) -> E Unit
+    = @ ? rec, _, [], [] -> pure unit
+        ? rec, d, List:Cons (Elim:ElApp p * r1), List:Cons (Elim:ElApp q * r2) ->
+            rec d p q > then (neutral_elims rec d r1 r2)
+        ? rec, d, List:Cons (Elim:ElFst * r1), List:Cons (Elim:ElFst * r2) ->
+            neutral_elims rec d r1 r2
+        ? rec, d, List:Cons (Elim:ElSnd * r1), List:Cons (Elim:ElSnd * r2) ->
+            neutral_elims rec d r1 r2
+        ? rec, _, _, _ -> e_fail (ElabState:elab_error "projections do not match") ;
+;
+
+let sc_data : StuckCase Value -> Terms:Name
+    = @ ? StuckCase:StuckCase (d * _ * _) -> d
+        ? _ -> "" ;
+;
+
+let sc_scrut : StuckCase Value -> Value
+    = @ ? StuckCase:StuckCase (_ * s * _) -> s
+        ? _ -> Value:VType (Levels:zero) ;
+;
+
+let sc_branches : StuckCase Value -> List (StuckBranch Value)
+    = @ ? StuckCase:StuckCase (_ * _ * bs) -> bs
+        ? _ -> [] ;
+;
+
+let sb_ctor : StuckBranch Value -> Int
+    = @ ? StuckBranch:StuckBranch (c * _ * _) -> c
+        ? _ -> 0 ;
+;
+
+let sb_env : StuckBranch Value -> Env Value
+    = @ ? StuckBranch:StuckBranch (_ * e * _) -> e
+        ? _ -> Values:env_new [] ;
+;
+
+let sb_body : StuckBranch Value -> Term
+    = @ ? StuckBranch:StuckBranch (_ * _ * b) -> b
+        ? _ -> Term:TVar 0 ;
+;
+
+let unify_cases : UnifyRec -> Int -> StuckCase Value -> StuckCase Value -> E Unit
+    = @ rec, d, c1, c2 ->
+        rec d (sc_scrut c1) (sc_scrut c2) > then (unify_branches rec d (sc_data c1) (sc_branches c1) (sc_branches c2)) ;
+;
+
+let unify_branch_step : UnifyRec -> Int -> Terms:Name -> StuckBranch Value -> StuckBranch Value -> List (StuckBranch Value) -> List (StuckBranch Value) -> E Unit
+    = @ rec, d, data, b1, b2, r1, r2 ->
+        e_lift_n (Nbe:field_count data (sb_ctor b1)) > bind (@ n ->
+            let e1 = push_vars (sb_env b1) d n in
+            let e2 = push_vars (sb_env b2) d n in
+            eval_val e1 (sb_body b1) > bind (@ v1 ->
+                eval_val e2 (sb_body b2) > bind (@ v2 ->
+                    rec (add d n) v1 v2 > then (unify_branches rec d data r1 r2) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let unify_branches : UnifyRec -> Int -> Terms:Name -> List (StuckBranch Value) -> List (StuckBranch Value) -> E Unit
+    = @ ? rec, _, _, [], [] -> pure unit
+        ? rec, d, data, List:Cons (b1 * r1), List:Cons (b2 * r2) ->
+            cond (neq (sb_ctor b1) (sb_ctor b2))
+                (e_fail (ElabState:elab_error "the two matches have different branches"))
+                (unify_branch_step rec d data b1 b2 r1 r2)
+        ? rec, _, _, _, _ -> e_fail (ElabState:elab_error "the two matches have different branches") ;
+;
+
+let push_vars : Env Value -> Int -> Int -> Env Value
+    = @ env, d, n -> push_vars_go env d 0 n ;
+;
+
+let push_vars_go : Env Value -> Int -> Int -> Int -> Env Value
+    = @ ? e, d, k, n -> cond (eq k n) e
+        (push_vars_go (Values:env_push e (Values:var (add d k))) d (add k 1) n) ;
+;
+
+# ---- unfold / finish_conv ----
+
+let is_unfold_head : Value -> Bool
+    = @ ? Value:VNeutral (Head:HGlobal _ * _), -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let unfold_head : Value -> E (Maybe Value)
+    = @ ? Value:VNeutral (Head:HGlobal (n * lv) * sp), ->
+            e_lift_n (Nbe:unfold_raw n lv sp)
+        ? _, _ -> pure Maybe:Nil ;
+;
+
+let unfold_unify : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        cond (is_unfold_head a)
+            (unfold_head a > bind (@ u ->
+                cond (nil_maybe u)
+                    (unfold_right rec d a b)
+                    (rec d (maybe_val a u) b);))
+            (unfold_right rec d a b) ;
+;
+
+let unfold_right : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        cond (is_unfold_head b)
+            (unfold_head b > bind (@ u ->
+                cond (nil_maybe u)
+                    (finish_conv d a b)
+                    (rec d a (maybe_val b u));))
+            (finish_conv d a b) ;
+;
+
+let finish_conv : Int -> Value -> Value -> E Unit
+    = @ d, a, b ->
+        e_lift_k (Conv:try_conv d a b) > bind (@ ok ->
+            cond ok
+                (pure unit)
+                (cond (is_stuck_neutral a)
+                    (stuck_with_metas 0 a > bind (@ sa ->
+                     cond sa (postpone d a b) (finish_conv_b d a b);))
+                    (finish_conv_b d a b));) ;
+;
+
+let is_stuck_neutral : Value -> Bool
+    = @ ? Value:VNeutral (Head:HPrim _ * _), -> Bool:True
+        ? Value:VNeutral (Head:HGlobal _ * _), -> Bool:True
+        ? Value:VNeutral (Head:HCase _ * _), -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let finish_conv_b : Int -> Value -> Value -> E Unit
+    = @ d, a, b ->
+        cond (is_stuck_neutral b)
+            (stuck_with_metas 0 b > bind (@ sb ->
+                cond sb (postpone d a b) (mismatch_err d a b);))
+            (mismatch_err d a b) ;
+;
+
+let stuck_with_metas : Int -> Value -> E Bool
+    = @ depth, v ->
+        cond (gr depth 8)
+            (pure Bool:False)
+            (force_meta v > bind (@ fv -> stuck_value (add depth 1) fv;)) ;
+;
+
+let stuck_value : Int -> Value -> E Bool
+    = @ ? depth, Value:VNeutral (Head:HMeta _ * _) -> pure Bool:True
+        ? depth, Value:VNeutral (h * sp) ->
+            cond (head_case h)
+                (case_scrut h > bind (@ sc ->
+                    cond (nil_maybe sc) (stuck_spine depth sp)
+                         (stuck_with_metas depth (maybe_val (Value:VType (Levels:zero)) sc) > bind (@ b ->
+                          cond b (pure Bool:True) (stuck_spine depth sp);));))
+                (stuck_spine depth sp)
+        ? depth, Value:VCon (_ * _ * _ * args) -> stuck_args depth args
+        ? depth, Value:VData (_ * _ * args) -> stuck_args depth args
+        ? _, _ -> pure Bool:False ;
+;
+
+let head_case : Head Value -> Bool
+    = @ ? Head:HCase _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let case_scrut : Head Value -> Maybe Value
+    = @ ? Head:HCase (StuckCase:StuckCase (_ * s * _)) -> Maybe:Val s
+        ? _ -> Maybe:Nil ;
+;
+
+let stuck_spine : Int -> List (Elim Value) -> E Bool
+    = @ ? _, [] -> pure Bool:False
+        ? depth, List:Cons (e * es) ->
+            cond (is_app e)
+                (stuck_with_metas depth (app_arg e) > bind (@ b ->
+                    cond b (pure Bool:True) (stuck_spine depth es);))
+                (stuck_spine depth es) ;
+;
+
+let stuck_args : Int -> List Value -> E Bool
+    = @ ? _, [] -> pure Bool:False
+        ? depth, List:Cons (a * as) ->
+            stuck_with_metas depth a > bind (@ b ->
+                cond b (pure Bool:True) (stuck_args depth as);) ;
+;
+
+# ---- unify entry point ----
+
+export unify
+let unify : Int -> Value -> Value -> E Unit
+    = @ d, a, b ->
+        e_lift_n Kern:tick > then (
+            force_val a > bind (@ fa ->
+                force_val b > bind (@ fb -> unify_forced unify d fa fb ;) ;
+            )
+        ) ;
+;
+
+let unify_forced : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        cond (meta_both a b)
+            (unify_meta_meta rec d a b)
+            (cond (and (is_meta_neutral a) (not (is_meta_neutral b)))
+                (solve_flex_left rec d a b)
+                (cond (and (not (is_meta_neutral a)) (is_meta_neutral b))
+                    (solve_flex_right rec d a b)
+                    (unify_rigid rec d a b))) ;
+;
+
+let meta_both : Value -> Value -> Bool
+    = @ a, b -> and (is_meta_neutral a) (is_meta_neutral b) ;
+;
+
+let unify_meta_meta : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        let p1 = meta_parts a in
+        let p2 = meta_parts b in
+        cond (eq (fst p1) (fst p2))
+            (flex_same d (fst p1) (rst p1) (rst p2) a b)
+            (ElabState:mark > bind (@ mark ->
+             e_catch (solve_flex rec d (fst p1) (rst p1) b a) > bind (@ r ->
+                 cond (either_ok r)
+                     (pure unit)
+                     (let er = either_err r in
+                      cond (kind_is_general (ElabState:error_kind er))
+                          (e_fail er)
+                          (ElabState:rollback mark > then (
+                              solve_flex rec d (fst p2) (rst p2) a b))););)) ;
+;
+
+let solve_flex_left : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        let p = meta_parts a in
+        solve_flex rec d (fst p) (rst p) b a ;
+;
+
+let solve_flex_right : UnifyRec -> Int -> Value -> Value -> E Unit
+    = @ rec, d, a, b ->
+        let p = meta_parts b in
+        solve_flex rec d (fst p) (rst p) a b ;
+;
+
+# ---- retry postponed ----
+
+export retry_postponed
+let retry_postponed : E Unit
+    = retry_postponed_loop ;
+
+let retry_postponed_loop : E Unit
+    = e_get > bind (@ e ->
+        cond (nil_list (ElabState:elab_postponed e))
+            (pure unit)
+            (let pending = ElabState:elab_postponed e in
+             let before = len (ElabState:elab_trail e) in
+             let n = len pending in
+             e_put (ElabState:with_postponed [] e) > bind (@ ignored ->
+                 run_pending pending > bind (@ ignored ->
+                     e_get > bind (@ e2 ->
+                         cond (and (eq (len (ElabState:elab_trail e2)) before)
+                                   (gre (len (ElabState:elab_postponed e2)) n))
+                             (pure unit)
+                             (retry_postponed_loop) ;
+                     ) ;
+                 ) ;
+             )) ;
+    ) ;
+
+let run_pending : List Postponed -> E Unit
+    = @ ? [] -> pure unit
+        ? List:Cons (Postponed:Postponed (d * a * b) * rest) ->
+            unify d a b > then (run_pending rest) ;
+;
+
+# ---- telescope detection ----
+
+let dummy_data : DataDecl
+    = DataDecl:DataDecl ("" * 0 * (Term:TData ("" * [])) * [] * [] * Levels:zero)
+;
+
+let dummy_ctor : CtorDecl
+    = CtorDecl:CtorDecl ("" * (Term:TType (Levels:zero)) * 0 * 0)
+;
+
+let data_of : Elab -> Terms:Name -> Maybe DataDecl
+    = @ e, n -> Names:get n (Kern:ctx_datas (Conv:k_ctx (ElabState:elab_k e))) ;
+;
+
+let count_false : List Bool -> Int
+    = @ ? [] -> 0
+        ? List:Cons (Bool:True * rest) -> count_false rest
+        ? List:Cons (Bool:False * rest) -> add 1 (count_false rest) ;
+;
+
+let ctor_at : List CtorDecl -> Int -> Maybe CtorDecl
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (c * rest), 0 -> Maybe:Val c
+        ? List:Cons (_ * rest), i -> ctor_at rest (pred i) ;
+;
+
+let skip_pis : Int -> Term -> Bool
+    = @ ? 0, _ -> Bool:True
+        ? n, Term:TPi (_ * _ * _ * c) -> skip_pis (pred n) c
+        ? _, _ -> Bool:False ;
+;
+
+let skip_n_pis : Int -> Term -> Term
+    = @ ? 0, t -> t
+        ? n, Term:TPi (_ * _ * _ * c) -> skip_n_pis (pred n) c
+        ? _, t -> t ;
+;
+
+let is_nat_data_term : Term -> Bool
+    = @ ? Term:TData (n * _) -> eq n "Nat"
+        ? _ -> Bool:False ;
+;
+
+let spine_head : Term -> Term
+    = @ ? Term:TApp (f * _) -> spine_head f
+        ? x -> x ;
+;
+
+let head_is_data : Term -> Terms:Name -> Bool
+    = @ ? Term:TData (n * _), data -> eq n data
+        ? _, _ -> Bool:False ;
+;
+
+let elem_ok_field : DataDecl -> Term -> Int -> Bool
+    = @ d, elem, erased ->
+        cond (is_type_term elem) Bool:True
+            (cond (is_var_term elem)
+                (and (eq (Data:data_nparams d) 1) (eq (var_index_of elem) erased))
+                Bool:False) ;
+;
+
+let is_type_term : Term -> Bool
+    = @ ? Term:TType _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_var_term : Term -> Bool
+    = @ ? Term:TVar _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let var_index_of : Term -> Int
+    = @ ? Term:TVar i -> i
+        ? _ -> 0 ;
+;
+
+let check_field_ty : Terms:Name -> DataDecl -> Int -> Term -> Bool
+    = @ data, d, erased, t ->
+        cond (is_pi_term t)
+            (let field = pi_dom_of t in
+             cond (is_sigma_term field)
+                 (let elem = sigma_elem_of field in
+                  let rest = sigma_rest_of field in
+                  and (elem_ok_field d elem erased) (head_is_data (spine_head rest) data))
+                 Bool:False)
+            Bool:False ;
+;
+
+let is_pi_term : Term -> Bool
+    = @ ? Term:TPi _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let pi_dom_of : Term -> Term
+    = @ ? Term:TPi (_ * _ * d * _) -> d
+        ? _ -> Term:TVar 0 ;
+;
+
+let is_sigma_term : Term -> Bool
+    = @ ? Term:TSigma _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let sigma_elem_of : Term -> Term
+    = @ ? Term:TSigma (_ * _ * e * _) -> e
+        ? _ -> Term:TVar 0 ;
+;
+
+let sigma_rest_of : Term -> Term
+    = @ ? Term:TSigma (_ * _ * _ * r) -> r
+        ? _ -> Term:TVar 0 ;
+;
+
+let walk_erased_nat : Terms:Name -> DataDecl -> Int -> Term -> Int -> Bool
+    = @ ? data, d, erased, ty, 0 -> check_field_ty data d erased ty
+        ? data, d, erased, Term:TPi (Qty:QZero * _ * dom * c), n ->
+            cond (is_nat_data_term dom)
+                (walk_erased_nat data d erased c (pred n))
+                Bool:False
+        ? _, _, _, _, _ -> Bool:False ;
+;
+
+let telescope_cons_ok : DataDecl -> Terms:Name -> Int -> CtorDecl -> Bool
+    = @ d, data, nindices, cons ->
+        let nf = Data:ctor_nfields cons in
+        let erased0 = sub nf 1 in
+        cond (ls nf 1) Bool:False
+            (cond (gr nf (add 1 nindices)) Bool:False
+                (let erased = cond (gr erased0 0) erased0 0 in
+                 let np = Data:ctor_nparams cons in
+                 cond (skip_pis np (Data:ctor_ty cons))
+                     (walk_erased_nat data d erased (skip_n_pis np (Data:ctor_ty cons)) erased)
+                     Bool:False)) ;
+;
+
+let is_telescope : Elab -> Terms:Name -> Bool
+    = @ e, data ->
+        let md = data_of e data in
+        cond (nil_maybe md) Bool:False
+            (let d = maybe_val dummy_data md in
+             let ctors = Data:data_ctors d in
+             let nindices = count_false (Data:data_mask d) in
+             let c0 = ctor_at ctors 0 in
+             let c1 = ctor_at ctors 1 in
+             cond (eq (len ctors) 2)
+                 (cond (nil_maybe c0) Bool:False
+                     (cond (neq (Data:ctor_nfields (maybe_val dummy_ctor c0)) 0) Bool:False
+                         (cond (gr (Data:data_nparams d) 1) Bool:False
+                             (cond (gr nindices 1) Bool:False
+                                 (cond (nil_maybe c1) Bool:False
+                                     (telescope_cons_ok d data nindices (maybe_val dummy_ctor c1)))))))
+                 Bool:False) ;
+;
+
+# ---- telescope solution / index tying ----
+
+let repeat_n : [a : Type] -> a -> Int -> List a
+    = @ x, n ->
+        let go : Int -> List a -> List a
+            = @ ? 0, acc -> acc
+                ? i, acc -> go (pred i) (List:Cons (x * acc)) ;
+        in go n []
+    ;
+;
+
+let telescope_loop : Int -> Terms:Name -> List Level -> List Term -> Int -> Int -> Int -> Term -> E Term
+    = @ ? _, _, _, _, _, _, 0, t -> pure t
+        ? depth, data, lv, params, erased, k, i, t ->
+            ElabState:fresh_meta_at depth > bind (@ ty ->
+                let cons = Term:TCon (data * 1 * lv) in
+                let args0 = params in
+                let args1 = cond (eq erased 1) (ElabState:append_one (Term:TLit (Lit:LNat i)) args0) args0 in
+                let args2 = ElabState:append_one (Term:TPair (ty * t)) args1 in
+                telescope_loop depth data lv params erased k (add i 1) (Terms:app_all cons args2);) ;
+;
+
+let telescope_solution : Terms:Name -> Int -> Int -> E Value
+    = @ data, depth, k ->
+        e_get > bind (@ e ->
+            telescope_solution_in e data depth k ;
+        ) ;
+;
+
+let telescope_solution_in : Elab -> Terms:Name -> Int -> Int -> E Value
+    = @ e, data, depth, k ->
+        let md = data_of e data in
+        let d = maybe_val dummy_data md in
+        let nparams = cond (nil_maybe md) 0 (Data:data_nparams d) in
+        let ctors = cond (nil_maybe md) [] (Data:data_ctors d) in
+        let c1 = ctor_at ctors 1 in
+        let nf = cond (nil_maybe c1) 0 (Data:ctor_nfields (maybe_val dummy_ctor c1)) in
+        let erased = cond (gr nf 0) (pred nf) 0 in
+        let up = cond (gr nparams 0) 1 0 in
+        let nlevels = cond (nil_maybe md) 0 (Data:data_nlevels d) in
+        let lv = repeat_n (Levels:konst up) nlevels in
+        let params = repeat_n (Term:TType (Levels:zero)) nparams in
+        let nil_t = Terms:app_all (Term:TCon (data * 0 * lv)) params in
+        telescope_loop depth data lv params erased k 0 nil_t > bind (@ t ->
+            eval_val (Values:env_new []) (wrap_lams depth t) ;
+        ) ;
+;
+
+let last_val : List Value -> Maybe Value
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (x * []) -> Maybe:Val x
+        ? List:Cons (_ * xs) -> last_val xs ;
+;
+
+let telescope_len : Value -> E (Maybe Int)
+    = @ v ->
+        force_val v > bind (@ fv -> telescope_len_v fv;) ;
+;
+
+let telescope_len_v : Value -> E (Maybe Int)
+    = @ ? v $ Value:VCon (_ * i * _ * args) ->
+            cond (eq i 0) (pure (Maybe:Val 0))
+                (let lv = last_val args in
+                 cond (nil_maybe lv) (pure Maybe:Nil)
+                     (force_val (maybe_val v lv) > bind telescope_len_pair))
+        ? _ -> pure Maybe:Nil ;
+;
+
+let telescope_len_pair : Value -> E (Maybe Int)
+    = @ ? Value:VPair (_ * rest) ->
+            telescope_len rest > bind (@ n ->
+                cond (nil_maybe n) (pure Maybe:Nil) (pure (Maybe:Val (add 1 (maybe_val 0 n))));)
+        ? _ -> pure Maybe:Nil ;
+;
+
+let tie_index : Int -> Terms:Name -> Int -> Int -> E Bool
+    = @ m, data, depth, k ->
+        e_get > bind (@ e ->
+            let md = HashMap:get m (ElabState:elab_meta_decl e) in
+            cond (nil_maybe md) (pure Bool:True)
+                (let pair = maybe_val (Value:VType (Levels:zero) * 0) md in
+                 force_val (fst pair) > bind (@ decl -> tie_index_decl data depth k decl;));) ;
+;
+
+let tie_index_decl : Terms:Name -> Int -> Int -> Value -> E Bool
+    = @ ? data, depth, k, Value:VData (name * _ * args) ->
+            cond (neq name data) (pure Bool:True)
+                (e_get > bind (@ e ->
+                    let md = data_of e data in
+                    let mask = cond (nil_maybe md) [] (Data:data_mask (maybe_val dummy_data md)) in
+                    tie_index_mask mask 0 args depth k;))
+        ? _, _, _, _ -> pure Bool:True ;
+;
+
+let tie_index_mask : List Bool -> Int -> List Value -> Int -> Int -> E Bool
+    = @ ? [], _, _, _, _ -> pure Bool:True
+        ? List:Cons (is_param * ms), i, args, depth, k ->
+            cond is_param
+                (tie_index_mask ms (add i 1) args depth k)
+                (tie_index_item ms i args depth k) ;
+;
+
+let tie_index_item : List Bool -> Int -> List Value -> Int -> Int -> E Bool
+    = @ ms, i, args, depth, k ->
+        let ma = ElabState:list_at i args in
+        cond (nil_maybe ma)
+            (tie_index_mask ms (add i 1) args depth k)
+            (catch_bool (unify depth (maybe_val (Value:VLit (Lit:LNat 0)) ma) (Values:lit_nat k))
+                > bind (@ ok ->
+                    cond ok (tie_index_mask ms (add i 1) args depth k) (pure Bool:False) ;
+                )) ;
+;
+
+export tie_solved_telescopes
+let tie_solved_telescopes : E Unit
+    = e_get > bind (@ e ->
+        let entries = HashMap:to_list (ElabState:elab_meta_decl e) in
+        tie_entries entries;) ;
+
+let tie_entries : List (Int * (Value * Int)) -> E Unit
+    = @ ? [] -> pure unit
+        ? List:Cons (entry * rest) ->
+            tie_entry (fst entry) (fst (rst entry)) (rst (rst entry)) > then (tie_entries rest) ;
+;
+
+let tie_entry : Int -> Value -> Int -> E Unit
+    = @ m, decl, depth ->
+        e_get > bind (@ e ->
+            cond (ElabState:meta_unsolved e m)
+                (pure unit)
+                (force_val decl > bind (@ f ->
+                    cond (is_data_value f)
+                        (let name = data_value_name f in
+                         cond (is_telescope e name) (tie_entry_data m name depth) (pure unit))
+                        (pure unit);));) ;
+;
+
+let is_data_value : Value -> Bool
+    = @ ? Value:VData _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let data_value_name : Value -> Terms:Name
+    = @ ? Value:VData (n * _ * _) -> n
+        ? _ -> "" ;
+;
+
+let tie_entry_data : Int -> Terms:Name -> Int -> E Unit
+    = @ m, name, depth ->
+        e_lift_n (Nbe:force (Value:VNeutral (Head:HMeta m * []))) > bind (@ s0 ->
+            force_lam_vars 0 depth s0 > bind (@ sol ->
+                telescope_len sol > bind (@ k ->
+                    cond (nil_maybe k) (pure unit)
+                        (tie_index m name depth (maybe_val 0 k) > map (@ x -> unit ;));););) ;
+;
+
+let force_lam_vars : Int -> Int -> Value -> E Value
+    = @ l, depth, sol ->
+        cond (eq l depth) (pure sol)
+            (cond (is_lam_value sol)
+                (inst_val (lam_closure sol) (Values:var l) > bind (@ next ->
+                    force_lam_vars (add l 1) depth next;))
+                (pure sol)) ;
+;
+
+let is_lam_value : Value -> Bool
+    = @ ? Value:VLam _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let lam_closure : Value -> Closure Value
+    = @ ? Value:VLam (_ * c) -> c
+        ? _ -> Closure:Closure (Values:env_new [] * Term:TVar 0) ;
+;
+
+# ---- blocking telescope meta ----
+
+export blocking_arity_meta
+let blocking_arity_meta : Value -> E (Maybe (Int * Int * Terms:Name))
+    = @ v ->
+        force_val v > bind (@ fv ->
+            cond (is_unfold_head fv)
+                (unfold_head fv > bind (@ u ->
+                    cond (nil_maybe u)
+                        (blocking_case fv)
+                        (force_val (maybe_val fv u) > bind blocking_case);))
+                (blocking_case fv);) ;
+;
+
+let blocking_case : Value -> E (Maybe (Int * Int * Terms:Name))
+    = @ ? Value:VNeutral (Head:HCase (StuckCase:StuckCase (data * scrut * _)) * _) ->
+            e_get > bind (@ e ->
+                cond (is_telescope e data)
+                    (force_meta scrut > bind (@ s -> pure (meta_arity_of s data);))
+                    (pure Maybe:Nil);)
+        ? _ -> pure Maybe:Nil ;
+;
+
+let meta_arity_of : Value -> Terms:Name -> Maybe (Int * Int * Terms:Name)
+    = @ ? Value:VNeutral (Head:HMeta m * sp), data ->
+            Maybe:Val (m * len sp * data)
+        ? _, _ -> Maybe:Nil ;
+;
+
+# ---- narrowing postponed constraints ----
+
+let postponed_depth : Postponed -> Int
+    = @ ? Postponed:Postponed (d * _ * _) -> d ;
+;
+
+let postponed_a : Postponed -> Value
+    = @ ? Postponed:Postponed (_ * a * _) -> a ;
+;
+
+let postponed_b : Postponed -> Value
+    = @ ? Postponed:Postponed (_ * _ * b) -> b ;
+;
+
+let probe_held : Postponed -> Int -> E Bool
+    = @ p, k ->
+        e_catch (unify (postponed_depth p) (postponed_a p) (postponed_b p)) > bind (@ r ->
+            cond (either_ok r)
+                (catch_bool (Classes:solve_goals Bool:False))
+                (pure Bool:False);) ;
+;
+
+let pick_k : Bool -> List Int -> List Int -> Maybe Int
+    = @ default_one, fits, open ->
+        cond (and (eq (len fits) 1) (eq (len open) 0))
+            (Maybe:Val (maybe_val 0 (ElabState:list_at 0 fits)))
+            (cond (and default_one (or (mem_int 1 fits) (mem_int 1 open)))
+                (Maybe:Val 1)
+                Maybe:Nil) ;
+;
+
+let narrow_trial : Int -> Postponed -> Terms:Name -> Int -> Int -> Bool -> List Int -> List Int -> List Goal -> E (List Int * List Int)
+    = @ k, p, data, depth, m, default_one, fits, open, goals ->
+        cond (gr k 32)
+            (pure (fits * open))
+            (cond (and (not default_one) (gr (add (len fits) (len open)) 1))
+                (pure (fits * open))
+                (ElabState:mark > bind (@ mark -> narrow_trial_sol k p data depth m default_one fits open goals mark ;))) ;
+;
+
+let narrow_trial_sol : Int -> Postponed -> Terms:Name -> Int -> Int -> Bool -> List Int -> List Int -> List Goal -> (Int * Int * Int) -> E (List Int * List Int)
+    = @ k, p, data, depth, m, default_one, fits, open, goals, mark ->
+        telescope_solution data depth k > bind (@ sol ->
+            ElabState:set_solution m sol > bind (@ ignored ->
+                tie_index m data (postponed_depth p) k > bind (@ tied ->
+                    cond (not tied)
+                        (pure Bool:False)
+                        (probe_held p depth > bind (@ held ->
+                            narrow_trial_got p data depth m default_one fits open goals mark held k ;)) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let narrow_trial_got : Postponed -> Terms:Name -> Int -> Int -> Bool -> List Int -> List Int -> List Goal -> (Int * Int * Int) -> Bool -> Int -> E (List Int * List Int)
+    = @ p, data, depth, m, default_one, fits, open, goals, mark, held, k ->
+        e_get > bind (@ em ->
+            let empty_post = nil_list (ElabState:elab_postponed em) in
+            let fits2 = cond (and held empty_post) (ElabState:append_one k fits) fits in
+            let open2 = cond (and held (not empty_post)) (ElabState:append_one k open) open in
+            ElabState:rollback mark > bind (@ ignored ->
+                e_get > bind (@ em2 ->
+                    e_put (ElabState:with_goals goals em2) > bind (@ ignored ->
+                        narrow_trial (add k 1) p data depth m default_one fits2 open2 goals ;
+                    ) ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let narrow_for_p : Bool -> Postponed -> List Postponed -> Int -> Int -> Terms:Name -> E Bool
+    = @ default_one, p, rest, m, depth, data ->
+        e_get > bind (@ e0 ->
+            let saved_post = ElabState:elab_postponed e0 in
+            let saved_goals = ElabState:elab_goals e0 in
+            e_put (ElabState:with_postponed [] e0) > bind (@ ignored ->
+                narrow_for_p_trial default_one p rest m depth data saved_post saved_goals ;
+            ) ;
+        ) ;
+;
+
+let narrow_for_p_trial : Bool -> Postponed -> List Postponed -> Int -> Int -> Terms:Name -> List Postponed -> List Goal -> E Bool
+    = @ default_one, p, rest, m, depth, data, saved_post, saved_goals ->
+        narrow_trial 0 p data depth m default_one [] [] saved_goals > bind (@ pair ->
+            narrow_for_p_restore default_one p rest m depth data saved_post
+                (pick_k default_one (fst pair) (rst pair)) ;
+        ) ;
+;
+
+let narrow_for_p_restore : Bool -> Postponed -> List Postponed -> Int -> Int -> Terms:Name -> List Postponed -> Maybe Int -> E Bool
+    = @ default_one, p, rest, m, depth, data, saved_post, pick ->
+        e_get > bind (@ e1 ->
+            e_put (ElabState:with_postponed saved_post e1) > bind (@ ignored ->
+                cond (nil_maybe pick)
+                    (narrow_go default_one rest)
+                    (narrow_for_p_pick default_one p m depth data (maybe_val 0 pick)) ;
+            ) ;
+        ) ;
+;
+
+let narrow_for_p_pick : Bool -> Postponed -> Int -> Int -> Terms:Name -> Int -> E Bool
+    = @ default_one, p, m, depth, data, k ->
+        telescope_solution data depth k > bind (@ sol ->
+            ElabState:set_solution m sol > bind (@ ignored ->
+                tie_index m data (postponed_depth p) k > bind (@ ignored ->
+                    pure Bool:True ;
+                ) ;
+            ) ;
+        ) ;
+;
+
+let narrow_go : Bool -> List Postponed -> E Bool
+    = @ ? _, [] -> pure Bool:False
+        ? default_one, List:Cons (p * rest) ->
+            blocking_arity_meta (postponed_a p) > bind (@ ma ->
+            blocking_arity_meta (postponed_b p) > bind (@ mb ->
+            let mdata = cond (nil_maybe ma) mb ma in
+            cond (nil_maybe mdata)
+                (narrow_go default_one rest)
+                (let triple = maybe_val (0 * 0 * "") mdata in
+                 let m = fst triple in
+                 let depth = fst (rst triple) in
+                 let data = rst (rst triple) in
+                 e_get > bind (@ e ->
+                 cond (ElabState:meta_unsolved e m)
+                     (narrow_for_p default_one p rest m depth data)
+                     (narrow_go default_one rest);)););) ;
+;
+
+export narrow_postponed
+let narrow_postponed : Bool -> Int -> E Bool
+    = @ default_one, from ->
+        e_get > bind (@ e ->
+            let all = ElabState:elab_postponed e in
+            narrow_go default_one (drop (min_int from (len all)) all);) ;
+;
+
+# ---- arity from arguments ----
+
+export arity_from_args
+let arity_from_args : Value -> Int -> E Bool
+    = @ f, k ->
+        blocking_arity_meta f > bind (@ md ->
+            cond (nil_maybe md)
+                (pure Bool:False)
+                (cond (or (eq k 0) (gr k 32))
+                    (pure Bool:False)
+                    (let triple = maybe_val (0 * 0 * "") md in
+                     let m = fst triple in
+                     let depth = fst (rst triple) in
+                     let data = rst (rst triple) in
+                     e_get > bind (@ e0 ->
+                     cond (not (ElabState:meta_unsolved e0 m))
+                         (pure Bool:False)
+                         (let goals = ElabState:elab_goals e0 in
+                          let postponed = ElabState:elab_postponed e0 in
+                          ElabState:mark > bind (@ mark ->
+                          telescope_solution data depth k > bind (@ sol ->
+                          ElabState:set_solution m sol > then (
+                          tie_index m data depth k > bind (@ tied ->
+                              cond (not tied)
+                                  (pure Bool:False)
+                                  (catch_bool (retry_postponed > then (Classes:solve_goals Bool:False)));))
+                          > bind (@ ok ->
+                              cond ok
+                                  (pure Bool:True)
+                                  (ElabState:rollback mark > then (
+                                   e_get > bind (@ em ->
+                                   e_put (ElabState:with_postponed postponed
+                                       (ElabState:with_goals goals em)) > then (
+                                   pure Bool:False);)));););));)));) ;
+;

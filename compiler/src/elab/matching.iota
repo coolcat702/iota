@@ -1,0 +1,1720 @@
+module Matching |=
+
+# The match compiler (`src/elab/matching.rs`). It turns `@ ?` clauses into kernel `Split`s and
+# `Case`s on `Bool` for literal tests.
+#
+# Differences from `matching.rs`: the surface AST has no spans on expressions/patterns, so the
+# entry points use the current item span (or `(0 * 0)`); state is the `ElabState:E` monad; the
+# `MState` used flags are threaded through the split functions and returned with the term.
+
+import ../dtt/conv.iota
+import ../dtt/check.iota
+import ../dtt/data.iota
+import ../dtt/level.iota
+import ../dtt/nbe.iota
+import ../dtt/term.iota
+import ../dtt/value.iota
+import ../parser/ast.iota
+import ../parser/lexer.iota
+import std/str.iota
+import state.iota
+import termutil.iota
+import unify.iota
+import expr.iota
+import classes.iota
+
+export MatchP
+let MatchP : Type
+    = MatchP
+& MatchP : (MatchPK * Lexer:Span) -> MatchP
+;
+
+export MatchPK
+let MatchPK : Type
+    = MWild + MVar + MInt + MFloat + MChar + MCtor + MProd + MLeft + MRight + MAnd
+& MWild : MatchPK
+& MVar : String -> MatchPK
+& MInt : Int -> MatchPK
+& MFloat : Float -> MatchPK
+& MChar : Char -> MatchPK
+& MCtor : (String * Maybe MatchP) -> MatchPK
+& MProd : (MatchP * MatchP) -> MatchPK
+& MLeft : MatchP -> MatchPK
+& MRight : MatchP -> MatchPK
+& MAnd : List MatchP -> MatchPK
+;
+
+export MatchSrc
+let MatchSrc : Type
+    = E + T
+& E : List (List Pattern * Expr) -> MatchSrc
+& T : List (List Expr * Expr) -> MatchSrc
+;
+
+let MClause : Type
+    = MClause
+& MClause : (List MatchP * Expr * Lexer:Span) -> MClause
+;
+
+let Row : Type
+    = Row
+& Row : (List MatchP * List (String * Int) * Expr * Int) -> Row
+;
+
+let MState : Type
+    = MState
+& MState : (List Bool) -> MState
+;
+
+let View : Type
+    = View
+& View : (Maybe Int * Maybe MatchP * Lexer:Span) -> View
+;
+
+let CompileResult : Type
+    = CSelect + CSplit
+& CSelect : Row -> CompileResult
+& CSplit : Int -> CompileResult
+;
+
+let SplitEnv : Type
+    = SplitEnv
+& SplitEnv : (CheckCtx * Terms:Name * DataDecl * List Level * List Value * List Value * Value) -> SplitEnv
+;
+
+let SplitRows : Type
+    = SplitRows
+& SplitRows : (List Int * Int * List Row * List View * Value * Lexer:Span) -> SplitRows
+;
+
+let empty_span : Lexer:Span = (0 * 0);
+
+let pat_span : MatchP -> Lexer:Span
+    = @ ? MatchP:MatchP (_ * sp) -> sp ;
+;
+
+let pat_kind : MatchP -> MatchPK
+    = @ ? MatchP:MatchP (k * _) -> k ;
+;
+
+let mk_pat : MatchPK -> Lexer:Span -> MatchP
+    = @ k, sp -> MatchP:MatchP (k * sp) ;
+;
+
+let clause_pats : MClause -> List MatchP
+    = @ ? MClause:MClause (p * _ * _) -> p ;
+;
+
+let clause_span : MClause -> Lexer:Span
+    = @ ? MClause:MClause (_ * _ * sp) -> sp ;
+;
+
+let row_pats : Row -> List MatchP
+    = @ ? Row:Row (p * _ * _ * _) -> p ;
+;
+
+let row_binds : Row -> List (String * Int)
+    = @ ? Row:Row (_ * b * _ * _) -> b ;
+;
+
+let row_rhs : Row -> Expr
+    = @ ? Row:Row (_ * _ * r * _) -> r ;
+;
+
+let row_id : Row -> Int
+    = @ ? Row:Row (_ * _ * _ * i) -> i ;
+;
+
+let with_row_pats : List MatchP -> Row -> Row
+    = @ ? p, Row:Row (_ * b * r * i) -> Row:Row (p * b * r * i) ;
+;
+
+let with_row_binds : List (String * Int) -> Row -> Row
+    = @ ? b, Row:Row (p * _ * r * i) -> Row:Row (p * b * r * i) ;
+;
+
+let view_ci : View -> Maybe Int
+    = @ ? View:View (c * _ * _) -> c ;
+;
+
+let view_sub : View -> Maybe MatchP
+    = @ ? View:View (_ * s * _) -> s ;
+;
+
+let view_span : View -> Lexer:Span
+    = @ ? View:View (_ * _ * sp) -> sp ;
+;
+
+let maybe_true : Maybe Bool -> Bool
+    = @ ? Maybe:Val Bool:True -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let is_nil : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let maybe_map : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b
+    = @ ? _, Maybe:Nil -> Maybe:Nil
+        ? f, Maybe:Val x -> Maybe:Val (f x) ;
+;
+
+let used_at : MState -> Int -> Bool
+    = @ ? MState:MState us, i -> cond (ls i (len us)) (maybe_true (list_at i us)) Bool:False ;
+;
+
+let set_used : MState -> Int -> MState
+    = @ ? MState:MState us, i -> MState:MState (list_set i Bool:True us) ;
+;
+
+# ---- literals ----
+
+let float_scan : String -> Bool -> Float -> Float -> Float -> Bool -> (Float * Float * Float * Bool * Bool)
+    = @ ? [], neg, whole, frac, scale, dot -> (whole * frac * scale * dot * neg)
+        ? List:Cons (c * rest), neg, whole, frac, scale, dot ->
+            cond (eq c '-')
+                (float_scan rest Bool:True whole frac scale dot)
+                (cond (eq c '+')
+                    (float_scan rest neg whole frac scale dot)
+                    (cond (eq c '.')
+                        (float_scan rest neg whole 0.0 1.0 Bool:True)
+                        (cond (eq c 'e') (whole * frac * scale * dot * neg)
+                            (cond dot
+                                (float_scan rest neg whole (add (mul frac 10.0) (int_to_float (sub (ord c) 48))) (mul scale 10.0) Bool:True)
+                                (float_scan rest neg (add (mul whole 10.0) (int_to_float (sub (ord c) 48))) frac scale Bool:False)))))
+    ;
+;
+
+let parse_float : String -> Float
+    = @ s -> float_value (float_scan s Bool:False 0.0 0.0 1.0 Bool:False) ;
+;
+
+let float_value : (Float * Float * Float * Bool * Bool) -> Float
+    = @ ? (whole * frac * scale * dot * neg) ->
+        let v = add whole (cond dot (div frac scale) 0.0) in
+        cond neg (negate v) v ;
+;
+
+
+let digits_to_int : String -> Int
+    = @ s -> foldl (@ acc, c -> add (mul acc 10) (sub (ord c) 48) ;) 0 s ;
+;
+
+let contains_colon : String -> Bool
+    = @ s -> Str:contains ":" s ;
+;
+
+let lit_pat : Literal -> MatchPK
+    = @ ? Literal:LInt n -> MatchPK:MInt n
+        ? Literal:LFloat s -> MatchPK:MFloat (parse_float s)
+        ? Literal:LChar c -> MatchPK:MChar c
+        ? Literal:LCtor q -> MatchPK:MCtor (Str:join ":" q * Maybe:Nil)
+    ;
+;
+
+let pat_from_pattern : Pattern -> Lexer:Span -> MatchP
+    = @ ? Pattern:Hole, sp -> mk_pat MatchPK:MWild sp
+        ? Pattern:Var n, sp -> mk_pat (MatchPK:MVar n) sp
+        ? Pattern:Lit l, sp -> mk_pat (lit_pat l) sp
+        ? Pattern:Ctor (q * sub), sp ->
+            mk_pat (MatchPK:MCtor (Str:join ":" q * Maybe:Val (pat_from_pattern sub sp))) sp
+        ? Pattern:Prod (a * b), sp ->
+            mk_pat (MatchPK:MProd (pat_from_pattern a sp * pat_from_pattern b sp)) sp
+        ? Pattern:InL a, sp -> mk_pat (MatchPK:MLeft (pat_from_pattern a sp)) sp
+        ? Pattern:InR a, sp -> mk_pat (MatchPK:MRight (pat_from_pattern a sp)) sp
+        ? Pattern:And ps, sp ->
+            mk_pat (MatchPK:MAnd (map (@ q -> pat_from_pattern q sp ;) ps)) sp
+    ;
+;
+
+let expr_name : Expr -> Maybe String
+    = @ ? Ast:Expr:TVar n -> Maybe:Val n
+        ? Ast:Expr:Qual q -> Maybe:Val (Str:join ":" q)
+        ? _ -> Maybe:Nil ;
+;
+
+let is_ctor_name : Expr -> Bool
+    = @ e -> maybe_val Bool:False (maybe_map (@ n -> contains_colon n ;) (expr_name e)) ;
+;
+
+let ctor_name_expr : Expr -> String
+    = @ e -> maybe_val "" (expr_name e) ;
+;
+
+let pat_from_type : Expr -> Lexer:Span -> E MatchP
+    = @ ? Ast:Expr:THole, sp -> pure (mk_pat MatchPK:MWild sp)
+        ? Ast:Expr:Hole, sp -> pure (mk_pat MatchPK:MWild sp)
+        ? Ast:Expr:TVar n, sp ->
+            pure (mk_pat (cond (contains_colon n) (MatchPK:MCtor (n * Maybe:Nil)) (MatchPK:MVar n)) sp)
+        ? Ast:Expr:Qual q, sp ->
+            let n = Str:join ":" q in
+            pure (mk_pat (cond (contains_colon n) (MatchPK:MCtor (n * Maybe:Nil)) (MatchPK:MVar n)) sp)
+        ? Ast:Expr:Num digits, sp -> pure (mk_pat (MatchPK:MInt (digits_to_int digits)) sp)
+        ? Ast:Expr:Lit (Literal:LInt n), sp -> pure (mk_pat (MatchPK:MInt n) sp)
+        ? Ast:Expr:TProd (a * b), sp -> pat_type_prod a b sp
+        ? Ast:Expr:Prod (a * b), sp -> pat_type_prod a b sp
+        ? Ast:Expr:App (f * a), sp -> pat_type_app f a sp
+        ? Ast:Expr:TApp (f * a), sp -> pat_type_app f a sp
+        ? _, sp -> eerr sp "this is not a pattern"
+    ;
+;
+
+let pat_type_prod : Expr -> Expr -> Lexer:Span -> E MatchP
+    = @ a, b, sp ->
+        pat_from_type a sp > bind (@ pa ->
+        pat_from_type b sp > bind (@ pb ->
+            pure (mk_pat (MatchPK:MProd (pa * pb)) sp) ;) ;) ;
+;
+
+let pat_type_app : Expr -> Expr -> Lexer:Span -> E MatchP
+    = @ f, a, sp ->
+        cond (is_ctor_name f)
+            (pat_from_type a sp > bind (@ pa ->
+                pure (mk_pat (MatchPK:MCtor (ctor_name_expr f * Maybe:Val pa)) sp) ;))
+            (eerr sp "a constructor pattern takes one argument: write several as a product `(a * b)`") ;
+;
+
+let vars_of : MatchP -> List (String * Lexer:Span) -> List (String * Lexer:Span)
+    = @ ? MatchP:MatchP (MatchPK:MVar n * sp), out -> append out [(n * sp)]
+        ? MatchP:MatchP (MatchPK:MCtor (_ * Maybe:Val s) * _), out -> vars_of s out
+        ? MatchP:MatchP (MatchPK:MLeft s * _), out -> vars_of s out
+        ? MatchP:MatchP (MatchPK:MRight s * _), out -> vars_of s out
+        ? MatchP:MatchP (MatchPK:MProd (a * b) * _), out -> vars_of b (vars_of a out)
+        ? MatchP:MatchP (MatchPK:MAnd ps * _), out -> foldl (@ acc, q -> vars_of q acc ;) out ps
+        ? _, out -> out
+    ;
+;
+
+let flatten_go : List MatchP -> Int -> Maybe MatchP -> List (String * Int) -> E (Maybe MatchP * List (String * Int))
+    = @ ? [], col, acc, bs -> pure (acc * bs)
+        ? List:Cons (q * rest), col, acc, bs ->
+            flatten_and q col bs > bind (@ r ->
+            flatten_one rest col (fst r) (rst r) ;)
+    ;
+;
+
+let flatten_one : List MatchP -> Int -> MatchP -> List (String * Int) -> E (Maybe MatchP * List (String * Int))
+    = @ ? rest, col, MatchP:MatchP (MatchPK:MWild * _), bs2 -> flatten_go rest col Nothing_bs bs2
+        ? rest, col, MatchP:MatchP (MatchPK:MVar n * _), bs2 ->
+            flatten_go rest col Nothing_bs (append bs2 [(n * col)])
+        ? rest, col, q2, bs2 -> flatten_go rest col (Maybe:Val q2) bs2
+    ;
+;
+
+let Nothing_bs : Maybe MatchP = Maybe:Nil;
+let flatten_and : MatchP -> Int -> List (String * Int) -> E (MatchP * List (String * Int))
+    = @ ? MatchP:MatchP (MatchPK:MAnd ps * sp), col, binds ->
+            flatten_go ps col Maybe:Nil binds > bind (@ r ->
+                let m = fst r in
+                let p2 = cond (is_nil m) (mk_pat MatchPK:MWild sp) (maybe_val (mk_pat MatchPK:MWild sp) m) in
+                pure (p2 * rst r) ;)
+        ? p, _, binds -> pure (p * binds)
+    ;
+;
+
+let meet_and : MatchP -> MatchP -> MatchP
+    = @ x, y -> MatchP:MatchP (MatchPK:MAnd [x, y] * pat_span x) ;
+;
+
+let match_sub : Maybe MatchP -> Maybe MatchP -> Maybe MatchP
+    = @ ? Maybe:Val x, Maybe:Val y -> Maybe:Val (meet_and x y)
+        ? Maybe:Val s, Maybe:Nil -> Maybe:Val s
+        ? Maybe:Nil, Maybe:Val s -> Maybe:Val s
+        ? Maybe:Nil, Maybe:Nil -> Maybe:Nil ;
+;
+
+let meet_kind : MatchPK -> MatchPK -> Lexer:Span -> E MatchPK
+    = @ ? MatchPK:MProd (a1 * a2), MatchPK:MProd (b1 * b2), _ ->
+            pure (MatchPK:MProd (meet_and a1 b1 * meet_and a2 b2))
+        ? MatchPK:MLeft x, MatchPK:MLeft y, _ -> pure (MatchPK:MLeft (meet_and x y))
+        ? MatchPK:MRight x, MatchPK:MRight y, _ -> pure (MatchPK:MRight (meet_and x y))
+        ? MatchPK:MCtor (n * x), MatchPK:MCtor (m * y), sp ->
+            cond (eq n m)
+                (pure (MatchPK:MCtor (n * match_sub x y)))
+                (eerr sp (concat "no value matches both `" (concat n (concat "` and `" (concat m "`: this clause can never apply")))))
+        ? MatchPK:MInt x, MatchPK:MInt y, sp ->
+            cond (eq x y) (pure (MatchPK:MInt x))
+                (eerr sp "no value is equal to both of these literals: this clause can never apply")
+        ? MatchPK:MFloat x, MatchPK:MFloat y, sp ->
+            cond (eq x y) (pure (MatchPK:MFloat x))
+                (eerr sp "no value is equal to both of these literals: this clause can never apply")
+        ? MatchPK:MChar x, MatchPK:MChar y, sp ->
+            cond (eq x y) (pure (MatchPK:MChar x))
+                (eerr sp "no value is equal to both of these literals: this clause can never apply")
+        ? _, _, sp -> eerr sp "these patterns cannot be combined with `$`"
+    ;
+;
+
+let meet_pk : MatchP -> MatchP -> E MatchP
+    = @ a, b -> meet_kind (pat_kind a) (pat_kind b) (pat_span b) > map (@ k -> mk_pat k (pat_span a) ;) ;
+;
+
+let is_hole_expr : Expr -> Bool
+    = @ ? Ast:Expr:Hole -> Bool:True
+        ? Ast:Expr:THole -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let refutable : MatchP -> Bool
+    = @ ? MatchP:MatchP (MatchPK:MWild * _) -> Bool:False
+        ? MatchP:MatchP (MatchPK:MVar _ * _) -> Bool:False
+        ? _ -> Bool:True
+    ;
+;
+
+let contains_string : String -> List String -> Bool
+    = @ n, xs -> any (@ x -> eq x n ;) xs ;
+;
+
+# ---- clauses ----
+
+let pats_from_expr : List Expr -> Lexer:Span -> E (List MatchP)
+    = @ ? [], _ -> pure []
+        ? List:Cons (p * r), sp ->
+            pat_from_type p sp > bind (@ pp ->
+            pats_from_expr r sp > bind (@ rr ->
+                pure (List:Cons (pp * rr)) ;) ;) ;
+;
+
+let clauses_from_type_list : List (List Expr * Expr) -> Lexer:Span -> E (List MClause)
+    = @ ? [], _ -> pure []
+        ? List:Cons (c * rest), sp ->
+            pats_from_expr (fst c) sp > bind (@ pp ->
+            clauses_from_type_list rest sp > bind (@ rr ->
+                pure (List:Cons (MClause:MClause (pp * rst c * sp) * rr)) ;) ;) ;
+;
+
+let match_src_clauses : MatchSrc -> Lexer:Span -> E (List MClause)
+    = @ ? MatchSrc:E cs, sp ->
+            pure (map (@ c ->
+                let ps = fst c in
+                let rhs = rst c in
+                MClause:MClause (map (@ p -> pat_from_pattern p sp ;) ps * rhs * sp) ;) cs)
+        ? MatchSrc:T cs, sp -> clauses_from_type_list cs sp
+    ;
+;
+
+# ---- entry points ----
+
+let inst_k : Closure Value -> Value -> E Value
+    = @ c, x -> e_lift_n (Nbe:inst c x) ;
+;
+
+let quote_k : Int -> Value -> E Term
+    = @ depth, v -> e_lift_n (Nbe:quote depth v) ;
+;
+
+let eval_k : Env Value -> Term -> E Value
+    = @ env, t -> e_lift_n (Nbe:eval env t) ;
+;
+
+let range_go : Int -> Int -> List Int -> List Int
+    = @ i, n, acc -> cond (gre i n) acc (range_go (add i 1) n (append_one i acc)) ;
+;
+
+let range : Int -> List Int
+    = @ n -> range_go 0 n [] ;
+;
+
+let repeat_false : Int -> List Bool
+    = @ n -> map (@ x -> Bool:False ;) (range n) ;
+;
+
+let match_arity_bad : Int -> List MClause -> Maybe MClause
+    = @ ? _, [] -> Maybe:Nil
+        ? n, List:Cons (c * rest) ->
+            cond (neq (len (clause_pats c)) n) (Maybe:Val c) (match_arity_bad n rest) ;
+;
+
+let match_arity : List MClause -> Lexer:Span -> E Int
+    = @ clauses, span -> match_arity_bad_result clauses span (match_arity_len clauses) (match_arity_bad_at clauses)
+    ;
+;
+
+let match_arity_bad_at : List MClause -> Maybe MClause
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (first * u_rest) -> match_arity_bad (len (clause_pats first)) (List:Cons (first * u_rest))
+    ;
+;
+
+let match_arity_bad_result : List MClause -> Lexer:Span -> Int -> Maybe MClause -> E Int
+    = @ ? [], span, u_n, u_bad -> eerr span "a match needs at least one clause"
+        ? List:Cons (u_first * u_rest), u_span, n, Maybe:Nil -> pure n
+        ? List:Cons (u_first * u_rest), u_span, n, Maybe:Val c ->
+            eerr (clause_span c) (concat "this clause has " (concat (show (len (clause_pats c))) (concat " pattern(s), but the first has " (show n))))
+    ;
+;
+
+let match_arity_len : List MClause -> Int
+    = @ ? [] -> 0
+        ? List:Cons (first * u_rest) -> len (clause_pats first)
+    ;
+;
+let expect_pi : CheckCtx -> Value -> Lexer:Span -> Int -> E (Qty * Value * Closure Value)
+    = @ cx, ty, span, arity ->
+        Expr:whnf ty > bind (@ f -> expect_pi_value cx f span arity ;)
+    ;
+;
+
+let expect_pi_value : CheckCtx -> Value -> Lexer:Span -> Int -> E (Qty * Value * Closure Value)
+    = @ ? cx, Value:VPi (q * dom * cl), u_span, u_arity -> pure (q * dom * cl)
+        ? cx, Value:VNeutral (Head:HMeta mid * u_sp), u_span, u_arity ->
+            fresh_meta_ty cx > bind (@ d ->
+            let cx2 = Check:ctx_bind cx "_" d Qty:QMany in
+            fresh_meta cx2 > bind (@ p ->
+            let cl = Closure:Closure (Check:ctx_env cx * fst p) in
+            let pi = Value:VPi (Qty:QMany * d * cl) in
+            Unify:unify (Check:ctx_depth cx) (Value:VNeutral (Head:HMeta mid * u_sp)) pi > bind (@ x ->
+                pure (Qty:QMany * d * cl) ;) ;) ;)
+        ? cx, f, span, arity -> Expr:show_in cx f > bind (@ shown ->
+            eerr span (Str:join "" ["this match takes ", show arity, " argument(s), but it is expected to have type `", shown, "`"]) ;)
+    ;
+;
+
+
+let peel_pis : Int -> CheckCtx -> Value -> List Int -> List Qty -> Value -> Lexer:Span -> Int -> E (CheckCtx * Value * List Int * List Qty)
+    = @ ? 0, cxk, exp, cols, qs, ret0, span0, arity0 -> pure (cxk * exp * cols * qs)
+        ? n, cxk, exp, cols, qs, ret0, span0, arity0 ->
+            expect_pi cxk exp span0 arity0 > bind (@ r ->
+            let q = fst (fst r) in
+            let dom = fst (rst r) in
+            let cl = rst (rst r) in
+            let d = Check:ctx_depth cxk in
+            let cols2 = append_one d cols in
+            let cxk2 = Check:ctx_bind cxk (concat "§m" (show (add (len cols) 1))) dom q in
+            inst_k cl (Values:var d) > bind (@ exp2 ->
+                peel_pis (pred n) cxk2 exp2 cols2 (append_one q qs) ret0 span0 arity0 ;) ;)
+    ;
+;
+
+export elab_match_check
+let elab_match_check : CheckCtx -> MatchSrc -> Value -> E Term
+    = @ cx, src, expected -> elab_match_check_span cx src expected empty_span ;
+;
+
+let elab_match_check_span : CheckCtx -> MatchSrc -> Value -> Lexer:Span -> E Term
+    = @ cx, src, expected, span ->
+        match_src_clauses src span > bind (@ clauses ->
+        match_arity clauses span > bind (@ arity ->
+        peel_pis arity cx expected [] [] expected span arity > bind (@ r ->
+        let cxk = fst (fst r) in
+        let exp = fst (rst r) in
+        let cols = rst (rst r) in
+        let qs = rst (rst (rst r)) in
+        compile_clauses cxk cols clauses exp span > bind (@ tree ->
+            pure (foldl (@ acc, q -> Term:TLam (q * "x" * acc) ;) tree (reverse qs)) ;) ;) ;) ;) ;
+    ;
+;
+
+let bind_cols : Int -> CheckCtx -> List Int -> List (Int * Value) -> E (CheckCtx * List Int * List (Int * Value))
+    = @ ? 0, cxk, cols, doms -> pure (cxk * cols * doms)
+        ? n, cxk, cols, doms ->
+            fresh_meta_ty cxk > bind (@ dom ->
+            let d = Check:ctx_depth cxk in
+            let cols2 = append_one d cols in
+            let cxk2 = Check:ctx_bind cxk (concat "§m" (show (add (len cols) 1))) dom Qty:QMany in
+            bind_cols (pred n) cxk2 cols2 (append_one (d * dom) doms) ;)
+    ;
+;
+
+let build_ty : List (Int * Value) -> Value -> E Term
+    = @ ? [], ret -> quote_k 0 ret
+        ? List:Cons (p * rest), ret ->
+            quote_k (fst p) (rst p) > bind (@ dt ->
+            build_ty rest ret > bind (@ cod ->
+                pure (Term:TPi (Qty:QMany * "x" * dt * cod)) ;) ;)
+    ;
+;
+
+
+export elab_match_infer
+let elab_match_infer : CheckCtx -> MatchSrc -> E (Term * Value)
+    = @ cx, src -> elab_match_infer_span cx src empty_span ;
+;
+
+let elab_match_infer_span : CheckCtx -> MatchSrc -> Lexer:Span -> E (Term * Value)
+    = @ cx, src, span ->
+        match_src_clauses src span > bind (@ clauses ->
+        match_arity clauses span > bind (@ arity ->
+        bind_cols arity cx [] [] > bind (@ r ->
+        let cxk = fst (fst r) in
+        let cols = fst (rst r) in
+        let doms = rst (rst r) in
+        fresh_meta_ty cxk > bind (@ ret ->
+        compile_clauses cxk cols clauses ret span > bind (@ tree ->
+        build_ty (reverse doms) ret > bind (@ ty_t ->
+        eval_k (Values:env_new []) ty_t > bind (@ ty ->
+            let term = foldl (@ acc, ignored -> Term:TLam (Qty:QMany * "x" * acc) ;) tree (range arity) in
+            pure (Expr:annotate term ty_t * ty) ;) ;) ;) ;) ;) ;) ;) ;
+    ;
+
+let build_pi_chain : List (Int * Value) -> Value -> E Term
+    = @ ? [], ret -> quote_k 0 ret
+        ? List:Cons (p * rest), ret ->
+            quote_k (fst p) (rst p) > bind (@ dt ->
+            build_pi_chain rest ret > bind (@ cod ->
+                pure (Term:TPi (Qty:QMany * "x" * dt * cod)) ;) ;)
+    ;
+;
+
+export compile_match_cols
+let compile_match_cols : CheckCtx -> List Int -> MatchSrc -> Value -> Lexer:Span -> E Term
+    = @ cx, cols, src, ret, span ->
+        match_src_clauses src span > bind (@ clauses -> compile_match_clauses cx cols clauses ret span ;)
+    ;
+;
+
+let compile_match_clauses : CheckCtx -> List Int -> List MClause -> Value -> Lexer:Span -> E Term
+    = @ cx, cols, clauses, ret, span ->
+        match_arity clauses span > bind (@ arity -> compile_match_arity cx cols clauses ret span arity ;)
+    ;
+;
+
+let compile_match_arity : CheckCtx -> List Int -> List MClause -> Value -> Lexer:Span -> Int -> E Term
+    = @ cx, cols, clauses, ret, span, arity ->
+        cond (neq arity (len cols))
+            (eerr span (concat "each clause needs " (concat (show (len cols)) (concat " pattern(s), one per parameter, but has " (show arity)))))
+            (compile_clauses cx cols clauses ret span)
+    ;
+;
+
+let check_dup_list : List (String * Lexer:Span) -> List String -> E Unit
+    = @ ? [], _ -> pure unit
+        ? List:Cons ((n * sp) * rest), seen ->
+            cond (contains_string n seen)
+                (eerr sp (concat "the variable `" (concat n "` is bound twice in one clause")))
+                (check_dup_list rest (append_one n seen)) ;
+;
+
+let check_dup_clauses : List MClause -> E Unit
+    = @ ? [] -> pure unit
+        ? List:Cons (c * rest) ->
+            let vs = foldl (@ acc, p -> vars_of p acc ;) [] (clause_pats c) in
+            check_dup_list vs [] > bind (@ x -> check_dup_clauses rest ;) ;
+;
+
+let map_index_go : [a : Type] -> [b : Type] -> (Int -> a -> b) -> Int -> List a -> List b -> List b
+    = @ ? _, _, _, _, [], acc -> acc
+        ? f, i, List:Cons (x * xs), acc -> map_index_go f (add i 1) xs (append_one (f i x) acc) ;
+;
+
+let map_index : [a : Type] -> [b : Type] -> (Int -> a -> b) -> List a -> List b
+    = @ f, xs -> map_index_go f 0 xs [] ;
+;
+
+let filter_index_go : [a : Type] -> (Int -> a -> Bool) -> Int -> List a -> List (Int * a) -> List (Int * a)
+    = @ ? _, _, _, [], acc -> acc
+        ? f, i, List:Cons (x * xs), acc ->
+            filter_index_go f (add i 1) xs (cond (f i x) (append_one (i * x) acc) acc) ;
+;
+
+let filter_index : [a : Type] -> (Int -> a -> Bool) -> List a -> List (Int * a)
+    = @ f, xs -> filter_index_go f 0 xs [] ;
+;
+
+let unused_clauses : List (Int * MClause) -> List MClause
+    = @ ? [] -> []
+        ? List:Cons ((_ * c) * rest) -> List:Cons (c * unused_clauses rest) ;
+;
+
+let compile_clauses : CheckCtx -> List Int -> List MClause -> Value -> Lexer:Span -> E Term
+    = @ cx, cols, clauses, ret, span ->
+        check_dup_clauses clauses > bind (@ x -> compile_clauses_ready cx cols clauses ret span ;)
+    ;
+;
+
+let compile_clauses_ready : CheckCtx -> List Int -> List MClause -> Value -> Lexer:Span -> E Term
+    = @ cx, cols, clauses, ret, span ->
+        let rows : List Row = map_index (@ i, c -> Row:Row (clause_pats c * [] * row_rhs_of c * i) ;) clauses in
+        let st0 = MState:MState (repeat_false (len clauses)) in
+        compile_rows cx cols rows ret st0 "this match is not exhaustive" span > bind (@ r -> unused_check r clauses ;)
+    ;
+;
+
+let unused_check : (Term * MState) -> List MClause -> E Term
+    = @ r, clauses ->
+        let t = fst r in
+        let st = rst r in
+        let unused = unused_clauses (filter_index (@ i, u_c -> not (used_at st i) ;) clauses) in
+        unused_result t unused
+    ;
+;
+
+let unused_result : Term -> List MClause -> E Term
+    = @ ? t, [] -> pure t
+        ? t, List:Cons (c * u_rest) ->
+            eerr (clause_span c) "this clause can never match: the clauses before it already cover every case it could apply to"
+    ;
+;
+
+let row_rhs_of : MClause -> Expr
+    = @ ? MClause:MClause (_ * r * _) -> r ;
+;
+
+let is_and_pk : MatchPK -> Bool
+    = @ ? MatchPK:MAnd _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let nth_int : List Int -> Int -> Int
+    = @ xs, i -> maybe_val 0 (list_at i xs) ;
+;
+
+let nth_pat : List MatchP -> Int -> MatchP
+    = @ xs, i -> maybe_val (mk_pat MatchPK:MWild empty_span) (list_at i xs) ;
+;
+
+let settle_pats : List MatchP -> List Int -> Int -> List (String * Int) -> E (List MatchP * List (String * Int))
+    = @ ? [], u_cols, u_j, bs -> pure ([] * bs)
+        ? List:Cons (p * rest), cols, j, bs ->
+            cond (is_and_pk (pat_kind p))
+                (flatten_and p (nth_int cols j) bs > bind (@ r ->
+                    settle_pats rest cols (add j 1) (rst r) > bind (@ rr ->
+                        pure (List:Cons (fst r * fst rr) * rst rr) ;) ;))
+                (settle_pats rest cols (add j 1) bs > bind (@ rr ->
+                    pure (List:Cons (p * fst rr) * rst rr) ;))
+    ;
+;
+
+let settle_rows : List Row -> List Int -> E (List Row)
+    = @ ? [], _ -> pure []
+        ? List:Cons (row * rest), cols ->
+            settle_pats (row_pats row) cols 0 (row_binds row) > bind (@ r ->
+            settle_rows rest cols > bind (@ rr ->
+                pure (List:Cons (with_row_pats (fst r) (with_row_binds (rst r) row) * rr)) ;) ;) ;
+;
+
+let find_refutable_index : List MatchP -> Int -> Maybe Int
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (p * rest), i ->
+            cond (refutable p) (Maybe:Val i) (find_refutable_index rest (add i 1)) ;
+;
+
+let square_first : List Row -> Lexer:Span -> E CompileResult
+    = @ ? [], span -> eerr span "missing case"
+        ? List:Cons (first * u_rest), span -> square_result first (find_refutable_index (row_pats first) 0)
+    ;
+;
+
+let square_result : Row -> Maybe Int -> E CompileResult
+    = @ first, m -> square_result_k first m
+    ;
+;
+
+let square_result_k : Row -> Maybe Int -> E CompileResult
+    = @ ? first, Maybe:Nil -> pure (CompileResult:CSelect first)
+        ? first, Maybe:Val j -> pure (CompileResult:CSplit j)
+    ;
+;
+export compile_rows
+let compile_rows : CheckCtx -> List Int -> List Row -> Value -> MState -> String -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, rows, ret, st, missing, span ->
+        e_lift_n Kern:tick > bind (@ x -> compile_rows_ready cx cols rows ret st missing span ;)
+    ;
+;
+
+let compile_rows_ready : CheckCtx -> List Int -> List Row -> Value -> MState -> String -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, rows, ret, st, missing, span ->
+        cond (eq (len rows) 0)
+            (eerr span (concat "missing case: " missing))
+            (settle_rows rows cols > bind (@ rows2 -> compile_rows_settled cx cols rows2 ret st span ;))
+    ;
+;
+
+let compile_rows_settled : CheckCtx -> List Int -> List Row -> Value -> MState -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, rows2, ret, st, span ->
+        square_first rows2 span > bind (@ res -> compile_rows_res cx cols rows2 ret st span res ;)
+    ;
+;
+
+let compile_rows_res : CheckCtx -> List Int -> List Row -> Value -> MState -> Lexer:Span -> CompileResult -> E (Term * MState)
+    = @ cx, cols, rows, ret, st, span, res -> compile_rows_res_k cx cols rows ret st span res
+    ;
+;
+
+let compile_rows_res_k : CheckCtx -> List Int -> List Row -> Value -> MState -> Lexer:Span -> CompileResult -> E (Term * MState)
+    = @ ? cx, cols, rows, ret, st, span, CompileResult:CSelect first -> select_row_full cx cols first ret st span
+        ? cx, cols, rows, ret, st, span, CompileResult:CSplit j ->
+            let first = maybe_val (Row:Row ([] * [] * Ast:Expr:Hole * 0)) (list_at rows 0) in
+            let pat = nth_pat (row_pats first) j in
+            match_split_pat cx cols j rows ret st pat span
+    ;
+;
+
+
+let match_split_pat : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span ->
+        match_split_pat_kind cx cols j rows ret st pat span (pat_kind pat)
+    ;
+;
+
+let match_split_pat_kind : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> MatchPK -> E (Term * MState)
+    = @ ? cx, cols, j, rows, ret, st, pat, span, MatchPK:MInt _ -> split_literal cx cols j rows ret st pat span
+        ? cx, cols, j, rows, ret, st, pat, span, MatchPK:MFloat _ -> split_literal cx cols j rows ret st pat span
+        ? cx, cols, j, rows, ret, st, pat, span, MatchPK:MChar _ -> split_literal cx cols j rows ret st pat span
+        ? cx, cols, j, rows, ret, st, pat, span, MatchPK:MProd _ -> split_sigma cx cols j rows ret st span
+        ? cx, cols, j, rows, ret, st, pat, span, MatchPK:MCtor _ -> split_data cx cols j rows ret st pat span
+        ? cx, cols, j, rows, ret, st, pat, span, MatchPK:MLeft _ -> split_data cx cols j rows ret st pat span
+        ? cx, cols, j, rows, ret, st, pat, span, MatchPK:MRight _ -> split_data cx cols j rows ret st pat span
+        ? u_cx, u_cols, u_j, u_rows, u_ret, u_st, u_pat, span, _ -> eerr span "internal: refutable pattern not handled"
+    ;
+;
+let min_int : Int -> Int -> Int
+    = @ a, b -> cond (ls a b) a b ;
+;
+
+let not_goal_solved : Goal -> Elab -> Bool
+    = @ ? Goal:Goal (meta * u_ty * u_cx * u_sp * solved), e ->
+        and (not solved) (meta_unsolved e meta) ;
+;
+
+let narrow_until : Bool -> Int -> E Unit
+    = @ default_one, pm -> e_get > bind (@ e -> narrow_until_e default_one pm e ;)
+    ;
+;
+
+let narrow_until_e : Bool -> Int -> Elab -> E Unit
+    = @ default_one, pm, e ->
+        cond (gr (len (elab_postponed e)) pm)
+            (Unify:narrow_postponed default_one pm > bind (@ progressed -> narrow_until_after default_one pm progressed ;))
+            (pure unit)
+    ;
+;
+
+let narrow_until_after : Bool -> Int -> Bool -> E Unit
+    = @ default_one, pm, progressed ->
+        cond progressed
+            (Unify:retry_postponed > bind (@ x -> narrow_until default_one pm ;))
+            (pure unit)
+    ;
+;
+
+
+let rec_bind_vars : List MatchP -> List Int -> Int -> List (String * Int) -> List (String * Int)
+    = @ ? [], u_cols, u_j, acc -> acc
+        ? List:Cons (p * rest), cs, j, acc ->
+            rec_bind_vars rest cs (add j 1) (rec_bind_one p cs j acc)
+    ;
+;
+
+let rec_bind_one : MatchP -> List Int -> Int -> List (String * Int) -> List (String * Int)
+    = @ ? MatchP:MatchP (MatchPK:MVar n * _), cs, j, acc -> append acc [(n * nth_int cs j)]
+        ? _, u_cs, u_j, acc -> acc
+    ;
+;
+let select_row_full : CheckCtx -> List Int -> Row -> Value -> MState -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, row, ret, st, span ->
+        let st2 = set_used st (row_id row) in
+        cond (is_hole_expr (row_rhs row))
+            (eerr span "this case is possible, so its right-hand side cannot be `_` (`_` marks an impossible case)")
+            (e_get > bind (@ e -> select_row_env cx cols row ret st2 span e ;))
+    ;
+;
+
+let select_row_env : CheckCtx -> List Int -> Row -> Value -> MState -> Lexer:Span -> Elab -> E (Term * MState)
+    = @ cx, cols, row, ret, st2, span, e ->
+        let gm = len (elab_goals e) in
+        let pm = len (elab_postponed e) in
+        let mark = len (elab_aliases e) in
+        let binds2 = append (row_binds row) (rec_bind_vars (row_pats row) cols 0 []) in
+        e_put (with_aliases (append (elab_aliases e) binds2) e) > bind (@ x -> select_row_check cx cols row ret st2 span gm pm mark ;)
+    ;
+;
+
+let select_row_check : CheckCtx -> List Int -> Row -> Value -> MState -> Lexer:Span -> Int -> Int -> Int -> E (Term * MState)
+    = @ cx, cols, row, ret, st2, span, gm, pm, mark ->
+        e_catch (Expr:check cx (row_rhs row) ret) > bind (@ checked -> select_row_restore cx ret st2 span gm pm mark checked ;)
+    ;
+;
+
+let select_row_restore : CheckCtx -> Value -> MState -> Lexer:Span -> Int -> Int -> Int -> Either ElabError Term -> E (Term * MState)
+    = @ cx, ret, st2, span, gm, pm, mark, checked ->
+        e_get > bind (@ e2 ->
+        e_put (with_aliases (take mark (elab_aliases e2)) e2) > bind (@ x ->
+        select_after_check cx ret st2 span gm pm checked ;) ;)
+    ;
+;
+
+
+let select_after_check : CheckCtx -> Value -> MState -> Lexer:Span -> Int -> Int -> Either ElabError Term -> E (Term * MState)
+    = @ cx, ret, st2, span, gm, pm, checked -> select_after_check_k cx ret st2 span gm pm checked
+    ;
+;
+
+let select_after_check_k : CheckCtx -> Value -> MState -> Lexer:Span -> Int -> Int -> Either ElabError Term -> E (Term * MState)
+    = @ ? u_cx, u_ret, u_st2, u_span, u_gm, u_pm, Either:Left er -> e_fail er
+        ? cx, ret, st2, span, gm, pm, Either:Right t ->
+            Unify:retry_postponed > bind (@ x -> select_after_retry cx ret st2 span gm pm t ;)
+    ;
+;
+
+let select_after_retry : CheckCtx -> Value -> MState -> Lexer:Span -> Int -> Int -> Term -> E (Term * MState)
+    = @ cx, ret, st2, span, gm, pm, t ->
+        narrow_until Bool:False pm > bind (@ x -> narrow_until Bool:True pm > bind (@ y -> select_after_narrow cx ret st2 span gm pm t ;) ;)
+    ;
+;
+
+let select_after_narrow : CheckCtx -> Value -> MState -> Lexer:Span -> Int -> Int -> Term -> E (Term * MState)
+    = @ cx, ret, st2, span, gm, pm, t ->
+        e_get > bind (@ e3 ->
+        cond (gr (len (elab_postponed e3)) pm)
+            (eerr span "cannot decide a type equation in this branch: add a type annotation")
+            (Classes:solve_goals Bool:False > bind (@ x -> select_after_goals cx ret st2 span gm t ;)) ;)
+    ;
+;
+
+let select_after_goals : CheckCtx -> Value -> MState -> Lexer:Span -> Int -> Term -> E (Term * MState)
+    = @ cx, ret, st2, span, gm, t ->
+        e_get > bind (@ e4 ->
+        let goals = elab_goals e4 in
+        let tail_goals = drop (min_int gm (len goals)) goals in
+        cond (any_list (@ g -> not_goal_solved g e4 ;) tail_goals)
+            (eerr span "cannot determine which instance to use in this branch: add a type annotation")
+            (pure (t * st2)) ;)
+    ;
+;
+
+
+let ctx_type_at : CheckCtx -> Int -> Value
+    = @ cx, col ->
+        let d = Check:ctx_depth cx in
+        maybe_val (Value:VType (Levels:zero)) (list_at (sub (sub d 1) col) (Check:ctx_types cx)) ;
+;
+
+let ctor_nf_at : Int -> List CtorDecl -> Int
+    = @ c, cs -> maybe_val 0 (maybe_map Data:ctor_nfields (list_at c cs)) ;
+;
+
+let field_count_e : Elab -> Terms:Name -> Int -> Int
+    = @ e, d, c ->
+        cond (Str:is_empty d)
+            2
+            (let ds = Kern:ctx_datas (Conv:k_ctx (elab_k e)) in
+             maybe_val 0 (maybe_map (@ decl -> ctor_nf_at c (Data:data_ctors decl) ;) (Names:get d ds))) ;
+;
+
+let eq_binder : Binder -> Binder -> Bool
+    = @ ? Binder:Implicit, Binder:Implicit -> Bool:True
+        ? Binder:Explicit, Binder:Explicit -> Bool:True
+        ? Binder:Instance, Binder:Instance -> Bool:True
+        ? _, _ -> Bool:False ;
+;
+
+let last_is_explicit : List Binder -> Bool
+    = @ ? [] -> Bool:False
+        ? List:Cons (b * []) -> eq_binder b Binder:Explicit
+        ? List:Cons (_ * rest) -> last_is_explicit rest ;
+;
+
+let ctor_entry_of : Maybe GEntry -> String -> Lexer:Span -> E (Terms:Name * Int * Bool)
+    = @ ? Maybe:Val (GEntry:GCtor (data * idx * binders)), name, span ->
+            pure (data * idx * last_is_explicit binders)
+        ? Maybe:Val _, name, span ->
+            eerr span (concat "`" (concat name "` is not a constructor, so it cannot be a pattern"))
+        ? Maybe:Nil, name, span ->
+            eerr span (concat "unknown constructor `" (concat name "` in a pattern"))
+    ;
+;
+
+let ctor_entry_e : String -> Lexer:Span -> E (Terms:Name * Int * Bool)
+    = @ name, span ->
+        e_get > bind (@ e -> ctor_entry_of (ElabState:lookup e name) name span ;) ;
+;
+
+let ctor_index_go : Terms:Name -> List CtorDecl -> Int -> Maybe Int
+    = @ ? _, [], _ -> Maybe:Nil
+        ? name, List:Cons (c * rest), i ->
+            cond (eq (Data:ctor_name c) name) (Maybe:Val i) (ctor_index_go name rest (add i 1)) ;
+;
+
+let ctor_index_in : Terms:Name -> List CtorDecl -> Maybe Int
+    = @ name, cs -> ctor_index_go name cs 0 ;
+;
+
+let find_binder_go : List (String * GEntry) -> Terms:Name -> Int -> Maybe (List Binder)
+    = @ ? [], data, idx -> Maybe:Nil
+        ? List:Cons ((_ * e) * rest), data, idx -> find_binder_entry_one e rest data idx
+    ;
+;
+
+let find_binder_entry_one : GEntry -> List (String * GEntry) -> Terms:Name -> Int -> Maybe (List Binder)
+    = @ ? GEntry:GCtor (dd * ii * bs), rest, data, idx ->
+            cond (and (eq dd data) (eq ii idx)) (Maybe:Val bs) (find_binder_go rest data idx)
+        ? _, rest, data, idx -> find_binder_go rest data idx
+    ;
+;
+let ctor_entry_in_data : Terms:Name -> String -> E (Maybe GEntry)
+    = @ dname, cn ->
+        e_get > bind (@ e ->
+        let ds = Kern:ctx_datas (Conv:k_ctx (elab_k e)) in
+        ctor_entry_in_data_ds dname cn (Names:get dname ds) (elab_globals e) ;) ;
+    ;
+
+let ctor_entry_in_data_ds : Terms:Name -> String -> Maybe DataDecl -> HashMap String GEntry -> E (Maybe GEntry)
+    = @ ? dname, cn, Maybe:Nil, g -> pure Maybe:Nil
+        ? dname, cn, Maybe:Val d, g ->
+            ctor_entry_in_data_idx dname (ctor_index_in cn (Data:data_ctors d)) g
+    ;
+;
+
+let ctor_entry_in_data_idx : Terms:Name -> Maybe Int -> HashMap String GEntry -> E (Maybe GEntry)
+    = @ ? dname, Maybe:Nil, g -> pure Maybe:Nil
+        ? dname, Maybe:Val idx, g ->
+            ctor_entry_in_data_bs dname idx (find_binder_go (HashMap:to_list g) dname idx)
+    ;
+;
+
+let ctor_entry_in_data_bs : Terms:Name -> Int -> Maybe (List Binder) -> E (Maybe GEntry)
+    = @ ? dname, idx, Maybe:Nil -> pure Maybe:Nil
+        ? dname, idx, Maybe:Val bs -> pure (Maybe:Val (GEntry:GCtor (dname * idx * bs)))
+    ;
+;
+let is_wild_pat : MatchP -> Bool
+    = @ ? MatchP:MatchP (MatchPK:MWild * _) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let as_ctor : MatchP -> String -> E (Maybe (String * Maybe MatchP))
+    = @ ? MatchP:MatchP (MatchPK:MCtor (n * s) * _), data_name -> pure (Maybe:Val (n * s))
+        ? MatchP:MatchP (MatchPK:MLeft s * _), _ -> pure (Maybe:Val ("Sum:Left" * Maybe:Val s))
+        ? MatchP:MatchP (MatchPK:MRight s * _), _ -> pure (Maybe:Val ("Sum:Right" * Maybe:Val s))
+        ? MatchP:MatchP (MatchPK:MInt n * sp), data_name ->
+            cond (eq data_name "Nat")
+                (cond (ls n 0)
+                    (eerr sp "a negative number pattern at `Nat`")
+                    (cond (eq n 0)
+                        (pure (Maybe:Val ("Nat:Zero" * Maybe:Nil)))
+                        (pure (Maybe:Val ("Nat:Succ" * Maybe:Val (mk_pat (MatchPK:MInt (sub n 1)) sp))))))
+                (pure Maybe:Nil)
+        ? MatchP:MatchP (MatchPK:MWild * _), _ -> pure Maybe:Nil
+        ? MatchP:MatchP (MatchPK:MVar _ * _), _ -> pure Maybe:Nil
+        ? MatchP:MatchP (_ * sp), _ ->
+            eerr sp "this pattern does not match the type of the value it is matched against"
+    ;
+;
+
+let fresh_levels_n : Int -> E (List Level)
+    = @ ? 0 -> pure []
+        ? n -> fresh_level > bind (@ l ->
+            fresh_levels_n (pred n) > bind (@ ls -> pure (List:Cons (l * ls)) ;) ;) ;
+;
+
+let fresh_metas_n : Int -> CheckCtx -> E (List Value)
+    = @ ? 0, _ -> pure []
+        ? n, cx -> fresh_meta_ty cx > bind (@ v ->
+            fresh_metas_n (pred n) cx > bind (@ vs -> pure (List:Cons (v * vs)) ;) ;) ;
+;
+
+let fresh_data_type : CheckCtx -> Terms:Name -> E Value
+    = @ cx, data ->
+        e_get > bind (@ e ->
+        let ds = Kern:ctx_datas (Conv:k_ctx (elab_k e)) in
+        fresh_data_type_decl cx data (Names:get data ds) ;) ;
+;
+
+let fresh_data_type_decl : CheckCtx -> Terms:Name -> Maybe DataDecl -> E Value
+    = @ ? u_cx, data, Maybe:Nil -> e_fail_msg (concat "unknown data type `" (concat data "`"))
+        ? cx, data, Maybe:Val d ->
+            fresh_levels_n (Data:data_nlevels d) > bind (@ lv ->
+            fresh_metas_n (len (Data:data_mask d)) cx > bind (@ args ->
+                pure (Value:VData (data * lv * args)) ;) ;)
+    ;
+;
+let view_one : MatchP -> String -> Int -> E View
+    = @ p, dname, j -> as_ctor p dname > bind (@ ac -> view_one_ac p dname ac ;)
+    ;
+;
+
+let view_one_ac : MatchP -> String -> Maybe (String * Maybe MatchP) -> E View
+    = @ ? p, dname, Maybe:Nil -> pure (View:View (Maybe:Nil * Maybe:Nil * pat_span p))        ? p, dname, Maybe:Val (n * sub) ->
+            let ci_and_has : E (Terms:Name * Int * Bool)
+                = cond (Str:starts_with ":" n)
+                    (let cn = maybe_val n (Str:strip_prefix ":" n) in
+                     ctor_entry_in_data dname cn > bind (@ me -> view_ctor_entry p dname n sub me ;))
+                    (ctor_entry_e n (pat_span p)) in
+            ci_and_has > bind (@ ch -> view_check p dname n sub ch ;)
+    ;
+;
+
+let view_ctor_entry : MatchP -> String -> String -> Maybe MatchP -> Maybe GEntry -> E (Terms:Name * Int * Bool)
+    = @ ? p, dname, cn, u_sub, Maybe:Val (GEntry:GCtor (dd * ii * bs)) -> pure (dd * ii * last_is_explicit bs)
+        ? p, dname, cn, u_sub, _ ->
+            eerr (pat_span p) (concat "data type `" (concat dname (concat "` has no constructor `" (concat cn "`"))))
+    ;
+;
+
+let view_check : MatchP -> String -> String -> Maybe MatchP -> (Terms:Name * Int * Bool) -> E View
+    = @ p, dname, n, sub, ch ->
+        let rd = fst (fst ch) in
+        let ci = fst (rst ch) in
+        let has_field = rst (rst ch) in
+        view_check_1 p dname n sub rd ci has_field
+    ;
+;
+
+let view_check_1 : MatchP -> String -> String -> Maybe MatchP -> Terms:Name -> Int -> Bool -> E View
+    = @ p, dname, n, sub, rd, ci, has_field ->
+        cond (neq rd dname)
+            (eerr (pat_span p) (Str:join "" ["constructor `", n, "` builds `", rd, "`, but the value has type `", dname, "`"]))
+            (view_check_2 p dname n sub ci has_field)
+    ;
+;
+
+
+let view_check_2 : MatchP -> String -> String -> Maybe MatchP -> Int -> Bool -> E View
+    = @ p, dname, n, sub, ci, has_field ->
+        cond (and (is_nil sub) has_field)
+            (eerr (pat_span p) (concat "constructor `" (concat n (concat "` has a field: write a pattern for it, as in `" (concat n " x`")))))
+            (view_check_3 p dname n sub ci has_field)
+    ;
+;
+
+let view_check_3 : MatchP -> String -> String -> Maybe MatchP -> Int -> Bool -> E View
+    = @ p, dname, n, sub, ci, has_field ->
+        cond (and (not (is_nil sub)) (not has_field) (not (is_wild_pat (maybe_val (mk_pat MatchPK:MWild empty_span) sub))))
+            (eerr (pat_span p) (concat "constructor `" (concat n "` has no field, so it takes no pattern")))
+            (pure (View:View (Maybe:Val ci * sub * pat_span p)))
+    ;
+;
+
+
+let views_of_rows : Int -> String -> List Row -> E (List View)
+    = @ ? _, _, [] -> pure []
+        ? j, dname, List:Cons (row * rest) ->
+            view_one (nth_pat (row_pats row) j) dname j > bind (@ v ->
+            views_of_rows j dname rest > bind (@ vs ->
+                pure (List:Cons (v * vs)) ;) ;) ;
+;
+
+let rename_idx : Int -> Int -> List String -> List String
+    = @ ? _, _, [] -> []
+        ? idx, n_new, List:Cons (n * rest) ->
+            cond (ls idx n_new)
+                (List:Cons (concat "§f" (show (sub (sub n_new 1) idx)) * rename_idx (add idx 1) n_new rest))
+                (List:Cons (n * rename_idx (add idx 1) n_new rest)) ;
+;
+
+let rename_new_vars : Int -> CheckCtx -> CheckCtx
+    = @ from, cx2 ->
+        let d = Check:ctx_depth cx2 in
+        let n_new = sub d from in
+        CheckCtx:CheckCtx (Check:ctx_env cx2 * Check:ctx_types cx2 * rename_idx 0 n_new (Check:ctx_names cx2) * Check:ctx_qtys cx2) ;
+;
+
+let split_env_cx : SplitEnv -> CheckCtx
+    = @ ? SplitEnv:SplitEnv (cx * _ * _ * _ * _ * _ * _) -> cx ;
+;
+
+let split_env_dname : SplitEnv -> Terms:Name
+    = @ ? SplitEnv:SplitEnv (_ * dname * _ * _ * _ * _ * _) -> dname ;
+;
+
+let split_env_d : SplitEnv -> DataDecl
+    = @ ? SplitEnv:SplitEnv (_ * _ * d * _ * _ * _ * _) -> d ;
+;
+
+let split_env_lv : SplitEnv -> List Level
+    = @ ? SplitEnv:SplitEnv (_ * _ * _ * lv * _ * _ * _) -> lv ;
+;
+
+let split_env_params : SplitEnv -> List Value
+    = @ ? SplitEnv:SplitEnv (_ * _ * _ * _ * p * _ * _) -> p ;
+;
+
+let split_env_idx : SplitEnv -> List Value
+    = @ ? SplitEnv:SplitEnv (_ * _ * _ * _ * _ * i * _) -> i ;
+;
+
+let split_env_xval : SplitEnv -> Value
+    = @ ? SplitEnv:SplitEnv (_ * _ * _ * _ * _ * _ * x) -> x ;
+;
+
+let split_rows_cols : SplitRows -> List Int
+    = @ ? SplitRows:SplitRows (cols * _ * _ * _ * _ * _) -> cols ;
+;
+
+let split_rows_j : SplitRows -> Int
+    = @ ? SplitRows:SplitRows (_ * j * _ * _ * _ * _) -> j ;
+;
+
+let split_rows_rows : SplitRows -> List Row
+    = @ ? SplitRows:SplitRows (_ * _ * rows * _ * _ * _) -> rows ;
+;
+
+let split_rows_views : SplitRows -> List View
+    = @ ? SplitRows:SplitRows (_ * _ * _ * views * _ * _) -> views ;
+;
+
+let split_rows_ret : SplitRows -> Value
+    = @ ? SplitRows:SplitRows (_ * _ * _ * _ * ret * _) -> ret ;
+;
+
+let split_rows_span : SplitRows -> Lexer:Span
+    = @ ? SplitRows:SplitRows (_ * _ * _ * _ * _ * span) -> span ;
+;
+
+let is_unif_ok : Unif -> Bool
+    = @ ? Unif:UnifOk -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let maybe_int_eq : Maybe Int -> Int -> Bool
+    = @ ? Maybe:Val x, y -> eq x y
+        ? Maybe:Nil, _ -> Bool:False ;
+;
+
+let build_row_one : List Int -> Int -> CheckCtx -> Int -> Bool -> Row -> View -> Terms:Name -> Lexer:Span -> E Row
+    = @ cols, j, cx2, ci, has_field, row, v, dname, span ->
+        let pj = nth_pat (row_pats row) j in
+        let binds = row_binds row in
+        let field_pat = cond has_field
+            (Maybe:Val (maybe_val (mk_pat MatchPK:MWild (view_span v)) (view_sub v)))
+            Maybe:Nil in
+        let pats = row_pats row in
+        let new_pats = cond has_field
+            (append (take j pats) (append [maybe_val (mk_pat MatchPK:MWild (view_span v)) field_pat] (drop (add j 1) pats)))
+            (append (take j pats) (drop (add j 1) pats)) in
+        pure (Row:Row (new_pats * binds * row_rhs row * row_id row)) ;
+;
+
+let build_row_none : List Int -> Int -> CheckCtx -> Int -> Bool -> Row -> View -> Terms:Name -> Lexer:Span -> E Row
+    = @ cols, j, cx2, ci, has_field, row, v, dname, span ->
+        let pj = nth_pat (row_pats row) j in
+        let binds = bind_row_var pj cols j (row_binds row) in
+        let field_pat = cond has_field
+            (Maybe:Val (maybe_val (mk_pat MatchPK:MWild (view_span v)) (view_sub v)))
+            Maybe:Nil in
+        let pats = row_pats row in
+        let new_pats = cond has_field
+            (append (take j pats) (append [maybe_val (mk_pat MatchPK:MWild (view_span v)) field_pat] (drop (add j 1) pats)))
+            (append (take j pats) (drop (add j 1) pats)) in
+        pure (Row:Row (new_pats * binds * row_rhs row * row_id row)) ;
+;
+
+let bind_row_var : MatchP -> List Int -> Int -> List (String * Int) -> List (String * Int)
+    = @ ? MatchP:MatchP (MatchPK:MVar n * _), cols, j, binds -> append binds [(n * nth_int cols j)]
+        ? _, u_cols, u_j, binds -> binds
+    ;
+;
+let build_rows_ctor_go : List Int -> Int -> CheckCtx -> Int -> Bool -> List Row -> List View -> Terms:Name -> Lexer:Span -> List Row -> E (List Row)
+    = @ ? u_cols, u_j, u_cx2, u_ci, u_hf, [], [], u_dname, u_span, acc -> pure (reverse acc)
+        ? cols, j, cx2, ci, has_field, List:Cons (row * rs), List:Cons (v * vs), dname, span, acc ->
+            build_rows_ctor_one cols j cx2 ci has_field row v rs vs dname span acc (view_ci v)
+    ;
+;
+
+let build_rows_ctor_one : List Int -> Int -> CheckCtx -> Int -> Bool -> Row -> View -> List Row -> List View -> Terms:Name -> Lexer:Span -> List Row -> Maybe Int -> E (List Row)
+    = @ ? cols, j, cx2, ci, hf, row, v, rs, vs, dname, span, acc, Maybe:Val c ->
+            cond (neq c ci)
+                (build_rows_ctor_go cols j cx2 ci hf rs vs dname span acc)
+                (build_row_one cols j cx2 ci hf row v dname span > bind (@ r ->
+                 build_rows_ctor_go cols j cx2 ci hf rs vs dname span (List:Cons (r * acc)) ;))
+        ? cols, j, cx2, ci, hf, row, v, rs, vs, dname, span, acc, Maybe:Nil ->
+            build_row_none cols j cx2 ci hf row v dname span > bind (@ r ->
+            build_rows_ctor_go cols j cx2 ci hf rs vs dname span (List:Cons (r * acc)) ;)
+    ;
+;
+let build_rows_for_ctor : List Int -> Int -> CheckCtx -> Int -> Bool -> List Row -> List View -> Terms:Name -> Lexer:Span -> E (List Row)
+    = @ cols, j, cx2, ci, has_field, rows, views, dname, span ->
+        build_rows_ctor_go cols j cx2 ci has_field rows views dname span [] ;
+;
+
+let clash_rows_go : List Row -> List View -> MState -> Int -> E (MState * Bool)
+    = @ ? [], [], st0, ci -> pure (st0 * Bool:False)
+        ? List:Cons (row * rs), List:Cons (v * vs), st0, ci ->
+            cond (maybe_int_eq (view_ci v) ci)
+                (let st1 = set_used st0 (row_id row) in
+                 cond (is_hole_expr (row_rhs row))
+                    (clash_rows_go rs vs st1 ci)
+                    (pure (st1 * Bool:True)))
+                (clash_rows_go rs vs st0 ci)
+        ? _, _, st0, _ -> pure (st0 * Bool:False)
+    ;
+;
+
+let split_data_one : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, st, ci, pat -> split_data_one_env env rinfo st ci pat (split_env_d env) (split_rows_span rinfo)
+    ;
+;
+
+let split_data_one_env : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> DataDecl -> Lexer:Span -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, st, ci, pat, d, span ->
+        e_get > bind (@ e -> split_data_env_e env rinfo st ci pat d span e ;)
+    ;
+;
+
+let split_data_env_e : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> DataDecl -> Lexer:Span -> Elab -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, st, ci, pat, d, span, e ->
+        let cx = split_env_cx env in
+        let dname = split_env_dname env in
+        let lv = split_env_lv env in
+        let params = split_env_params env in
+        let ctor = maybe_val (CtorDecl:CtorDecl ("" * Terms:ty (Levels:zero) * 0 * 0)) (list_at ci (Data:data_ctors d)) in
+        let cname = Data:ctor_name ctor in
+        let has_field = maybe_val (gr (Data:ctor_nfields ctor) 0) (HashMap:get (dname * ci) (elab_ctor_fields e)) in
+        e_lift_k (Check:open_ctor cx d ci lv params) > bind (@ oc -> split_data_env_oc env rinfo st ci pat d span has_field cname oc ;)
+    ;
+;
+
+let split_data_env_oc : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> DataDecl -> Lexer:Span -> Bool -> String -> (CheckCtx * List Value * List Value) -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, st, ci, pat, d, span, has_field, cname, oc ->
+        let cx = split_env_cx env in
+        let dname = split_env_dname env in
+        let lv = split_env_lv env in
+        let params = split_env_params env in
+        let idx = split_env_idx env in
+        let xval = split_env_xval env in
+        let from = Check:ctx_depth cx in
+        let cx2 = rename_new_vars from (fst (fst oc)) in
+        let cidx = rst (Check:split_args d (rst (rst oc))) in
+        let con_args = append params (fst (rst oc)) in
+        e_lift_n (Nbe:mk_con dname ci lv con_args) > bind (@ con -> split_data_env_con env rinfo st ci pat cx2 has_field cname span cidx idx xval con ;)
+    ;
+;
+
+let split_data_env_con : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> CheckCtx -> Bool -> String -> Lexer:Span -> List Value -> List Value -> Value -> Value -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, st, ci, pat, cx2, has_field, cname, span, cidx, idx, xval, con ->
+        e_lift_k Conv:k_refinements > bind (@ refs ->
+        let mark = len refs in
+        e_lift_k (Conv:unify_all (Check:ctx_depth cx2) cidx idx) > bind (@ u0 ->
+        let u1 : E Unif = cond (is_unif_ok u0)
+            (e_lift_k (Conv:unify (Check:ctx_depth cx2) xval con))
+            (pure u0) in
+        u1 > bind (@ u -> split_data_unif env rinfo st ci pat u cx2 has_field cname mark span ;) ;) ;)
+    ;
+;
+
+
+let split_data_unif : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> Unif -> CheckCtx -> Bool -> String -> Int -> Lexer:Span -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, st, ci, pat, u, cx2, has_field, cname, mark, span ->
+        split_data_unif_k env rinfo st ci pat cx2 has_field cname mark span u
+    ;
+;
+
+let split_data_unif_k : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> CheckCtx -> Bool -> String -> Int -> Lexer:Span -> Unif -> E (Maybe (Int * Term) * MState)
+    = @ ? env, rinfo, st, ci, pat, cx2, has_field, cname, mark, span, Unif:UnifOk ->
+            split_data_ok env rinfo st ci pat cx2 has_field cname mark
+        ? env, rinfo, st, ci, pat, u_cx2, u_hf, cname, mark, u_span, Unif:UnifClash ->
+            clash_rows_go (split_rows_rows rinfo) (split_rows_views rinfo) st ci > bind (@ cr ->
+            split_data_clash env rinfo pat cname mark cr ;)
+        ? env, rinfo, st, ci, pat, u_cx2, u_hf, cname, mark, u_span, Unif:UnifStuck m ->
+            e_lift_k (Conv:k_truncate_refinements mark) > bind (@ x ->
+            eerr (pat_span pat) (Str:join "" ["cannot decide whether constructor `", cname, "` is possible here: ", m, ". Generalize the index (make it a variable) before matching"]) ;)
+    ;
+;
+
+let split_data_clash : SplitEnv -> SplitRows -> MatchP -> String -> Int -> (MState * Bool) -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, pat, cname, mark, cr ->
+        e_lift_k (Conv:k_truncate_refinements mark) > bind (@ x -> split_data_clash_after pat cname cr ;)
+    ;
+;
+
+let split_data_clash_after : MatchP -> String -> (MState * Bool) -> E (Maybe (Int * Term) * MState)
+    = @ pat, cname, cr ->
+        cond (rst cr)
+            (eerr (pat_span pat) (Str:join "" ["constructor `", cname, "` cannot occur here (its indices do not match), so this clause must be `_`"]))
+            (pure (Maybe:Nil * fst cr))
+    ;
+;
+
+
+let split_data_ok : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> CheckCtx -> Bool -> String -> Int -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, st, ci, pat, cx2, has_field, cname, mark ->
+        let dname = split_env_dname env in
+        let cols = split_rows_cols rinfo in
+        let j = split_rows_j rinfo in
+        let rows = split_rows_rows rinfo in
+        let views = split_rows_views rinfo in
+        let ret = split_rows_ret rinfo in
+        let span = split_rows_span rinfo in
+        build_rows_for_ctor cols j cx2 ci has_field rows views dname span > bind (@ new_rows ->
+            split_data_ok_rows env rinfo st ci cname cx2 has_field dname cols j new_rows ret span mark ;)
+    ;
+;
+
+let split_data_ok_rows : SplitEnv -> SplitRows -> MState -> Int -> String -> CheckCtx -> Bool -> String -> List Int -> Int -> List Row -> Value -> Lexer:Span -> Int -> E (Maybe (Int * Term) * MState)
+    = @ env, rinfo, st, ci, cname, cx2, has_field, dname, cols, j, new_rows, ret, span, mark ->
+        let cols2 = cond has_field
+            (append (take j cols) (append [sub (Check:ctx_depth cx2) 1] (drop (add j 1) cols)))
+            (append (take j cols) (drop (add j 1) cols)) in
+        let what = Str:join "" ["constructor `", cname, "` of `", dname, "` is not covered by any clause"] in
+        compile_rows cx2 cols2 new_rows ret st what span > bind (@ br -> split_data_ok_mark ci br mark ;)
+    ;
+;
+
+let split_data_ok_mark : Int -> (Term * MState) -> Int -> E (Maybe (Int * Term) * MState)
+    = @ ci, br, mark ->
+        e_lift_k (Conv:k_truncate_refinements mark) > bind (@ x -> pure (Maybe:Val (ci * fst br) * rst br) ;)
+    ;
+;
+
+
+let split_data_branches_go : SplitEnv -> SplitRows -> MState -> Int -> MatchP -> List (Int * Term) -> E (List (Int * Term) * MState)
+    = @ env, rinfo, st, ci, pat, acc ->
+        let nctors = len (Data:data_ctors (split_env_d env)) in
+        cond (gre ci nctors) (pure (reverse acc * st))
+            (split_data_one env rinfo st ci pat > bind (@ r ->
+                split_data_branch_one env rinfo ci pat acc r
+             ;)) ;
+    ;
+
+let split_data_branch_one : SplitEnv -> SplitRows -> Int -> MatchP -> List (Int * Term) -> (Maybe (Int * Term) * MState) -> E (List (Int * Term) * MState)
+    = @ env, rinfo, ci, pat, acc, r ->
+        split_data_branch_one_k env rinfo ci pat acc (fst r) (rst r)
+    ;
+;
+
+let split_data_branch_one_k : SplitEnv -> SplitRows -> Int -> MatchP -> List (Int * Term) -> Maybe (Int * Term) -> MState -> E (List (Int * Term) * MState)
+    = @ ? env, rinfo, ci, pat, acc, Maybe:Nil, st2 -> split_data_branches_go env rinfo st2 (add ci 1) pat acc
+        ? env, rinfo, ci, pat, acc, Maybe:Val br, st2 -> split_data_branches_go env rinfo st2 (add ci 1) pat (List:Cons (br * acc))
+    ;
+;
+let is_meta_value : Value -> Bool
+    = @ ? Value:VNeutral (Head:HMeta _ * _) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let inferred_first_of : MatchP -> Maybe String
+    = @ ? MatchP:MatchP (MatchPK:MCtor (n * _) * _) ->
+            cond (Str:starts_with ":" n) (Maybe:Val n) Maybe:Nil
+        ? _ -> Maybe:Nil ;
+;
+
+let first_name_of : MatchP -> String
+    = @ ? MatchP:MatchP (MatchPK:MLeft _ * _) -> "Sum:Left"
+        ? MatchP:MatchP (MatchPK:MRight _ * _) -> "Sum:Right"
+        ? MatchP:MatchP (MatchPK:MCtor (n * _) * _) -> n
+        ? _ -> "" ;
+;
+
+let split_data_after_first : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> Terms:Name -> String -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty, first_data, first_label ->
+        split_data_value cx cols j rows ret st pat span ty first_data first_label
+    ;
+;
+
+let split_data_value : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> Terms:Name -> String -> E (Term * MState)
+    = @ ? cx, cols, j, rows, ret, st, pat, span, Value:VData (dname * lv * args), first_data, first_label ->
+            cond (neq dname first_data)
+                (eerr (pat_span pat) (Str:join "" ["constructor `", first_label, "` builds `", first_data, "`, but the value has type `", dname, "`"]))
+                (e_get > bind (@ e -> split_data_value_ds cx cols j rows ret st pat span dname lv args e ;))
+        ? cx, u_cols, u_j, u_rows, u_ret, u_st, pat, u_span, ty, u_fd, u_fl ->
+            Expr:show_in cx ty > bind (@ shown ->
+                eerr (pat_span pat) (Str:join "" ["cannot match a value of type `", shown, "` against a constructor pattern"]) ;)
+    ;
+;
+
+let split_data_value_ds : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Terms:Name -> List Level -> List Value -> Elab -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, dname, lv, args, e ->
+        let ds = Kern:ctx_datas (Conv:k_ctx (elab_k e)) in
+        split_data_ds cx cols j rows ret st pat span dname lv args (Names:get dname ds)
+    ;
+;
+
+let split_data_ds : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Terms:Name -> List Level -> List Value -> Maybe DataDecl -> E (Term * MState)
+    = @ ? u_cx, u_cols, u_j, u_rows, u_ret, u_st, u_pat, u_span, dname, u_lv, u_args, Maybe:Nil ->
+            e_fail_msg (concat "unknown data type `" (concat dname "`"))
+        ? cx, cols, j, rows, ret, st, pat, span, dname, lv, args, Maybe:Val d ->
+            let sa = Check:split_args d args in
+            views_of_rows j dname rows > bind (@ views ->
+            e_lift_n (Nbe:force (Values:var (nth_int cols j))) > bind (@ xval ->
+            let env = SplitEnv:SplitEnv (cx * dname * d * lv * fst sa * rst sa * xval) in
+            let rinfo = SplitRows:SplitRows (cols * j * rows * views * ret * span) in
+            split_data_branches_go env rinfo st 0 pat [] > bind (@ r ->
+                pure (Term:TSplit (dname * (sub (sub (Check:ctx_depth cx) 1) (nth_int cols j)) * fst r) * rst r) ;) ;) ;)
+    ;
+;
+let split_data : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span ->
+        let col = nth_int cols j in
+        Expr:whnf (ctx_type_at cx col) > bind (@ ty_init ->
+        split_data_begin cx cols j rows ret st pat span ty_init (inferred_first_of pat) ;) ;
+    ;
+
+let split_data_begin : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> Maybe String -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty_init, ms ->
+        split_data_begin_k cx cols j rows ret st pat span ty_init ms
+    ;
+;
+
+let split_data_begin_k : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> Maybe String -> E (Term * MState)
+    = @ ? cx, cols, j, rows, ret, st, pat, span, ty_init, Maybe:Val n ->
+            cond (is_meta_value ty_init)
+                (eerr (pat_span pat) (Str:join "" ["cannot infer the constructor type for `", n, "`; write `Type:Ctor`"]))
+                (split_data_begin_val cx cols j rows ret st pat span ty_init n)
+        ? cx, cols, j, rows, ret, st, pat, span, ty_init, Maybe:Nil ->
+            let first_name = first_name_of pat in
+            ctor_entry_e first_name (pat_span pat) > bind (@ ce ->
+                let first_data = fst (fst ce) in
+                split_data_begin_infer cx cols j rows ret st pat span ty_init (fst (fst ce)) first_name ;)
+    ;
+;
+
+let split_data_begin_infer : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> Terms:Name -> String -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty_init, first_data, first_name ->
+        cond (is_meta_value ty_init)
+            (fresh_data_type cx first_data > bind (@ want -> split_data_begin_unify cx cols j rows ret st pat span ty_init want first_data first_name ;))
+            (split_data_after_first cx cols j rows ret st pat span ty_init first_data first_name)
+    ;
+;
+
+let split_data_begin_unify : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> Value -> Terms:Name -> String -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty_init, want, first_data, first_name ->
+        Unify:unify (Check:ctx_depth cx) ty_init want > bind (@ x ->
+            Expr:whnf ty_init > bind (@ ty2 ->
+                split_data_after_first cx cols j rows ret st pat span ty2 first_data first_name ;) ;)
+    ;
+;
+
+let split_data_begin_val : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> String -> E (Term * MState)
+    = @ ? cx, cols, j, rows, ret, st, pat, span, Value:VData (dn * _ * _), n ->
+            split_data_after_first cx cols j rows ret st pat span (Value:VData (dn * [] * [])) dn n
+        ? cx, u_cols, u_j, u_rows, u_ret, u_st, pat, u_span, ty, u_n ->
+            Expr:show_in cx ty > bind (@ shown ->
+                eerr (pat_span pat) (Str:join "" ["cannot match a value of type `", shown, "` against a constructor pattern"]) ;)
+    ;
+;
+
+let split_sigma : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, span ->
+        let col = nth_int cols j in
+        Expr:whnf (ctx_type_at cx col) > bind (@ ty_init -> split_sigma_ty cx cols j rows ret st span ty_init ;)
+    ;
+;
+
+let split_sigma_ty : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> Lexer:Span -> Value -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, span, ty_init ->
+        cond (is_meta_value ty_init)
+            (fresh_meta_ty cx > bind (@ dom -> split_sigma_meta cx cols j rows ret st span ty_init dom ;))
+            (split_sigma_value cx cols j rows ret st span ty_init)
+    ;
+;
+
+let split_sigma_meta : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> Lexer:Span -> Value -> Value -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, span, ty_init, dom ->
+        let cx2 = Check:ctx_bind cx "_" dom Qty:QMany in
+        fresh_meta cx2 > bind (@ p ->
+        let sig = Value:VSigma (Qty:QMany * dom * Closure:Closure (Check:ctx_env cx * fst p)) in
+        Unify:unify (Check:ctx_depth cx) ty_init sig > bind (@ x -> Expr:whnf ty_init > bind (@ ty -> split_sigma_value cx cols j rows ret st span ty ;) ;) ;)
+    ;
+;
+
+
+let split_sigma_value : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> Lexer:Span -> Value -> E (Term * MState)
+    = @ ? cx, cols, j, rows, ret, st, span, Value:VSigma (q * dom * cl) ->
+            let col = nth_int cols j in
+            let d = Check:ctx_depth cx in
+            let a = Values:var d in
+            let b = Values:var (add d 1) in
+            e_lift_n (Nbe:inst cl a) > bind (@ bt ->
+            let cx2 = Check:ctx_bind (Check:ctx_bind cx "§fst" dom q) "§snd" bt q in
+            let pair = Value:VPair (a * b) in
+            e_lift_n (Nbe:force (Values:var col)) > bind (@ xval ->
+            e_lift_k Conv:k_refinements > bind (@ refs ->
+            let mark = len refs in
+            e_lift_k (Conv:unify (Check:ctx_depth cx2) xval pair) > bind (@ u ->
+            split_sigma_unif cx cols j rows ret st span cx2 u col mark ;) ;) ;) ;)
+        ? cx, u_cols, u_j, u_rows, u_ret, u_st, span, ty ->
+            Expr:show_in cx ty > bind (@ shown ->
+                eerr span (Str:join "" ["a pair pattern `(a * b)` cannot match a value of type `", shown, "`"]) ;)
+    ;
+;
+
+let split_sigma_unif : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> Lexer:Span -> CheckCtx -> Unif -> Int -> Int -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, span, cx2, u, col, mark -> split_sigma_unif_k cx cols j rows ret st span cx2 col mark u
+    ;
+;
+
+let split_sigma_unif_k : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> Lexer:Span -> CheckCtx -> Int -> Int -> Unif -> E (Term * MState)
+    = @ ? cx, cols, j, rows, ret, st, span, cx2, col, mark, Unif:UnifOk ->
+            build_sigma_rows cols j cx2 rows > bind (@ new_rows ->
+            let cols2 = append (take j cols) (append [sub (Check:ctx_depth cx2) 2, sub (Check:ctx_depth cx2) 1] (drop (add j 1) cols)) in
+            compile_rows cx2 cols2 new_rows ret st "this pair pattern is not covered" span > bind (@ r ->
+            e_lift_k (Conv:k_truncate_refinements mark) > bind (@ x ->
+                pure (Term:TSplit ("" * (sub (sub (Check:ctx_depth cx) 1) col) * [(0 * fst r)]) * rst r) ;) ;) ;)
+        ? u_cx, u_cols, u_j, u_rows, u_ret, u_st, span, u_cx2, u_col, mark, _ ->
+            e_lift_k (Conv:k_truncate_refinements mark) > bind (@ x -> eerr span "cannot split a pair here" ;)
+    ;
+;
+let build_sigma_row : List Int -> Int -> CheckCtx -> Row -> Lexer:Span -> MatchP -> MatchP -> E Row
+    = @ cols, j, cx2, row, sp, pa, pb ->
+        let pats = row_pats row in
+        let new_pats = append (take j pats) (append [pa, pb] (drop (add j 1) pats)) in
+        pure (with_row_pats new_pats row) ;
+;
+
+let build_sigma_rows_go : List Int -> Int -> CheckCtx -> List Row -> List Row -> E (List Row)
+    = @ ? u_cols, u_j, u_cx2, [], acc -> pure (reverse acc)
+        ? cols, j, cx2, List:Cons (row * rest), acc ->
+            let p = nth_pat (row_pats row) j in
+            build_sigma_row_one cols j cx2 row rest acc p (pat_kind p)
+    ;
+;
+
+let build_sigma_row_one : List Int -> Int -> CheckCtx -> Row -> List Row -> List Row -> MatchP -> MatchPK -> E (List Row)
+    = @ ? cols, j, cx2, row, rest, acc, p, MatchPK:MProd (x * y) ->
+            build_sigma_row cols j cx2 row (pat_span p) x y > bind (@ r ->
+            build_sigma_rows_go cols j cx2 rest (List:Cons (r * acc)) ;)
+        ? cols, j, cx2, row, rest, acc, p, MatchPK:MWild ->
+            build_sigma_row cols j cx2 row (pat_span p) (mk_pat MatchPK:MWild (pat_span p)) (mk_pat MatchPK:MWild (pat_span p)) > bind (@ r ->
+            build_sigma_rows_go cols j cx2 rest (List:Cons (r * acc)) ;)
+        ? cols, j, cx2, row, rest, acc, p, MatchPK:MVar n ->
+            let row2 = with_row_binds (append (row_binds row) [(n * nth_int cols j)]) row in
+            build_sigma_row cols j cx2 row2 (pat_span p) (mk_pat MatchPK:MWild (pat_span p)) (mk_pat MatchPK:MWild (pat_span p)) > bind (@ r ->
+            build_sigma_rows_go cols j cx2 rest (List:Cons (r * acc)) ;)
+        ? u_cols, u_j, u_cx2, u_row, u_rest, u_acc, p, _ -> eerr (pat_span p) "this pattern cannot match a pair"
+    ;
+;
+let build_sigma_row_one : List Int -> Int -> CheckCtx -> Row -> MatchP -> List Row -> List Row -> E (List Row)
+    = @ ? cols, j, cx2, row, MatchP:MatchP (MatchPK:MProd (x * y) * _), rest, acc ->            build_sigma_row cols j cx2 row (pat_span (matchpat_from_row row j)) x y > bind (@ r ->
+            build_sigma_rows_go cols j cx2 rest (List:Cons (r * acc)) ;)
+    ;
+;
+let build_sigma_rows : List Int -> Int -> CheckCtx -> List Row -> E (List Row)
+    = @ cols, j, cx2, rows -> build_sigma_rows_go cols j cx2 rows [] ;
+;
+
+let same_lit_pat : MatchPK -> MatchPK -> Bool
+    = @ ? MatchPK:MInt x, MatchPK:MInt y -> eq x y
+        ? MatchPK:MFloat x, MatchPK:MFloat y -> eq x y
+        ? MatchPK:MChar x, MatchPK:MChar y -> eq x y
+        ? _, _ -> Bool:False ;
+;
+
+let is_lit_kind : MatchPK -> Bool
+    = @ ? MatchPK:MInt _ -> Bool:True
+        ? MatchPK:MFloat _ -> Bool:True
+        ? MatchPK:MChar _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let partition_literal_go : List Row -> Int -> MatchPK -> List Row -> List Row -> E (List Row * List Row)
+    = @ ? [], u_j, u_pk, tr, fr -> pure (reverse tr * reverse fr)
+        ? List:Cons (row * rest), j, pk, tr, fr ->
+            let p = nth_pat (row_pats row) j in
+            partition_one rest j pk tr fr row p (pat_kind p)
+    ;
+;
+
+let partition_one : List Row -> Int -> MatchPK -> List Row -> List Row -> Row -> MatchP -> MatchPK -> E (List Row * List Row)
+    = @ ? rest, j, pk, tr, fr, row, u_p, MatchPK:MWild ->
+            partition_literal_go rest j pk (List:Cons (row * tr)) (List:Cons (row * fr))
+        ? rest, j, pk, tr, fr, row, u_p, MatchPK:MVar _ ->
+            partition_literal_go rest j pk (List:Cons (row * tr)) (List:Cons (row * fr))
+        ? rest, j, pk, tr, fr, row, p, k ->
+            cond (same_lit_pat k pk)
+                (let row2 = with_row_pats (append (take j (row_pats row)) (append [mk_pat MatchPK:MWild (pat_span p)] (drop (add j 1) (row_pats row)))) row in
+                 partition_literal_go rest j pk (List:Cons (row2 * tr)) fr)
+                (cond (is_lit_kind k)
+                    (partition_literal_go rest j pk tr (List:Cons (row * fr)))
+                    (eerr (pat_span p) "this pattern does not match a literal"))
+    ;
+;
+let partition_literal_rows : List Row -> Int -> MatchPK -> E (List Row * List Row)
+    = @ rows, j, pk -> partition_literal_go rows j pk [] [] ;
+;
+
+let lit_want : MatchP -> String
+    = @ ? MatchP:MatchP (MatchPK:MInt _ * _) -> "Int"
+        ? MatchP:MatchP (MatchPK:MFloat _ * _) -> "Float"
+        ? MatchP:MatchP (MatchPK:MChar _ * _) -> "Char"
+        ? _ -> "Int"
+    ;
+;
+let lit_prim : MatchP -> Prim
+    = @ ? MatchP:MatchP (MatchPK:MInt _ * _) -> Prim:IntEq
+        ? MatchP:MatchP (MatchPK:MFloat _ * _) -> Prim:FloatEq
+        ? MatchP:MatchP (MatchPK:MChar _ * _) -> Prim:CharEq
+        ? _ -> Prim:IntEq
+    ;
+;
+let lit_value : MatchP -> Lit
+    = @ ? MatchP:MatchP (MatchPK:MInt n * _) -> Lit:LInt n
+        ? MatchP:MatchP (MatchPK:MFloat x * _) -> Lit:LFloat x
+        ? MatchP:MatchP (MatchPK:MChar c * _) -> Lit:LChar c
+        ? _ -> Lit:LInt 0
+    ;
+;
+
+let split_literal_real : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty ->
+        let want = lit_want pat in
+        eval_k (Values:env_new []) (Terms:global want []) > bind (@ want_v ->
+            split_literal_check cx cols j rows ret st pat span ty want want_v ;)
+    ;
+;
+
+let split_literal_check : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> String -> Value -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty, want, want_v ->
+        cond (is_meta_value ty)
+            (Unify:unify (Check:ctx_depth cx) ty want_v > bind (@ x -> split_literal_go cx cols j rows ret st pat span ty want ;))
+            (split_literal_check_conv cx cols j rows ret st pat span ty want want_v)
+    ;
+;
+
+let split_literal_check_conv : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> String -> Value -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty, want, want_v ->
+        e_lift_k (Conv:try_conv (Check:ctx_depth cx) ty want_v) > bind (@ ok ->
+            cond ok
+                (split_literal_go cx cols j rows ret st pat span ty want)
+                (Expr:show_in cx ty > bind (@ shown ->
+                    eerr (pat_span pat) (Str:join "" ["a `", want, "` literal pattern cannot match a value of type `", shown, "`"]) ;))
+        ;)
+    ;
+;
+
+
+let split_literal_go : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> String -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty, want ->
+        let pk = pat_kind pat in
+        partition_literal_rows rows j pk > bind (@ pr ->
+        let catch_all = Str:join "" ["patterns on `", want, "` literals need a catch-all clause (a variable or `_`)"] in
+        compile_rows cx cols (fst pr) ret st "this literal case is not covered" span > bind (@ tb ->
+        compile_rows cx cols (rst pr) ret st catch_all span > bind (@ fb ->
+            split_literal_finish cx cols j ret pat tb fb span ;) ;) ;)
+    ;
+;
+
+let split_literal_finish : CheckCtx -> List Int -> Int -> Value -> MatchP -> (Term * MState) -> (Term * MState) -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, j, ret, pat, tb, fb, span ->
+        let col = nth_int cols j in
+        let x_t = Terms:var (sub (sub (Check:ctx_depth cx) 1) col) in
+        let scrut = Terms:app_all (Term:TPrim (lit_prim pat)) [x_t, Term:TLit (lit_value pat)] in
+        quote_k (Check:ctx_depth cx) ret > bind (@ r_t ->
+        e_get > bind (@ e ->
+        let fc : Terms:Name -> Int -> Int = @ d, c -> field_count_e e d c ; in
+        let motive = Term:TLam (Qty:QMany * "_" * TermUtil:shift r_t 1 0 fc) in
+        pure (Term:TCase ("Bool" * scrut * motive * [(0 * fst fb), (1 * fst tb)]) * rst fb) ;) ;)
+    ;
+;
+
+
+let split_literal : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span ->
+        let col = nth_int cols j in
+        Expr:whnf (ctx_type_at cx col) > bind (@ ty -> split_literal_ty cx cols j rows ret st pat span ty ;)
+    ;
+;
+
+let split_literal_ty : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> E (Term * MState)
+    = @ cx, cols, j, rows, ret, st, pat, span, ty ->
+        split_literal_ty_k cx cols j rows ret st pat span ty (pat_kind pat)
+    ;
+;
+
+let split_literal_ty_k : CheckCtx -> List Int -> Int -> List Row -> Value -> MState -> MatchP -> Lexer:Span -> Value -> MatchPK -> E (Term * MState)
+    = @ ? cx, cols, j, rows, ret, st, pat, span, Value:VData (n * _ * _), MatchPK:MInt _ ->
+            cond (eq n "Nat")
+                (let succ = mk_pat (MatchPK:MCtor ("Nat:Succ" * Maybe:Val pat)) (pat_span pat) in
+                 split_data cx cols j rows ret st succ span)
+                (split_literal_real cx cols j rows ret st pat span (Value:VData (n * [] * [])))
+        ? cx, cols, j, rows, ret, st, pat, span, ty, _ ->
+            split_literal_real cx cols j rows ret st pat span ty
+    ;
+;

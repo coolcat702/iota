@@ -2,43 +2,45 @@
 
 This directory is the Iota compiler written in Iota.
 
-| File               | What it is                                                           |
-| ------------------ | -------------------------------------------------------------------- |
-| `lexer.iota`       | module `Lexer`: source text to spanned tokens                        |
-| `lexer_test.iota`  | its tests (run by `tests/run_tests.sh compiler`)                     |
-| `ast.iota`         | module `Ast`: the syntax tree and its printer                        |
-| `parser.iota`      | module `Parser`: tokens to `Ast:Program`                             |
-| `parser_test.iota` | its tests                                                            |
-| `parse_dump.iota`  | prints a file's AST, for `tests/ast_compare.py`                      |
-| `lang.iota`        | module `Lang`: the lang manifest (`prelude/lang.def`) and intrinsics |
-| `visibility.iota`  | module `Visibility`: the explicit-exports check                      |
-| `modules.iota`     | module `Modules`: loading a program and its imports                  |
-| `check_files.iota` | loads files and checks them, for `tests/vis_compare.py`              |
-| `*_cases/`         | the programs of the visibility and modules tests                     |
-| `DESIGN-dtt.md`    | how the core type theory (`src/dtt/`) is represented and ported      |
-| `level.iota`       | module `Levels`: universe levels and their solvers (`dtt/level.rs`)  |
-| `level_test.iota`  | its tests                                                            |
-| `term.iota`        | module `Terms`: kernel terms and their printer (`dtt/term.rs`)       |
-| `term_test.iota`   | its tests                                                            |
-| `value.iota`       | module `Values`: values, closures, environments (`dtt/nbe.rs`, types)  |
-| `kernel.iota`      | module `Kern`: the kernel tables and the monad `N` (fuel, depth)     |
-| `kernel_test.iota` | its tests                                                            |
-| `nbe.iota`         | module `Nbe`: evaluation, application, forcing, primitives, quoting  |
-| `nbe_test.iota`    | its tests                                                            |
-| `namemap.iota`     | module `Names`: a persistent map keyed by name, on `IntMap`          |
-| `namemap_test.iota`| its tests                                                            |
-| `data.iota`        | module `Data`: declarations, strict positivity (`dtt/data.rs`)       |
-| `data_test.iota`   | its tests                                                            |
-| `total.iota`       | module `Total`: totality and proof families (`dtt/total.rs`)         |
-| `total_test.iota`  | its tests                                                            |
-| `quant.iota`       | module `Quant`: quantity checking (`dtt/quant.rs`)                   |
-| `quant_test.iota`  | its tests                                                            |
-| `conv.iota`        | module `Conv`: conversion, hints, unifier (`dtt/conv.rs`)            |
-| `conv_test.iota`   | its tests                                                            |
-| `check.iota`       | module `Check`: inference, checking, `Case`, `Split` (`dtt/check.rs`) |
-| `check_test.iota`  | its tests                                                            |
-| `intmap.iota`      | module `IntMap`: a persistent map keyed by `Int`                     |
-| `intmap_test.iota` | its tests                                                            |
+| File                              | What it is                                                           |
+| --------------------------------- | -------------------------------------------------------------------- |
+| `src/parser/lexer.iota`           | module `Lexer`: source text to spanned tokens                        |
+| `tests/parser/lexer_test.iota`    | its tests (run by `tests/run_tests.sh compiler`)                     |
+| `src/parser/ast.iota`             | module `Ast`: the syntax tree and its printer                        |
+| `src/parser/parser.iota`          | module `Parser`: tokens to `Ast:Program`                             |
+| `tests/parser/parser_test.iota`   | its tests                                                            |
+| `tools/parse_dump.iota`           | prints a file's AST, for `tests/ast_compare.py`                      |
+| `src/lang.iota`                   | module `Lang`: the lang manifest (`prelude/lang.def`) and intrinsics |
+| `src/visibility.iota`             | module `Visibility`: the explicit-exports check                      |
+| `src/modules.iota`                | module `Modules`: loading a program and its imports                  |
+| `tools/check_files.iota`          | loads files and checks them, for `tests/vis_compare.py`              |
+| `tests/*/*_cases/`                | the programs of the visibility and modules tests                     |
+| `DESIGN-dtt.md`                   | how the core type theory (`src/dtt/`) is represented and ported      |
+| `src/dtt/level.iota`              | module `Levels`: universe levels and their solvers (`dtt/level.rs`)  |
+| `tests/dtt/level_test.iota`       | its tests                                                            |
+| `src/dtt/term.iota`               | module `Terms`: kernel terms and their printer (`dtt/term.rs`)       |
+| `tests/dtt/term_test.iota`        | its tests                                                            |
+| `src/dtt/value.iota`              | module `Values`: values, closures, environments (`dtt/nbe.rs`, types)|
+| `src/dtt/kernel.iota`             | module `Kern`: the kernel tables and the monad `N` (fuel, depth)     |
+| `tests/dtt/kernel_test.iota`      | its tests                                                            |
+| `src/dtt/nbe.iota`                | module `Nbe`: evaluation, application, forcing, primitives, quoting  |
+| `tests/dtt/nbe_test.iota`         | its tests                                                            |
+| `src/dtt/namemap.iota`            | module `Names`: a persistent map keyed by name, on `IntMap`          |
+| `tests/dtt/namemap_test.iota`     | its tests                                                            |
+| `src/dtt/data.iota`               | module `Data`: declarations, strict positivity (`dtt/data.rs`)       |
+| `tests/dtt/data_test.iota`        | its tests                                                            |
+| `src/dtt/total.iota`              | module `Total`: totality and proof families (`dtt/total.rs`)         |
+| `tests/dtt/total_test.iota`       | its tests                                                            |
+| `src/dtt/quant.iota`              | module `Quant`: quantity checking (`dtt/quant.rs`)                   |
+| `tests/dtt/quant_test.iota`       | its tests                                                            |
+| `src/dtt/conv.iota`               | module `Conv`: conversion, hints, unifier (`dtt/conv.rs`)            |
+| `tests/dtt/conv_test.iota`        | its tests                                                            |
+| `src/dtt/check.iota`              | module `Check`: inference, checking, `Case`, `Split` (`dtt/check.rs`) |
+| `tests/dtt/check_test.iota`       | its tests                                                            |
+| `src/util/intmap.iota`            | module `IntMap`: a persistent map keyed by `Int`                     |
+| `tests/util/intmap_test.iota`     | its tests                                                            |
+| `src/elab/termutil.iota`          | module `TermUtil`: shifting, substitution, levels (`elab/termutil.rs`)|
+| `tests/elab/termutil_test.iota`   | its tests                                                            |
 
 ## Roadmap
 
@@ -53,10 +55,10 @@ Roughly in dependency order.
    reported. Both parsers lower the current `let`/`&` data syntax to the existing `TypeDef`
    sum-of-constructors AST shape, and lower `:Ctor` to a synthetic name starting with `:`;
    explicit `Type:Ctor` names stay as they are.
-3. **Modules and visibility** (done): `lang.iota` (`src/lang.rs` and `prelude/lang.def`, read at
-   run time), `visibility.iota` (`src/visibility.rs`) and `modules.iota` (the loader of `main.rs`).
-   `tests/vis_compare.py` checks `check_files.iota` against the Rust compiler on every program of
-   the repo (same verdict on all of them), and `visibility_test.iota` has the exact messages.
+3. **Modules and visibility** (done): `src/lang.iota` (`src/lang.rs` and `prelude/lang.def`, read at
+   run time), `src/visibility.iota` (`src/visibility.rs`) and `src/modules.iota` (the loader of `main.rs`).
+   `tests/vis_compare.py` checks `tools/check_files.iota` against the Rust compiler on every program of
+   the repo (same verdict on all of them), and `tests/visibility/visibility_test.iota` has the exact messages.
    Differences: privacy errors point at the binding, not at the name (no spans below items); the
    standard library is read from a directory (`std_root`) instead of being embedded; files are
    known by their normalized path, not their real path (`std/fs.iota` does not compile at this
@@ -64,22 +66,22 @@ Roughly in dependency order.
 4. **Core type theory** (done): `dtt/` (terms, normalisation by evaluation, conversion,
    checking, universe levels, totality, quantities; about 5k lines). `DESIGN-dtt.md` says how
    terms, values and binders are represented and in what order the files are ported. Done so far:
-   `level.iota` (`dtt/level.rs`: levels, `solve`, `solve_open` with variable merging and the
-   incremental solver), `term.iota` (`dtt/term.rs`: `Term`, `Qty`, `Lit`, `Prim`, the
-   constructors and the printer), and the groundwork of `nbe`: `value.iota` (the value types),
-   `kernel.iota` (tables and the monad `N`), `namemap.iota`, and    `nbe.iota` itself
+   `src/dtt/level.iota` (`dtt/level.rs`: levels, `solve`, `solve_open` with variable merging and the
+   incremental solver), `src/dtt/term.iota` (`dtt/term.rs`: `Term`, `Qty`, `Lit`, `Prim`, the
+   constructors and the printer), and the groundwork of `nbe`: `src/dtt/value.iota` (the value types),
+   `src/dtt/kernel.iota` (tables and the monad `N`), `src/dtt/namemap.iota`, and    `src/dtt/nbe.iota` itself
    (`dtt/nbe.rs`: `eval`, `apply`, `force`, `run_case`, `unfold_raw`, `dict_view`, primitives,
-   `quote`, `show_value`), `data.iota` (`dtt/data.rs`: the declaration fields, occurrence,
+   `quote`, `show_value`), `src/dtt/data.iota` (`dtt/data.rs`: the declaration fields, occurrence,
    `max_var`, the application spine, `strictly_positive` and `param_positive`, the declaration
    checks `add_axiom`, `add_def_with`, `add_data` and `check_ctor`, and the built-in tables
-   `install_builtins` and `new_kernel`), `total.iota` (`dtt/total.rs`: proof families,
-   `must_be_total`, `check_totality`), `quant.iota` (`dtt/quant.rs`: `check_quantities`),
-   `conv.iota` (`dtt/conv.rs`: conversion, subtyping, Nat polynomials, hints and `unify`), and
-   `check.iota` (`dtt/check.rs`: `infer`, `check`, `infer_sort`, `eval_in`, `with_hints`,
+   `install_builtins` and `new_kernel`), `src/dtt/total.iota` (`dtt/total.rs`: proof families,
+   `must_be_total`, `check_totality`), `src/dtt/quant.iota` (`dtt/quant.rs`: `check_quantities`),
+   `src/dtt/conv.iota` (`dtt/conv.rs`: conversion, subtyping, Nat polynomials, hints and `unify`), and
+   `src/dtt/check.iota` (`dtt/check.rs`: `infer`, `check`, `infer_sort`, `eval_in`, `with_hints`,
    `infer_case`, `check_split`, `solve_levels`, `prim_type`).
    This completes the port of `src/dtt` (except `tests.rs`, whose cases are in the
    `*_test.iota` files). Next: the elaborator (`src/elab/`).
-   - *Checked how:* `level_test.iota` has the five unit tests of `level.rs` and the level cases of
+   - *Checked how:* `tests/dtt/level_test.iota` has the five unit tests of `level.rs` and the level cases of
      `src/dtt/tests.rs`, ported one for one, plus printing, substitution and merging. The Rust
      kernel has no dump of its results and the Rust may not change, so there is no
      `tests/*_compare.py` for it yet (one becomes possible when the elaborator can produce kernel
@@ -89,7 +91,7 @@ Roughly in dependency order.
      `?a <= ?b <= ?a` cycles, joins on the right, parameters), with `solve` and `solve_open`:
      no difference, no crash. About a third are unsatisfiable or divergent, which Rust and Iota
      both report as an error.
-   - *`term.iota` checked how:* `term_test.iota` prints one term per constructor and the
+   - *`src/dtt/term.iota` checked how:* `tests/dtt/term_test.iota` prints one term per constructor and the
      awkward cases (shadowed names, variables out of scope, parentheses, characters). The printer
      was also compared with the Rust `Display` through the scratch hook: 300 random terms built
      from one generator that emitted both the Rust and the Iota constructors, covering all 21
@@ -99,7 +101,7 @@ Roughly in dependency order.
      clash with the universe) and take one product argument; a `Branch` is the pair
      `(ctor * body)`; `Lit:Nat` holds an `Int` (below), not a `BigUint`; a float prints with
      Iota's `show` (not checked against Rust's `Display` for whole numbers: `2.0` is `2` in Rust).
-   - *`nbe.iota` checked how:* `nbe_test.iota` has the evaluation-only cases of `src/dtt/tests.rs`
+   - *`src/dtt/nbe.iota` checked how:* `tests/dtt/nbe_test.iota` has the evaluation-only cases of `src/dtt/tests.rs`
      (the others go through `check` or `conv`; the ones that compare with `conv`
      print the normal form the Rust test compares to), and cases for the guard against
      recursion that makes no progress, `dict_view`, metas and refinements. The evaluator was also
@@ -115,11 +117,11 @@ Roughly in dependency order.
      closures with equal body terms and environments, via `Terms:key`) where Rust asks whether
      they are the same object (`Rc::ptr_eq`). The first version treated every closure as
      different, so `spin (@ x -> ..)` (`spin n = spin n`) looped until the depth limit where Rust
-     keeps it folded; the Rust test for that is in `nbe_test.iota`. A fresh value that happens
+     keeps it folded; the Rust test for that is in `tests/dtt/nbe_test.iota`. A fresh value that happens
      to be equal to an active one is also kept folded here, where Rust unfolds it again until
      fuel runs out. The too-deep error does not say which term (`IOTA_DEBUG_DEEP`). A kernel error is a
      message in `Kern:NErr` together with the meter; `Kern:catch` is where one is recovered from.
-   - *`data.iota` checked how:* `data_test.iota` ports the positivity cases of
+   - *`src/dtt/data.iota` checked how:* `tests/dtt/data_test.iota` ports the positivity cases of
      `data_declarations_are_checked` in `src/dtt/tests.rs` (a function out of the family, a
      function into it, and the nested `Box`/`Wrap`/`Bad2`, `List` and `Rose` cases), plus the
      parameter mask (`data_nparams`, parameter positions and their order). It also ports the
@@ -132,23 +134,23 @@ Roughly in dependency order.
      parameter and field counts of `Equal` and `Sum`) and `prim_type` for all primitive kinds.
    - *Differences from `data.rs`:* the tables are `NameMap`s, and `visiting` is a list of
      `(name, parameter)` pairs. `occurs` and `max_var` are exported for the pieces that follow.
-     The declaration checks are `K` actions (`conv.iota`); each removes what it inserted before
-     it returns an error. `data.iota` imports `check.iota` and `check.iota` imports `data.iota`;
+     The declaration checks are `K` actions (`src/dtt/conv.iota`); each removes what it inserted before
+     it returns an error. `src/dtt/data.iota` imports `src/dtt/check.iota` and `src/dtt/check.iota` imports `src/dtt/data.iota`;
      the loader allows the cycle and the elaborator orders the definitions. `install_builtins`
      uses `add_data` and `add_axiom` in the kernel state; `new_kernel` runs it on an empty table
      with 2,000,000 fuel, as `Kernel::new` does. The universe-level check skips an empty list, as
      the Rust loop does.
-   - *`total.iota` checked how:* `total_test.iota` builds proof-returning and plain definitions
+   - *`src/dtt/total.iota` checked how:* `tests/dtt/total_test.iota` builds proof-returning and plain definitions
      (structural recursion, non-decreasing and erased recursion, and two mutually recursive
      proofs) and checks `is_proof_family`, `must_be_total` and the messages of `check_totality`.
-     It takes the read-only tables as arguments, like `data.iota`; it does not need the kernel
+     It takes the read-only tables as arguments, like `src/dtt/data.iota`; it does not need the kernel
      state monad.
-   - *`quant.iota` checked how:* `quant_test.iota` ports the `quantities` behavior of
+   - *`src/dtt/quant.iota` checked how:* `tests/dtt/quant_test.iota` ports the `quantities` behavior of
      `src/elab/tests.rs`: erased use at run time, erased use in a type, proof-constructor
      arguments, linear dropped/twice/used once, a linear binder under a lambda, and an erased
      argument of a callee. It returns `Either String Unit`; a missing definition is accepted.
      It uses `Total:is_proof_family` and the `Data` accessors, and takes the read-only tables.
-   - *`conv.iota` checked how:* `conv_test.iota` runs conversion on literals, pairs and types,
+   - *`src/dtt/conv.iota` checked how:* `tests/dtt/conv_test.iota` runs conversion on literals, pairs and types,
      Nat addition and multiplication, a polynomial identity, `try_conv` rollback,
      `nat_residual`, hint creation and rewriting, `unify` (variable solution, refinement,
      clash, occurs cycle, stuck values, constructor/literal), `unify_all` and `subtype`. It
@@ -162,7 +164,7 @@ Roughly in dependency order.
      groups pass the recursive function as a callback to their helpers; this keeps each
      definition's universe-constraint set small enough to elaborate. `rewrite` and
      pattern-matching hints are ported with explicit binding lists instead of mutable slots.
-   - *`check.iota` checked how:* `check_test.iota` builds a small kernel table (`Nat`, `Bool`,
+   - *`src/dtt/check.iota` checked how:* `tests/dtt/check_test.iota` builds a small kernel table (`Nat`, `Bool`,
      `Void`, `Equal` with `Refl`, and the globals `id`, `P`, `f`, `fz`, `fs`) and runs cases
      for sorts and cumulativity, universe-level inference and `solve_levels`, polymorphic
      identity, equality over types, rewriting with `using`, primitives and literals, sigma
@@ -173,8 +175,8 @@ Roughly in dependency order.
      checks (`infer`, `check`, `infer_case`, `check_split`, and their helpers) are ordinary
      top-level functions. The Iota elaborator takes about five minutes on this group; helper
      functions stay small to keep it tractable. `uses_var` and `closure_uses_arg` live here
-     because `nbe.iota` did not need them yet; `prim_type` lives here because the earlier part
-     of `data.iota` did not need it. `split_args` returns the parameter and index lists as a
+     because `src/dtt/nbe.iota` did not need them yet; `prim_type` lives here because the earlier part
+     of `src/dtt/data.iota` did not need it. `split_args` returns the parameter and index lists as a
      product. Error messages follow `check.rs`; the stuck-placeholder error for `TStuck` is
      raised by `infer`.
    - *Differences from `level.rs`:* constants and offsets are `Int` (saturating at 2^31-1), not
@@ -184,7 +186,19 @@ Roughly in dependency order.
      not); the progress callback of `solve_open_progress` is not ported; a system that diverges
      takes about a second and a few seconds' worth of memory churn before the error (Rust: a
      few milliseconds), because it runs all 10,000 rounds.
-5. **Elaboration**: `elab/` (about 9k lines): unification, implicit arguments, classes, matching.
+5. **Elaboration** (in progress): `elab/` (about 9k lines): unification, implicit arguments, classes,
+   matching. Started with `src/elab/termutil.iota` (`elab/termutil.rs`: `map_children`, `shift`,
+   `subst`, `map_levels`, `levels_of`), checked by `tests/elab/termutil_test.iota`. Next:
+   `unify`, `expr`, `classes`, `matching`, `defs`. `trace.rs` (the `-e` progress output with a
+   watchdog thread) is not ported yet; the Iota elaborator is pure state code, so synchronous
+   progress lines will need to be threaded through `IO` when that module is added. `src/elab/mod.rs`
+   (the `Elab` state and lookup helpers) will become the shared `elab` state module once `unify`
+   reads its fields.
+   - *Differences from `termutil.rs`:* constructor field arity is an explicit callback
+     `Name -> Int -> Int` (the kernel's `field_count`, passed by the caller); a callback is an
+     ordinary Iota function taking the child and its binder depth; `levels_of` is a direct
+     traversal in the same order as `map_levels` instead of a mutable collector, and branches
+     carry `(ctor * body)` pairs.
 6. **Middle end**: `ir`, `erase`, `spec`, `lift_spec`, `optimize`, then `backend/` up to MIR and
    reference counting.
 7. **Codegen**: the Rust back end drives LLVM through `inkwell`, which Iota cannot call.
@@ -207,16 +221,16 @@ to everything that follows.
   term is fine; a loop over rounds, passes or a list of unbounded length is not.
 * **`std/hashmap.iota` loses memory under repeated updates**: 300,000 inserts into a map of 7 keys
   grew the process by about 700 bytes per insert (209 MB), even in a clean tail-recursive loop;
-  `IntMap` (a bit trie, `intmap.iota`) did the same in constant memory in the solver (11 MB where
+  `IntMap` (a bit trie, `src/util/intmap.iota`) did the same in constant memory in the solver (11 MB where
   `HashMap` took 311 MB to 1 GB and aborted at a 2 GB limit on some inputs). Cause not found; the
   Rust compiler and `std/hashmap.iota` were not touched. The kernel keys its maps by numbers
   (inference variables, constraints), so it uses `IntMap`; maps keyed by names will need a
-  decision when `data.iota` is written.
+  decision when `src/dtt/data.iota` is written.
 * **One printer with a four-function cycle failed in the kernel** ("kernel: unknown definition") and
   the same printer with `show_with` as the only recursive function (the helpers take it as an
   argument) did not. A plain cycle of four small functions works, so the trigger is something
   else about that group (not found).
 * **Closed constants are normalized at compile time, with a fuel budget per definition**, so a
   long test list built from map operations can fail with "evaluation ran out of fuel" while
-  lowering. Keep each test constant small and split the rest (as `namemap_test.iota` does).
+  lowering. Keep each test constant small and split the rest (as `tests/dtt/namemap_test.iota` does).
 
