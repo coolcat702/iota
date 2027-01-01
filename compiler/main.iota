@@ -224,12 +224,11 @@ let run_cmd_res : String -> Either IOError Process:Output -> IO (Either String U
         @ ? Either:Left e -> return (Either:Left
                 (concat "could not run `" (concat prog (concat "`: " (show e)))))
           ? Either:Right out ->
-              cond (Process:success out)
-                  (return (Either:Right unit))
-                  (let err = Process:stderr out in
-                   let msg = cond (Str:is_empty err) (Process:stdout out) err in
-                   return (Either:Left
-                        (concat "`" (concat prog (concat "` failed: " msg))))) ; r ;
+              cond (Process:success out) (return (Either:Right unit))
+                < let err = Process:stderr out in
+                  let msg = cond (Str:is_empty err) (Process:stdout out) err in
+                  return (Either:Left
+                        (concat "`" (concat prog (concat "` failed: " msg)))) ; r ;
 ;
 
 let run_cmd : String -> List String -> IO (Either String Unit)
@@ -247,8 +246,6 @@ let cleanup : List String -> IO Unit
 
 # ---------------------------------------------------------------------------- pipeline
 
-# A `type Ctor` and a value constructor have the same name in the self-hosted modules, so the
-# constructor of `Foreign` is `Ffi:Foreign:Foreign`.
 let foreign_name : Ffi:Foreign -> String
     = @ ? Ffi:Foreign:Foreign (n * _ * _ * _ * _ * _) -> n ;
 ;

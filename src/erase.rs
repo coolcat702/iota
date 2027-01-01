@@ -1296,7 +1296,7 @@ impl<'a> Er<'a> {
 					return Err("a pair against a non-pair type".into());
 				};
 				let erased = *q == Qty::Zero || self.is_proof_ty(ta)? || self.is_sort(ta)?;
-				let av = self.ev(a)?;
+				let av = self.ev_for(cl, a)?;
 				let tb = self.inst(cl, av)?;
 				if erased {
 					return self.lower_atom(b, Some(&tb), binds).map(|(x, _)| (x, e));
@@ -1499,7 +1499,7 @@ impl<'a> Er<'a> {
 				let Value::Pi(_, _, cl) = &*f else {
 					return Err("malformed constructor type".into());
 				};
-				let av = self.ev(a)?;
+				let av = self.ev_for(cl, a)?;
 				tv = self.inst(cl, av)?;
 			}
 			let mut qs = Vec::new();
@@ -1541,7 +1541,7 @@ impl<'a> Er<'a> {
 			} else {
 				None
 			};
-			let av = self.ev(a)?;
+			let av = self.ev_for(cl, a)?;
 			kinds.push((bk, atom));
 			ty = self.inst(cl, av)?;
 		}
