@@ -26,45 +26,46 @@ let Def : Type
 & DefOther : Def
 ;
 
-let St : Type
-    = St
-& St : (HashMap String Def * HashMap String Mir:MTy) -> St
+export PackSt
+let PackSt : Type
+    = PackSt
+& PackSt : (HashMap String Def * HashMap String Mir:MTy) -> PackSt
 ;
 
-let st_defs : St -> HashMap String Def
-    = @ ? St:St (d * _) -> d ;
+let st_defs : PackSt -> HashMap String Def
+    = @ ? PackSt:PackSt (d * _) -> d ;
 ;
 
-let st_tys : St -> HashMap String Mir:MTy
-    = @ ? St:St (_ * t) -> t ;
+let st_tys : PackSt -> HashMap String Mir:MTy
+    = @ ? PackSt:PackSt (_ * t) -> t ;
 ;
 
-let st_add_def : String -> Def -> St -> St
-    = @ ? n, d, St:St (ds * ts) -> St:St (HashMap:insert n d ds * ts) ;
+let st_add_def : String -> Def -> PackSt -> PackSt
+    = @ ? n, d, PackSt:PackSt (ds * ts) -> PackSt:PackSt (HashMap:insert n d ds * ts) ;
 ;
 
-let st_add_ty : String -> Mir:MTy -> St -> St
-    = @ ? n, t, St:St (ds * ts) -> St:St (ds * HashMap:insert n t ts) ;
+let st_add_ty : String -> Mir:MTy -> PackSt -> PackSt
+    = @ ? n, t, PackSt:PackSt (ds * ts) -> PackSt:PackSt (ds * HashMap:insert n t ts) ;
 ;
 
-let st_ensure_def : String -> Def -> St -> St
+let st_ensure_def : String -> Def -> PackSt -> PackSt
     = @ n, d, st ->
         cond (HashMap:member n (st_defs st)) st (st_add_def n d st) ;
 ;
 
-let st_ensure_ty : String -> Mir:MTy -> St -> St
+let st_ensure_ty : String -> Mir:MTy -> PackSt -> PackSt
     = @ n, t, st ->
         cond (HashMap:member n (st_tys st)) st (st_add_ty n t st) ;
 ;
 
-let ensure_free : List (String * Mir:MTy) -> St -> St
+let ensure_free : List (String * Mir:MTy) -> PackSt -> PackSt
     = @ ? [], st -> st
         ? List:Cons ((n * t) * rest), st ->
             ensure_free rest
                 (st_ensure_ty n t (st_ensure_def n Def:DefOther st)) ;
 ;
 
-let ensure_params : List (String * Mir:MTy) -> St -> St
+let ensure_params : List (String * Mir:MTy) -> PackSt -> PackSt
     = @ ? [], st -> st
         ? List:Cons ((n * t) * rest), st ->
             ensure_params rest (st_add_ty n t (st_add_def n Def:DefOther st)) ;
@@ -91,7 +92,7 @@ let match_evaluated : Maybe Def -> HashSet String -> Bool
         ? _, _ -> Bool:False ;
 ;
 
-let evaluated : Mir:MAtom -> St -> HashSet String -> Bool
+let evaluated : Mir:MAtom -> PackSt -> HashSet String -> Bool
     = @ ? Mir:MAtom:AVar n, st, packed ->
             match_evaluated (HashMap:get n (st_defs st)) packed
         ? _, _, _ -> Bool:True ;
@@ -102,7 +103,7 @@ let match_pair_def : Maybe Def -> Maybe (Mir:MAtom * Mir:MAtom)
         ? _ -> Maybe:Nil ;
 ;
 
-let comps_of_atom : Mir:MAtom -> St -> Maybe (Mir:MAtom * Mir:MAtom)
+let comps_of_atom : Mir:MAtom -> PackSt -> Maybe (Mir:MAtom * Mir:MAtom)
     = @ ? Mir:MAtom:AVar pn, st ->
             match_pair_def (HashMap:get pn (st_defs st))
         ? _, _ -> Maybe:Nil ;
@@ -116,7 +117,7 @@ let ctor_is_prod : Maybe Mir:CtorDef -> Bool
 ;
 
 let process_prod_site_comps
-    : Int -> Int -> St -> HashSet String -> Mir:MAtom
+    : Int -> Int -> PackSt -> HashSet String -> Mir:MAtom
     -> Maybe (Mir:MAtom * Mir:MAtom) -> HashSet String
     = @ ? d, ci, st, next, p, Maybe:Val (a * b) ->
             let n1 = remove_unless (key_of d ci 0) (evaluated a st next) next in
@@ -126,13 +127,13 @@ let process_prod_site_comps
 ;
 
 let process_prod_site
-    : Int -> Int -> St -> HashSet String -> Mir:MAtom -> HashSet String
+    : Int -> Int -> PackSt -> HashSet String -> Mir:MAtom -> HashSet String
     = @ d, ci, st, next, p ->
         process_prod_site_comps d ci st next p (comps_of_atom p st) ;
 ;
 
 let process_site_opt
-    : List DataDef -> Int -> Mir:DataDef -> St -> HashSet String -> String -> Mir:MAtom
+    : List DataDef -> Int -> Mir:DataDef -> PackSt -> HashSet String -> String -> Mir:MAtom
     -> Maybe Int -> HashSet String
     = @ ? datas, d, dd, st, next, ctor, p, Maybe:Val ci ->
             let cd = Mir:list_at (Mir:data_ctors dd) ci in
@@ -143,14 +144,14 @@ let process_site_opt
 ;
 
 let process_site_by_ctor
-    : List DataDef -> Int -> Mir:DataDef -> St -> HashSet String -> String -> Mir:MAtom
+    : List DataDef -> Int -> Mir:DataDef -> PackSt -> HashSet String -> String -> Mir:MAtom
     -> HashSet String
     = @ datas, d, dd, st, next, ctor, p ->
         process_site_opt datas d dd st next ctor p (Mir:data_tag_of dd ctor) ;
 ;
 
 let match_site_ty
-    : List DataDef -> Mir:MTy -> St -> HashSet String -> Maybe (String * Mir:MAtom)
+    : List DataDef -> Mir:MTy -> PackSt -> HashSet String -> Maybe (String * Mir:MAtom)
     -> HashSet String
     = @ ? datas, Mir:MTy:MData did, st, next, Maybe:Val (ctor * p) ->
             let dd = maybe_or (Mir:DataDef:DataDef ("" * [])) (Mir:list_at datas did) in
@@ -188,7 +189,7 @@ let match_field_inner : Mir:MTy -> String -> Int -> List DataDef -> Def
         ? _, _, _, _ -> Def:DefOther ;
 ;
 
-let def_of_value : Mir:MTerm -> St -> List DataDef -> Def
+let def_of_value : Mir:MTerm -> PackSt -> List DataDef -> Def
     = @ ? Mir:MTerm:VWrap _, _, _ -> Def:DefWrap
         ? Mir:MTerm:VPair (a * b), _, _ -> Def:DefPair (a * b)
         ? Mir:MTerm:VField (Mir:MAtom:AVar src * ctor * i), st, datas ->
@@ -197,9 +198,9 @@ let def_of_value : Mir:MTerm -> St -> List DataDef -> Def
 ;
 
 let walk_children
-    : (Mir:MTerm -> St -> HashSet String -> HashSet String -> List DataDef
-        -> (St * HashSet String))
-    -> Mir:MTerm -> St -> HashSet String -> HashSet String -> List DataDef
+    : (Mir:MTerm -> PackSt -> HashSet String -> HashSet String -> List DataDef
+        -> (PackSt * HashSet String))
+    -> Mir:MTerm -> PackSt -> HashSet String -> HashSet String -> List DataDef
     -> HashSet String
     = @ ? rec, Mir:MTerm:VLambda (param * body * free), st, packed, next, datas ->
             let inner = ensure_free free st in
@@ -213,9 +214,9 @@ let walk_children
 ;
 
 let walk_arms
-    : (Mir:MTerm -> St -> HashSet String -> HashSet String -> List DataDef
-        -> (St * HashSet String))
-    -> List Mir:MTerm -> St -> HashSet String -> HashSet String -> List DataDef
+    : (Mir:MTerm -> PackSt -> HashSet String -> HashSet String -> List DataDef
+        -> (PackSt * HashSet String))
+    -> List Mir:MTerm -> PackSt -> HashSet String -> HashSet String -> List DataDef
     -> HashSet String
     = @ ? _, [], _, _, next, _ -> next
         ? rec, List:Cons (arm * rest), st, packed, next, datas ->
@@ -224,8 +225,8 @@ let walk_arms
 ;
 
 let walk
-    : Mir:MTerm -> St -> HashSet String -> HashSet String -> List DataDef
-    -> (St * HashSet String)
+    : Mir:MTerm -> PackSt -> HashSet String -> HashSet String -> List DataDef
+    -> (PackSt * HashSet String)
     = @ ? Mir:MTerm:ELet (x * ty * v * rest), st, packed, next, datas ->
             let site = site_of_value v in
             let next2 = match_site_ty datas ty st next site in
@@ -251,7 +252,7 @@ let walk
 
 let walk_func : Mir:MFunc -> List DataDef -> HashSet String -> HashSet String -> HashSet String
     = @ f, datas, packed, next ->
-        let st0 = St:St (HashMap:empty * HashMap:empty) in
+        let st0 = PackSt:PackSt (HashMap:empty * HashMap:empty) in
         let st1 = ensure_params (Mir:mfunc_params f) st0 in
         rst (walk (Mir:mfunc_body f) st1 packed next datas) ;
 ;

@@ -1,0 +1,3164 @@
+module Codegen |=
+
+# Textual LLVM IR code generator (`src/backend/codegen.rs`).
+#
+# Differences from `codegen.rs`:
+#   - There is no inkwell. A small builder in this module prints textual LLVM 22 IR,
+#     returned by `emit` as a `String`.
+#   - All generator state is threaded explicitly (`Gen`); functions, globals, helper
+#     jobs and the current function body are persistent fields of `Gen`.
+#   - Intrinsics are the `Lang:Intrinsic` values of this compiler: primitive keys are
+#     strings, and `Lang:libm` / `RtPrims:rt_get` give the C symbol and signature.
+#   - Runtime symbols come from `Abi`; the LLVM builder names its own temporaries,
+#     blocks and string constants.
+#   - Function names are emitted as quoted LLVM identifiers, so names with `:` or `.`
+#     need no rewriting.
+
+import ./abi.iota
+import ./mir.iota
+import ../ffi.iota
+import ../lang.iota
+import ../parser/lexer.iota
+import ../rtprims.iota
+import std/hashmap.iota
+import std/str.iota
+
+# ---- small generic helpers ----
+
+let look : [a : Type] -> String -> List (String * a) -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? k, List:Cons ((n * v) * rest) ->
+            cond (eq k n) (Maybe:Val v) (look k rest) ;
+;
+
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let list_at : [a : Type] -> List a -> Int -> Maybe a
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (x * _), 0 -> Maybe:Val x
+        ? List:Cons (_ * xs), i -> list_at xs (sub i 1) ;
+;
+
+let list_cat : List String -> String
+    = @ xs -> Str:join ", " xs ;
+;
+
+let join_lines : List String -> String
+    = @ xs -> Str:join "\n" xs ;
+;
+
+let join_nl : List String -> String
+    = @ xs -> Str:join "" xs ;
+;
+
+# ---- LLVM value and type text ----
+
+# An LLVM value: its type text and its operand text (`%t3`, `0`, `null`, ...).
+let Val : Type = (String * String);
+
+let vty : Val -> String = @ ? (t * _) -> t; ;
+let vop : Val -> String = @ ? (_ * o) -> o; ;
+let mkval : String -> String -> Val = @ t, o -> (t * o) ; ;
+
+let ty_ptr : String = "ptr";
+let ty_i32 : String = "i32";
+let ty_i64 : String = "i64";
+let ty_i8 : String = "i8";
+let ty_f64 : String = "double";
+let ty_i1 : String = "i1";
+let ty_void : String = "void";
+
+let struct_ty : List String -> String
+    = @ ? [] -> "{}"
+        ? ts -> concat "{ " (concat (list_cat ts) " }") ;
+;
+
+# ---- signature and job types ----
+
+let SigVal : Type
+    = SigVal
+& SigVal : (List Mir:MTy * List Bool * Mir:MTy) -> SigVal
+;
+let sig_ptys : SigVal -> List Mir:MTy
+    = @ ? SigVal:SigVal (p * _ * _) -> p;
+;
+let sig_borrowed : SigVal -> List Bool
+    = @ ? SigVal:SigVal (_ * b * _) -> b;
+;
+let sig_ret : SigVal -> Mir:MTy
+    = @ ? SigVal:SigVal (_ * _ * r) -> r;
+;
+
+let CodegenJob : Type
+    = JDup + JDrop + JForce + JFields + JCloDrop + JThunkDrop + JLambda + JThunk + JPap
+& JDup : (String * Mir:MTy) -> CodegenJob
+& JDrop : (String * Mir:MTy) -> CodegenJob
+& JForce : (String * Mir:MTy) -> CodegenJob
+& JFields : (String * Int) -> CodegenJob
+& JCloDrop : (String * List Mir:MTy) -> CodegenJob
+& JThunkDrop : (String * List Mir:MTy * Mir:MTy) -> CodegenJob
+# function, return type, param (name, ty), free vars (name, ty), body
+& JLambda : (String * Mir:MTy * (String * Mir:MTy) * List (String * Mir:MTy) * Mir:MTerm) -> CodegenJob
+# function, return type, free vars, body
+& JThunk : (String * Mir:MTy * List (String * Mir:MTy) * Mir:MTerm) -> CodegenJob
+# function, target, number of captured args
+& JPap : (String * String * Int) -> CodegenJob
+;
+
+# ---- LLVM builder state ----
+
+# (label, instruction text), newest block first; current label is separate.
+let Block : Type = (String * String);
+
+# current function: (name, ret type, param types, blocks, current label)
+let Cur : Type
+    = Cur
+& Cur : (String * Bool * String * List String * List Block * String) -> Cur
+;
+let cur_name : Cur -> String = @ ? Cur:Cur (n * _ * _ * _ * _ * _) -> n ; ;
+let cur_fast : Cur -> Bool = @ ? Cur:Cur (_ * f * _ * _ * _ * _) -> f ; ;
+let cur_ret : Cur -> String = @ ? Cur:Cur (_ * _ * r * _ * _ * _) -> r ; ;
+let cur_ptys : Cur -> List String = @ ? Cur:Cur (_ * _ * _ * p * _ * _) -> p ; ;
+let cur_blocks : Cur -> List Block = @ ? Cur:Cur (_ * _ * _ * _ * b * _) -> b ; ;
+let cur_label : Cur -> String = @ ? Cur:Cur (_ * _ * _ * _ * _ * l) -> l ;
+;
+
+export Gen
+let Gen : Type
+    = Gen
+& Gen : (Mir:MProgram * Mir:Facts * HashMap String SigVal * List (String * String)
+    * List ((Bool * Mir:MTy) * String) * List (Mir:MTy * String)
+    * HashMap Int String * List (List Mir:MTy * Mir:MTy * String)
+    * List (String * Int * String * String) * List CodegenJob * Int
+    * Maybe (String * String) * Maybe String * List String * List String
+    * List String * Maybe Cur) -> Gen
+;
+
+let g_prog : Gen -> Mir:MProgram = @ ? Gen:Gen (x * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_facts : Gen -> Mir:Facts = @ ? Gen:Gen (_ * x * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_sigs : Gen -> HashMap String SigVal = @ ? Gen:Gen (_ * _ * x * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_fns : Gen -> List (String * String) = @ ? Gen:Gen (_ * _ * _ * x * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_glue : Gen -> List ((Bool * Mir:MTy) * String) = @ ? Gen:Gen (_ * _ * _ * _ * x * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_forces : Gen -> List (Mir:MTy * String) = @ ? Gen:Gen (_ * _ * _ * _ * _ * x * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_fields_glue : Gen -> HashMap Int String = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * x * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_thunk_drops : Gen -> List (List Mir:MTy * Mir:MTy * String) = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * x * _ * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_paps : Gen -> List (String * Int * String * String) = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * x * _ * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_jobs : Gen -> List CodegenJob = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * _ * x * _ * _ * _ * _ * _ * _ * _) -> x; ;
+let g_counter : Gen -> Int = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * x * _ * _ * _ * _ * _) -> x; ;
+let g_helpers : Gen -> Maybe (String * String) = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * x * _ * _ * _ * _ * _) -> x; ;
+let g_to_sb : Gen -> Maybe String = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * x * _ * _ * _ * _) -> x; ;
+let g_defs : Gen -> List String = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * x * _ * _ * _) -> x; ;
+let g_decls : Gen -> List String = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * x * _ * _) -> x; ;
+let g_globals : Gen -> List String = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * x * _) -> x; ;
+let g_cur : Gen -> Maybe Cur = @ ? Gen:Gen (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * x) -> x; ;
+
+let with_g_prog : Mir:MProgram -> Gen -> Gen = @ ? x, Gen:Gen (_ * a * b * c * d * e * f * h * i * j * k * l * m * n * o * p * q) -> Gen:Gen (x * a * b * c * d * e * f * h * i * j * k * l * m * n * o * p * q); ;
+let with_g_facts : Mir:Facts -> Gen -> Gen = @ ? x, Gen:Gen (a * _ * b * c * d * e * f * h * i * j * k * l * m * n * o * p * q) -> Gen:Gen (a * x * b * c * d * e * f * h * i * j * k * l * m * n * o * p * q); ;
+let with_g_sigs : HashMap String SigVal -> Gen -> Gen = @ ? x, Gen:Gen (a * b * _ * c * d * e * f * h * i * j * k * l * m * n * o * p * q) -> Gen:Gen (a * b * x * c * d * e * f * h * i * j * k * l * m * n * o * p * q); ;
+let with_g_fns : List (String * String) -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * _ * d * e * f * h * i * j * k * l * m * n * o * p * q) -> Gen:Gen (a * b * c * x * d * e * f * h * i * j * k * l * m * n * o * p * q); ;
+let with_g_glue : List ((Bool * Mir:MTy) * String) -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * _ * e * f * h * i * j * k * l * m * n * o * p * q) -> Gen:Gen (a * b * c * d * x * e * f * h * i * j * k * l * m * n * o * p * q); ;
+let with_g_forces : List (Mir:MTy * String) -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * _ * f * h * i * j * k * l * m * n * o * p * q) -> Gen:Gen (a * b * c * d * e * x * f * h * i * j * k * l * m * n * o * p * q); ;
+let with_g_fields_glue : HashMap Int String -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * _ * h * i * j * k * l * m * n * o * p * q) -> Gen:Gen (a * b * c * d * e * f * x * h * i * j * k * l * m * n * o * p * q); ;
+let with_g_thunk_drops : List (List Mir:MTy * Mir:MTy * String) -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * _ * i * j * k * l * m * n * o * p * q) -> Gen:Gen (a * b * c * d * e * f * h * x * i * j * k * l * m * n * o * p * q); ;
+let with_g_paps : List (String * Int * String * String) -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * _ * j * k * l * m * n * o * p * q) -> Gen:Gen (a * b * c * d * e * f * h * i * x * j * k * l * m * n * o * p * q); ;
+let with_g_jobs : List CodegenJob -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * j * _ * k * l * m * n * o * p * q) -> Gen:Gen (a * b * c * d * e * f * h * i * j * x * k * l * m * n * o * p * q); ;
+let with_g_counter : Int -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * j * k * _ * l * m * n * o * p * q) -> Gen:Gen (a * b * c * d * e * f * h * i * j * k * x * l * m * n * o * p * q); ;
+let with_g_helpers : Maybe (String * String) -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * _ * m * n * o * p * q) -> Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * x * m * n * o * p * q); ;
+let with_g_to_sb : Maybe String -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * _ * n * o * p * q) -> Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * x * n * o * p * q); ;
+let with_g_defs : List String -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * n * _ * o * p * q) -> Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * n * x * o * p * q); ;
+let with_g_decls : List String -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * n * o * _ * p * q) -> Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * n * o * x * p * q); ;
+let with_g_globals : List String -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * n * o * p * _ * q) -> Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * n * o * p * x * q); ;
+let with_g_cur : Maybe Cur -> Gen -> Gen = @ ? x, Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * n * o * p * q * _) -> Gen:Gen (a * b * c * d * e * f * h * i * j * k * l * m * n * o * p * q * x); ;
+
+let fresh_int : Gen -> (Gen * Int)
+    = @ g ->
+        let n = add (g_counter g) 1 in
+        (with_g_counter n g * n) ;
+;
+
+let fresh_tmp : Gen -> (Gen * String)
+    = @ g ->
+        let r = fresh_int g in
+        (fst r * concat "%t" (show (rst r))) ;
+;
+
+let fresh_label : Gen -> (Gen * String)
+    = @ g ->
+        let r = fresh_int g in
+        (fst r * concat "L" (show (rst r))) ;
+;
+
+# ---- textual IR instructions ----
+
+let block_add : String -> String -> List Block -> List Block
+    = @ ? _, _, [] -> []
+        ? lab, line, List:Cons ((l * txt) * rest) ->
+            cond (eq l lab)
+                (List:Cons ((l * concat txt (concat line "\n")) * rest))
+                (List:Cons ((l * txt) * block_add lab line rest)) ;
+;
+
+let add_line : String -> Gen -> Gen
+    = @ ? line, g ->
+        let c = g_cur g in
+        ((let m : Cur -> Gen =
+            @ ? Cur:Cur (n * f * r * ps * bs * lab) ->
+                let bs2 = block_add lab line bs in
+                with_g_cur (Maybe:Val (Cur:Cur (n * f * r * ps * bs2 * lab))) g ; in m)
+            (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) c)) ;
+;
+
+let emit_raw : Gen -> String -> Gen
+    = @ g, line -> add_line line g ;
+;
+
+let emit_tmp : Gen -> String -> (Gen * String)
+    = @ g, line ->
+        let rt = fresh_tmp g in
+        let g1 = fst rt in
+        let t = rst rt in
+        (emit_raw g1 (concat t (concat " = " line)) * t) ;
+;
+
+let emit_tmp_val : Gen -> String -> String -> (Gen * Val)
+    = @ g, ty, line ->
+        let r = emit_tmp g line in
+        (fst r * mkval ty (rst r)) ;
+;
+
+let add_block : String -> Gen -> Gen
+    = @ ? lab, g ->
+        let c = g_cur g in
+        ((let m : Cur -> Gen =
+            @ ? Cur:Cur (n * f * r * ps * bs * cur) ->
+                with_g_cur (Maybe:Val (Cur:Cur (n * f * r * ps * List:Cons ((lab * "") * bs) * cur))) g ; in m)
+            (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) c)) ;
+;
+
+let position_at_end : String -> Gen -> Gen
+    = @ ? lab, g ->
+        let c = g_cur g in
+        ((let m : Cur -> Gen =
+            @ ? Cur:Cur (n * f * r * ps * bs * _) ->
+                with_g_cur (Maybe:Val (Cur:Cur (n * f * r * ps * bs * lab))) g ; in m)
+            (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) c)) ;
+;
+
+let new_block : Gen -> String -> (Gen * String)
+    = @ g, name ->
+        let rr = fresh_label g in
+        let g1 = fst rr in
+        let lab = concat name (concat "." (show (rst rr))) in
+        let g2 = add_block lab g1 in
+        (g2 * lab) ;
+;
+
+let unit_val : Val = mkval "{}" "zeroinitializer";
+
+let zero_val : String -> Val
+    = @ t ->
+        cond (eq t ty_ptr) (mkval t "null")
+            (cond (or (eq t ty_i32) (or (eq t ty_i64) (or (eq t ty_i8) (eq t ty_i1))))
+                (mkval t "0")
+                (cond (eq t ty_f64) (mkval t "0.0") (mkval t "zeroinitializer"))) ;
+;
+
+let i32c : Int -> Val = @ n -> mkval ty_i32 (show n); ;
+let i64c : Int -> Val = @ n -> mkval ty_i64 (show n); ;
+let i8c : Int -> Val = @ n -> mkval ty_i8 (show n); ;
+let i1c : Bool -> Val = @ b -> mkval ty_i1 (cond b "1" "0"); ;
+let null_ptr : Val = mkval ty_ptr "null";
+
+let str_has_char : Char -> String -> Bool
+    = @ c, s -> elem c s ;
+;
+
+let str_has_dot : String -> Bool
+    = @ s -> str_has_char '.' s ;
+;
+let str_has_exp : String -> Bool
+    = @ s -> or (str_has_char 'e' s) (str_has_char 'E' s) ;
+;
+
+let fix_float_dot : String -> String
+    = @ s ->
+        cond (str_has_dot s)
+            s
+            (let parts = Str:split 'e' s in
+             cond (eq (len parts) 2)
+                (concat (maybe_val s (list_at parts 0))
+                    (concat ".0e" (maybe_val "" (list_at parts 1))))
+                (concat s ".0")) ;
+;
+
+let f64_lit : Float -> String
+    = @ x ->
+        let s = float_repr x in
+        cond (eq s "nan") "0x7FF8000000000000"
+            (cond (eq s "inf") "0x7FF0000000000000"
+                (cond (eq s "-inf") "0xFFF0000000000000"
+                    (cond (and (eq x 0.0) (ls (div 1.0 x) 0.0))
+                        "-0.0"
+                        (fix_float_dot s)))) ;
+;
+
+let f64c : Float -> Val = @ x -> mkval ty_f64 (f64_lit x); ;
+
+let bin : Gen -> String -> String -> Val -> Val -> (Gen * Val)
+    = @ g, op, ty, a, b ->
+        emit_tmp_val g ty (join_nl [op, " ", ty, " ", vop a, ", ", vop b]) ;
+;
+
+let icmp : Gen -> String -> String -> Val -> Val -> (Gen * Val)
+    = @ g, pred, ty, a, b ->
+        emit_tmp_val g ty_i1 (join_nl ["icmp ", pred, " ", ty, " ", vop a, ", ", vop b]) ;
+;
+
+let fcmp : Gen -> String -> Val -> Val -> (Gen * Val)
+    = @ g, pred, a, b ->
+        emit_tmp_val g ty_i1 (join_nl ["fcmp ", pred, " ", ty_f64, " ", vop a, ", ", vop b]) ;
+;
+
+let select_v : Gen -> Val -> Val -> Val -> (Gen * Val)
+    = @ g, c, a, b ->
+        emit_tmp_val g (vty a) (join_nl ["select i1 ", vop c, ", ", vty a, " ", vop a, ", ", vty b, " ", vop b]) ;
+;
+
+let cast : Gen -> String -> Val -> String -> (Gen * Val)
+    = @ g, op, v, ty ->
+        emit_tmp_val g ty (join_nl [op, " ", vty v, " ", vop v, " to ", ty]) ;
+;
+
+let load_v : Gen -> String -> Val -> (Gen * Val)
+    = @ g, ty, p ->
+        emit_tmp_val g ty (join_nl ["load ", ty, ", ptr ", vop p]) ;
+;
+
+let store_v : Gen -> Val -> Val -> Gen
+    = @ g, v, p ->
+        emit_raw g (join_nl ["store ", vty v, " ", vop v, ", ptr ", vop p]) ;
+;
+
+let prepend_entry : String -> List Block -> List Block
+    = @ ? line, List:Cons ((lab * txt) * []) ->
+            List:Cons ((lab * join_nl [line, "\n", txt]) * [])
+        ? line, List:Cons (b * rest) -> List:Cons (b * prepend_entry line rest)
+        ? _, [] -> [] ;
+;
+
+let alloca_v : Gen -> String -> (Gen * Val)
+    = @ g, ty ->
+        let rt = fresh_tmp g in
+        let g1 = fst rt in
+        let t = rst rt in
+        let line = join_nl [t, " = alloca ", ty] in
+        let c = g_cur g1 in
+        let g2 = ((let m : Cur -> Gen =
+            @ ? Cur:Cur (n * f * r * ps * bs * lab) ->
+                with_g_cur (Maybe:Val (Cur:Cur (n * f * r * ps * prepend_entry line bs * lab))) g1 ; in m)
+            (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) c)) in
+        (g2 * mkval ty_ptr t) ;
+;
+
+let gep_struct : Gen -> String -> Val -> Int -> (Gen * Val)
+    = @ g, sty, p, i ->
+        emit_tmp_val g ty_ptr (join_nl ["getelementptr inbounds ", sty, ", ptr ", vop p, ", i32 0, i32 ", show i]) ;
+;
+
+let gep_array : Gen -> String -> Val -> Val -> (Gen * Val)
+    = @ g, ty, p, i ->
+        emit_tmp_val g ty_ptr (join_nl ["getelementptr inbounds ", ty, ", ptr ", vop p, ", ", vty i, " ", vop i]) ;
+;
+
+let arg_text : Val -> String
+    = @ v -> join_nl [vty v, " ", vop v] ;
+;
+
+let call_direct : Gen -> Bool -> String -> String -> List Val -> (Gen * Maybe Val)
+    = @ g, fast, ret_ty, name, args ->
+        let cc = cond fast "fastcc " "" in
+        let line = join_nl ["call ", cc, ret_ty, " ", name, "(", list_cat (map arg_text args), ")"] in
+        cond (eq ret_ty ty_void)
+            ((emit_raw g line) * Maybe:Nil)
+            (let r = emit_tmp g line in
+             (fst r * Maybe:Val (mkval ret_ty (rst r)))) ;
+;
+
+let call_indirect : Gen -> Bool -> String -> Val -> List Val -> (Gen * Maybe Val)
+    = @ g, fast, ret_ty, fnptr, args ->
+        let cc = cond fast "fastcc " "" in
+        let line = join_nl ["call ", cc, ret_ty, " ", vop fnptr, "(", list_cat (map arg_text args), ")"] in
+        cond (eq ret_ty ty_void)
+            ((emit_raw g line) * Maybe:Nil)
+            (let r = emit_tmp g line in
+             (fst r * Maybe:Val (mkval ret_ty (rst r)))) ;
+;
+
+let ret_void : Gen -> Gen = @ g -> emit_raw g "ret void"; ;
+let ret_val : Gen -> Val -> Gen
+    = @ g, v -> emit_raw g (concat "ret " (concat (vty v) (concat " " (vop v)))) ;
+;
+
+let br : String -> Gen -> Gen
+    = @ ? lab, g -> emit_raw g (concat "br label %" lab);
+;
+let cbr : Gen -> Val -> String -> String -> Gen
+    = @ g, c, t, f ->
+        emit_raw g (join_nl ["br i1 ", vop c, ", label %", t, ", label %", f]) ;
+;
+let unreachable : Gen -> Gen = @ g -> emit_raw g "unreachable";
+;
+
+let switch_i32 : Gen -> Val -> String -> List (Int * String) -> Gen
+    = @ g, v, def, cases ->
+        let body = Str:join "" (map (@ c -> join_nl ["  i32 ", show (fst c), ", label %", rst c, "\n"] ;) cases) in
+        emit_raw g (join_nl ["switch i32 ", vop v, ", label %", def, " [\n", body, "]"]) ;
+;
+
+let phi_v : Gen -> String -> List (Val * String) -> (Gen * Val)
+    = @ g, ty, inc ->
+        let parts = map (@ p -> join_nl ["[", vop (fst p), ", %", rst p, "]"] ;) inc in
+        emit_tmp_val g ty (join_nl ["phi ", ty, " ", list_cat parts]) ;
+;
+
+# ---- names and declarations ----
+
+let quote_name : String -> String
+    = @ s -> concat "@\"" (concat s "\"") ;
+;
+
+let add_decl : String -> Gen -> Gen
+    = @ line, g ->
+        cond (elem line (g_decls g))
+            g
+            (with_g_decls (List:Cons (line * g_decls g)) g) ;
+;
+
+let rt_decl : Gen -> String -> String -> List String -> (Gen * String)
+    = @ g, name, ret, ptys ->
+        let line = join_nl ["declare ", ret, " ", quote_name name, "(", list_cat ptys, ")"] in
+        (add_decl line g * name) ;
+;
+
+let hexd : Int -> String
+    = @ n -> cond (lse n 9) (Str:from_char (chr (add 48 n)))
+        (Str:from_char (chr (add 55 n))) ;
+;
+
+let hex2 : Int -> String
+    = @ n ->
+        let d1 = div n 16 in
+        let d2 = mod n 16 in
+        concat (hexd d1) (hexd d2) ;
+;
+
+let escape_llvm_str : String -> String
+    = @ s -> Str:join "" (map (@ c ->
+        let n = ord c in
+        cond (and (gre n 32) (lse n 126))
+            (cond (eq c '\"') "\\22" (cond (eq c '\\') "\\5C" (Str:from_char c)))
+            (concat "\\" (hex2 n)) ;) s) ;
+;
+
+let global_str : Gen -> String -> (Gen * String * Val)
+    = @ g, msg ->
+        let rr = fresh_int g in
+        let g1 = fst rr in
+        let n = rst rr in
+        let name = concat "@.str." (show n) in
+        let arrty = join_nl ["[", show (add (len msg) 1), " x i8]"] in
+        let init = join_nl ["c\"", escape_llvm_str msg, "\\00\""] in
+        let gline = join_nl [name, " = private unnamed_addr constant ", arrty, " ", init] in
+        let g2 = with_g_globals (List:Cons (gline * g_globals g1)) g1 in
+        (g2 * name * mkval ty_ptr name) ;
+;
+
+let fail_with : Gen -> String -> Gen
+    = @ g, msg ->
+        let rs = global_str g msg in
+        let g1 = fst rs in
+        let p = rst (rst rs) in
+        let rr = rt_decl g1 Abi:rt_fail ty_void [ty_ptr] in
+        let g2 = fst rr in
+        let g3 = fst (call_direct g2 Bool:False ty_void (quote_name (rst rr)) [p]) in
+        g3 ;
+;
+
+# ---- function construction ----
+
+let param_text : List String -> Int -> List String -> String
+    = @ ? [], _, acc -> list_cat (reverse acc)
+        ? List:Cons (t * rest), i, acc ->
+            param_text rest (add i 1) (List:Cons (concat t (concat " %p" (show i)) * acc)) ;
+;
+
+let block_text : Block -> String
+    = @ ? (lab * txt) -> concat lab (concat ":\n" txt);
+;
+
+let render_fn : Bool -> String -> String -> List String -> List Block -> String
+    = @ fast, name, ret, ptys, blocks ->
+        let params = param_text ptys 0 [] in
+        let body = Str:join "" (map block_text (reverse blocks)) in
+        let cc = cond fast "fastcc " "" in
+        join_nl ["define ", cc, ret, " ", quote_name name, "(", params, ") {\n", body, "}\n"] ;
+;
+
+let start_fn_cc : Gen -> Bool -> String -> String -> List String -> Gen
+    = @ g, fast, name, ret, ptys ->
+        let g1 = with_g_cur (Maybe:Val (Cur:Cur (name * fast * ret * ptys * [] * "entry"))) g in
+        let r = new_block g1 "entry" in
+        position_at_end (rst r) (fst r) ;
+;
+
+let start_fn : Gen -> String -> String -> List String -> Gen
+    = @ g, name, ret, ptys -> start_fn_cc g Bool:False name ret ptys ;
+;
+
+let start_fn_fast : Gen -> String -> String -> List String -> Gen
+    = @ g, name, ret, ptys -> start_fn_cc g Bool:True name ret ptys ;
+;
+
+let finish_fn : Gen -> Gen
+    = @ g ->
+        let c = g_cur g in
+        ((let m : Cur -> Gen =
+            @ ? Cur:Cur (n * f * r * ps * bs * _) ->
+                let txt = render_fn f n r ps bs in
+                with_g_defs (List:Cons (txt * g_defs g)) (with_g_cur Maybe:Nil g) ; in m)
+            (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) c)) ;
+;
+
+# ---- data and type helpers ----
+
+let data_at : Gen -> Int -> Mir:DataDef
+    = @ g, i ->
+        let ds = Mir:mprogram_datas (g_prog g) in
+        maybe_val (Mir:DataDef:DataDef ("" * [])) (list_at ds i) ;
+;
+
+let tag_ty : Int -> String
+    = @ n -> cond (lse n 256) ty_i8 ty_i32 ;
+;
+
+let lty : Gen -> Mir:MTy -> String
+    = @ ? g, Mir:MTy:MUnit -> "{}"
+        ? _, Mir:MTy:MInt -> ty_i32
+        ? _, Mir:MTy:MChar -> ty_i32
+        ? _, Mir:MTy:MFloat -> ty_f64
+        ? _, Mir:MTy:MFn _ -> ty_ptr
+        ? _, Mir:MTy:MToken -> ty_ptr
+        ? _, Mir:MTy:MSusp _ -> ty_ptr
+        ? _, Mir:MTy:MProd _ -> "{ ptr, ptr }"
+        ? g, Mir:MTy:MData id ->
+            let d = data_at g id in
+            cond (Mir:data_is_enum d)
+                (tag_ty (len (Mir:data_ctors d)))
+                ty_ptr ;
+;
+
+let wide : Gen -> Int -> Bool
+    = @ g, did -> Mir:data_is_wide (data_at g did) ;
+;
+
+let base_of : Gen -> Int -> Int
+    = @ g, did -> cond (wide g did) 2 1 ;
+;
+
+let ctor_payload_of : Gen -> Int -> Int -> Mir:MTy
+    = @ g, did, ci ->
+        let d = data_at g did in
+        ((let m : Mir:CtorDef -> Mir:MTy =
+            @ ? Mir:CtorDef:CtorDef (_ * Maybe:Nil * _) -> Mir:MTy:MUnit
+              ? Mir:CtorDef:CtorDef (_ * Maybe:Val p * _) -> p ; in m)
+            (maybe_val (Mir:CtorDef:CtorDef ("" * Maybe:Nil * []))
+                (list_at (Mir:data_ctors d) ci))) ;
+;
+
+let stored_leaf_ty : Gen -> Mir:MTy -> String
+    = @ ? _, Mir:MTy:MSusp _ -> ty_ptr
+        ? g, t -> lty g t ;
+;
+
+let obj_ty : Gen -> Int -> Int -> String
+    = @ g, did, ci ->
+        let leaves = Mir:facts_stored_leaves (g_facts g) did ci in
+        let hdr = cond (wide g did) [ty_i32, ty_i32] [ty_i32] in
+        struct_ty (append hdr (map (@ l -> stored_leaf_ty g l ;) leaves)) ;
+;
+
+let clo_ty : Gen -> List Mir:MTy -> String
+    = @ g, caps ->
+        let ts = map (@ t -> lty g t ;) caps in
+        struct_ty (append [ty_i32, ty_i32, ty_ptr, ty_ptr] ts) ;
+;
+
+let res_ty : Gen -> Mir:MTy -> String
+    = @ g, ret -> clo_ty g [ret] ;
+;
+
+let ceil_div : Int -> Int -> Int
+    = @ a, b -> div (add a (sub b 1)) b ;
+;
+
+let align_up : Int -> Int -> Int
+    = @ off, a -> mul (ceil_div off a) a ;
+;
+
+let cap_bytes : Gen -> List Mir:MTy -> Int -> Int
+    = @ ? _, [], off -> off
+        ? g, List:Cons (c * rest), off ->
+            let sa = Mir:facts_val_size_align (g_facts g) c in
+            let off2 = add (align_up off (rst sa)) (fst sa) in
+            cap_bytes g rest off2 ;
+;
+
+let thunk_alloc_ty : Gen -> List Mir:MTy -> Mir:MTy -> String
+    = @ g, caps, ret ->
+        let off = cap_bytes g caps 0 in
+        let bytes = max off (fst (Mir:facts_val_size_align (g_facts g) ret)) in
+        let words = max (ceil_div bytes 8) 1 in
+        let arr = concat "[" (concat (show words) " x i64]") in
+        struct_ty [ty_i32, ty_i32, ty_ptr, ty_ptr, arr] ;
+;
+
+let mty_eq : Mir:MTy -> Mir:MTy -> Bool
+    = @ ? Mir:MTy:MUnit, Mir:MTy:MUnit -> Bool:True
+        ? Mir:MTy:MInt, Mir:MTy:MInt -> Bool:True
+        ? Mir:MTy:MFloat, Mir:MTy:MFloat -> Bool:True
+        ? Mir:MTy:MChar, Mir:MTy:MChar -> Bool:True
+        ? Mir:MTy:MToken, Mir:MTy:MToken -> Bool:True
+        ? Mir:MTy:MFn (a1 * b1), Mir:MTy:MFn (a2 * b2) ->
+            and (mty_eq a1 a2) (mty_eq b1 b2)
+        ? Mir:MTy:MProd (a1 * b1), Mir:MTy:MProd (a2 * b2) ->
+            and (mty_eq a1 a2) (mty_eq b1 b2)
+        ? Mir:MTy:MData i, Mir:MTy:MData j -> eq i j
+        ? Mir:MTy:MSusp a, Mir:MTy:MSusp b -> mty_eq a b
+        ? _, _ -> Bool:False ;
+;
+
+let list_mty_eq : List Mir:MTy -> List Mir:MTy -> Bool
+    = @ ? [], [] -> Bool:True
+        ? [], _ -> Bool:False
+        ? _, [] -> Bool:False
+        ? List:Cons (a * as), List:Cons (b * bs) ->
+            cond (mty_eq a b) (list_mty_eq as bs) Bool:False ;
+;
+
+let func_name : Gen -> String -> Maybe String
+    = @ g, n -> look n (g_fns g) ;
+;
+
+let sig_of : Gen -> String -> Maybe SigVal
+    = @ g, n -> HashMap:get n (g_sigs g) ;
+;
+
+let add_fn_name : String -> String -> Gen -> Gen
+    = @ n, sym, g -> with_g_fns (List:Cons ((n * sym) * g_fns g)) g ;
+;
+
+let is_packed : Gen -> Int -> Int -> Int -> Bool
+    = @ g, did, ci, i -> Mir:facts_is_packed (g_facts g) did ci i ;
+;
+
+let bool_result_tags : Gen -> (Int * Int)
+    = @ g ->
+        ((let m : Mir:BoolInfo -> (Int * Int) =
+            @ ? Mir:BoolInfo:BoolInfo (_ * f * t) -> (f * t) ; in m)
+            (maybe_val (Mir:BoolInfo:BoolInfo (0 * 0 * 0)) (Mir:mprogram_bool_ty (g_prog g)))) ;
+;
+
+let needs_rc_of : Gen -> Mir:MTy -> Bool
+    = @ g, t -> Mir:needs_rc (g_facts g) t ;
+;
+
+let susp_kind_of : Gen -> Mir:MTy -> Mir:SuspKind
+    = @ g, t -> Mir:susp_kind (g_facts g) t ;
+;
+
+let data_id_of : Mir:MTy -> Int
+    = @ ? Mir:MTy:MData id -> id
+        ? _ -> 0 ;
+;
+
+let leaves_of : Mir:MTy -> List Mir:MTy
+    = @ t -> Mir:facts_leaves t ;
+;
+
+# ---- runtime calls and low-level builders ----
+
+let st_uneval : Int = -3;
+let st_blackhole : Int = -2;
+let st_done : Int = -1;
+
+let call_rt : Gen -> String -> String -> List String -> List Val -> (Gen * Maybe Val)
+    = @ g, name, ret, ptys, args ->
+        let rd = rt_decl g name ret ptys in
+        call_direct (fst rd) Bool:False ret (quote_name (rst rd)) args ;
+;
+
+let rt1 : Gen -> String -> String -> List String -> List Val -> (Gen * Val)
+    = @ g, name, ret, ptys, args ->
+        let r = call_rt g name ret ptys args in
+        (fst r * maybe_val (zero_val ret) (rst r)) ;
+;
+
+let alloc_size : Gen -> Int -> (Gen * Val)
+    = @ g, bytes -> rt1 g Abi:rt_alloc ty_ptr [ty_i64] [i64c bytes] ;
+;
+
+let free_ptr : Gen -> Val -> Gen
+    = @ g, p -> fst (call_rt g Abi:rt_free ty_void [ty_ptr] [p]) ;
+;
+
+let zext_or_cast : Gen -> Val -> String -> (Gen * Val)
+    = @ g, v, ty ->
+        cond (eq (vty v) ty)
+            (g * v)
+            (cast g (cond (eq ty ty_i64) "zext" (cond (eq ty ty_i32) "zext" "trunc")) v ty) ;
+;
+
+let trunc_or_cast : Gen -> Val -> String -> (Gen * Val)
+    = @ g, v, ty ->
+        cond (eq (vty v) ty) (g * v) (cast g "trunc" v ty) ;
+;
+
+let p2i : Gen -> Val -> (Gen * Val)
+    = @ g, p -> cast g "ptrtoint" p ty_i64 ;
+;
+let i2p : Gen -> Val -> (Gen * Val)
+    = @ g, i -> cast g "inttoptr" i ty_ptr ;
+;
+
+let is_imm : Gen -> Val -> (Gen * Val)
+    = @ g, p ->
+        let r1 = p2i g p in
+        let r2 = bin (fst r1) "and" ty_i64 (rst r1) (i64c 1) in
+        let r3 = icmp (fst r2) "ne" ty_i64 (rst r2) (i64c 0) in
+        (fst r3 * rst r3) ;
+;
+
+let untag : Gen -> Int -> Val -> (Gen * Val)
+    = @ g, did, p ->
+        cond (wide g did)
+            (g * p)
+            (let r1 = p2i g p in
+             let r2 = bin (fst r1) "and" ty_i64 (rst r1) (i64c (sub 0 16)) in
+             i2p (fst r2) (rst r2)) ;
+;
+
+let load_state : Gen -> Val -> (Gen * Val)
+    = @ g, obj ->
+        let r = gep_struct g (clo_ty g []) obj 1 in
+        load_v (fst r) ty_i32 (rst r) ;
+;
+
+let store_state : Gen -> Val -> Int -> Gen
+    = @ g, obj, st ->
+        let r = gep_struct g (clo_ty g []) obj 1 in
+        store_v (fst r) (i32c st) (rst r) ;
+;
+
+let state_is_thunk : Gen -> Val -> (Gen * Val)
+    = @ g, st -> icmp g "uge" ty_i32 st (i32c st_uneval) ;
+;
+
+let is_thunk_direct : Gen -> Mir:MTy -> Val -> (Gen * Val)
+    = @ ? g, Mir:MTy:MData d, p ->
+            cond (wide g d)
+                (let bi = new_block g "isth.imm" in
+                 let g1 = fst bi in
+                 let bb_i = rst bi in
+                 let bh = new_block g1 "isth.heap" in
+                 let g2 = fst bh in
+                 let bb_h = rst bh in
+                 let bj = new_block g2 "isth.join" in
+                 let g3 = fst bj in
+                 let bb_j = rst bj in
+                 let gi = is_imm g3 p in
+                 let g4 = cbr (fst gi) (rst gi) bb_i bb_h in
+                 let g5 = position_at_end bb_i g4 in
+                 let g6 = br bb_j g5 in
+                 let g7 = position_at_end bb_h g6 in
+                 let r = load_state g7 p in
+                 let st = state_is_thunk (fst r) (rst r) in
+                 let g8 = fst st in
+                 let bb_hend = cur_label (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) (g_cur g8)) in
+                 let g9 = br bb_j g8 in
+                 let g10 = position_at_end bb_j g9 in
+                 let ph = phi_v g10 ty_i1 [(i1c Bool:False * bb_i), (rst st * bb_hend)] in
+                 (fst ph * rst ph))
+                (let r1 = p2i g p in
+                 let sh = bin (fst r1) "lshr" ty_i64 (rst r1) (i64c 1) in
+                 let m = bin (fst sh) "and" ty_i64 (rst sh) (i64c 7) in
+                 icmp (fst m) "eq" ty_i64 (rst m) (i64c 0)) 
+        ? g, _, p ->
+            let r = load_state g p in
+            state_is_thunk (fst r) (rst r) ;
+;
+
+let get_tag : Gen -> Int -> Val -> (Gen * Val)
+    = @ g, did, v ->
+        let d = data_at g did in
+        cond (Mir:data_is_enum d)
+            (zext_or_cast g v ty_i32)
+            (let p = v in
+             cond (not (wide g did))
+                (let r1 = p2i g p in
+                 let sh = bin (fst r1) "lshr" ty_i64 (rst r1) (i64c 1) in
+                 let m = bin (fst sh) "and" ty_i64 (rst sh) (i64c 7) in
+                 let t = cast (fst m) "trunc" (rst m) ty_i32 in
+                 let s = bin (fst t) "sub" ty_i32 (rst t) (i32c 1) in
+                 (fst s * rst s))
+                (let bi = new_block g "tag.imm" in
+                 let g1 = fst bi in
+                 let bb_i = rst bi in
+                 let bh = new_block g1 "tag.heap" in
+                 let g2 = fst bh in
+                 let bb_h = rst bh in
+                 let bj = new_block g2 "tag.join" in
+                 let g3 = fst bj in
+                 let bb_j = rst bj in
+                 let gi = is_imm g3 p in
+                 let g4 = cbr (fst gi) (rst gi) bb_i bb_h in
+                 let g5 = position_at_end bb_i g4 in
+                 let r1 = p2i g5 p in
+                 let sh = bin (fst r1) "lshr" ty_i64 (rst r1) (i64c 1) in
+                 let tr = cast (fst sh) "trunc" (rst sh) ty_i32 in
+                 let t1 = bin (fst tr) "sub" ty_i32 (rst tr) (i32c 1) in
+                 let g6 = br bb_j (fst t1) in
+                 let g7 = position_at_end bb_h g6 in
+                 let t2 = load_state g7 p in
+                 let g8 = br bb_j (fst t2) in
+                 let g9 = position_at_end bb_j g8 in
+                 let ph = phi_v g9 ty_i32 [(rst t1 * bb_i), (rst t2 * bb_h)] in
+                 (fst ph * rst ph))) ;
+;
+
+let inc_rc : Gen -> Val -> Gen
+    = @ g, obj ->
+        let rc = load_v g ty_i32 obj in
+        let r1 = bin (fst rc) "add" ty_i32 (rst rc) (i32c 1) in
+        store_v (fst r1) (rst r1) obj ;
+;
+
+let release_or_return : Gen -> Val -> Gen
+    = @ g, obj ->
+        let rc = load_v g ty_i32 obj in
+        let last = new_block (fst rc) "last" in
+        let g1 = fst last in
+        let bb_last = rst last in
+        let dec = new_block g1 "dec" in
+        let g2 = fst dec in
+        let bb_dec = rst dec in
+        let c = icmp g2 "eq" ty_i32 (rst rc) (i32c 1) in
+        let g3 = cbr (fst c) (rst c) bb_last bb_dec in
+        let g4 = position_at_end bb_dec g3 in
+        let rc1 = bin g4 "sub" ty_i32 (rst rc) (i32c 1) in
+        let g5 = store_v (fst rc1) (rst rc1) obj in
+        let g6 = ret_void g5 in
+        position_at_end bb_last g6 ;
+;
+
+let release_obj : Gen -> Val -> Gen
+    = @ g, obj ->
+        let rc = load_v g ty_i32 obj in
+        let last = new_block (fst rc) "rel.last" in
+        let g1 = fst last in
+        let bb_last = rst last in
+        let dec = new_block g1 "rel.dec" in
+        let g2 = fst dec in
+        let bb_dec = rst dec in
+        let join = new_block g2 "rel.join" in
+        let g3 = fst join in
+        let bb_join = rst join in
+        let c = icmp g3 "eq" ty_i32 (rst rc) (i32c 1) in
+        let g4 = cbr (fst c) (rst c) bb_last bb_dec in
+        let g5 = position_at_end bb_dec g4 in
+        let rc1 = bin g5 "sub" ty_i32 (rst rc) (i32c 1) in
+        let g6 = store_v (fst rc1) (rst rc1) obj in
+        let g7 = br bb_join g6 in
+        let g8 = position_at_end bb_last g7 in
+        let fp = gep_struct g8 (clo_ty g8 []) obj 3 in
+        let dfn = load_v (fst fp) ty_ptr (rst fp) in
+        let g9 = fst (call_indirect (fst dfn) Bool:False ty_void (rst dfn) [obj]) in
+        let g10 = br bb_join g9 in
+        position_at_end bb_join g10 ;
+;
+
+let look_glue : (Bool * Mir:MTy) -> List ((Bool * Mir:MTy) * String) -> Maybe String
+    = @ ? _, [] -> Maybe:Nil
+        ? (b * t), List:Cons (((b2 * t2) * sym) * rest) ->
+            cond (and (eq b b2) (mty_eq t t2)) (Maybe:Val sym) (look_glue (b * t) rest) ;
+;
+
+let look_force : Mir:MTy -> List (Mir:MTy * String) -> Maybe String
+    = @ ? _, [] -> Maybe:Nil
+        ? t, List:Cons ((t2 * sym) * rest) ->
+            cond (mty_eq t t2) (Maybe:Val sym) (look_force t rest) ;
+;
+
+let look_thunk_drop : List Mir:MTy -> Mir:MTy -> List (List Mir:MTy * Mir:MTy * String) -> Maybe String
+    = @ ? _, _, [] -> Maybe:Nil
+        ? caps, ret, List:Cons ((c2 * r2 * sym) * rest) ->
+            cond (and (list_mty_eq caps c2) (mty_eq ret r2))
+                (Maybe:Val sym) (look_thunk_drop caps ret rest) ;
+;
+
+let look_pap : String -> Int -> List (String * Int * String * String) -> Maybe (String * String)
+    = @ ? _, _, [] -> Maybe:Nil
+        ? f, k, List:Cons ((f2 * k2 * code * drop) * rest) ->
+            cond (and (eq f f2) (eq k k2)) (Maybe:Val (code * drop)) (look_pap f k rest) ;
+;
+
+let glue_fn : Gen -> Bool -> Mir:MTy -> (Gen * String)
+    = @ g, drop, t ->
+        let key = (drop * t) in
+        ((let m : Maybe String -> (Gen * String) =
+            @ ? Maybe:Val sym -> (g * sym)
+              ? Maybe:Nil ->
+                let n = fresh_int g in
+                let g1 = fst n in
+                let sym = concat (cond drop "drop$" "dup$") (show (rst n)) in
+                let job = cond drop (CodegenJob:JDrop (sym * t)) (CodegenJob:JDup (sym * t)) in
+                let g2 = with_g_glue (List:Cons ((key * sym) * g_glue g1)) g1 in
+                let g3 = with_g_jobs (List:Cons (job * g_jobs g2)) g2 in
+                (g3 * sym) ; in m) (look_glue key (g_glue g))) ;
+;
+
+let eq_susp_kind : Mir:SuspKind -> Mir:SuspKind -> Bool
+    = @ ? Mir:SuspKind:SuspImm, Mir:SuspKind:SuspImm -> Bool:True
+        ? Mir:SuspKind:SuspDirect, Mir:SuspKind:SuspDirect -> Bool:True
+        ? Mir:SuspKind:SuspBoxed, Mir:SuspKind:SuspBoxed -> Bool:True
+        ? _, _ -> Bool:False ;
+;
+
+let dup : Gen -> Val -> Mir:MTy -> Gen
+    = @ g, v, t ->
+        cond (not (needs_rc_of g t))
+            g
+            ((let m : Mir:MTy -> Gen =
+                @ ? t2 ->
+                    let r = glue_fn g Bool:False t2 in
+                    let g1 = fst r in
+                    let sym = rst r in
+                    fst (call_direct g1 Bool:False ty_void (quote_name sym) [v]) ; in m)
+                (cond (Mir:mt_is_susp t)
+                    (cond (eq_susp_kind (susp_kind_of g (Mir:mt_inner t)) Mir:SuspKind:SuspDirect)
+                        (Mir:mt_inner t) t)
+                    t)) ;
+;
+
+let drop_v : Gen -> Val -> Mir:MTy -> Gen
+    = @ g, v, t ->
+        cond (not (needs_rc_of g t))
+            g
+            (let r = glue_fn g Bool:True t in
+             let g1 = fst r in
+             let sym = rst r in
+             fst (call_direct g1 Bool:False ty_void (quote_name sym) [v])) ;
+;
+
+let force_fn : Gen -> Mir:MTy -> (Gen * String)
+    = @ g, inner ->
+        ((let m : Maybe String -> (Gen * String) =
+            @ ? Maybe:Val sym -> (g * sym)
+              ? Maybe:Nil ->
+                let n = fresh_int g in
+                let g1 = fst n in
+                let sym = concat "force$" (show (rst n)) in
+                let g2 = with_g_forces (List:Cons ((inner * sym) * g_forces g1)) g1 in
+                let g3 = with_g_jobs (List:Cons (CodegenJob:JForce (sym * inner) * g_jobs g2)) g2 in
+                (g3 * sym) ; in m) (look_force inner (g_forces g))) ;
+;
+
+let fields_fn : Gen -> Int -> (Gen * String)
+    = @ g, did ->
+        ((let m : Maybe String -> (Gen * String) =
+            @ ? Maybe:Val sym -> (g * sym)
+              ? Maybe:Nil ->
+                let n = fresh_int g in
+                let g1 = fst n in
+                let sym = concat "fields$" (show (rst n)) in
+                let g2 = with_g_fields_glue (HashMap:insert did sym (g_fields_glue g1)) g1 in
+                let g3 = with_g_jobs (List:Cons (CodegenJob:JFields (sym * did) * g_jobs g2)) g2 in
+                (g3 * sym) ; in m) (HashMap:get did (g_fields_glue g))) ;
+;
+
+let thunk_drop_fn : Gen -> List Mir:MTy -> Mir:MTy -> (Gen * String)
+    = @ g, caps, ret ->
+        ((let m : Maybe String -> (Gen * String) =
+            @ ? Maybe:Val sym -> (g * sym)
+              ? Maybe:Nil ->
+                let n = fresh_int g in
+                let g1 = fst n in
+                let sym = concat "thunkdrop$" (show (rst n)) in
+                let g2 = with_g_thunk_drops (List:Cons ((caps * ret * sym) * g_thunk_drops g1)) g1 in
+                let g3 = with_g_jobs (List:Cons (CodegenJob:JThunkDrop (sym * caps * ret) * g_jobs g2)) g2 in
+                (g3 * sym) ; in m) (look_thunk_drop caps ret (g_thunk_drops g))) ;
+;
+
+let new_clo_drop : Gen -> List Mir:MTy -> (Gen * String)
+    = @ g, caps ->
+        let n = fresh_int g in
+        let g1 = fst n in
+        let sym = concat "clodrop$" (show (rst n)) in
+        let g2 = with_g_jobs (List:Cons (CodegenJob:JCloDrop (sym * caps) * g_jobs g1)) g1 in
+        (g2 * sym) ;
+;
+
+let take_list : [a : Type] -> List a -> Int -> List a
+    = @ ? [], _ -> []
+        ? _, 0 -> []
+        ? List:Cons (x * rest), n -> List:Cons (x * take_list rest (sub n 1)) ;
+;
+
+let drop_n : [a : Type] -> List a -> Int -> List a
+    = @ ? [], _ -> []
+        ? xs, 0 -> xs
+        ? List:Cons (_ * rest), n -> drop_n rest (sub n 1) ;
+;
+
+let susp_cap_tys : List Mir:MTy -> List Mir:MTy
+    = @ ts -> map (@ t -> Mir:MTy:MSusp (Mir:mt_inner t) ;) ts ;
+;
+
+let pap_fns : Gen -> String -> Int -> (Gen * (String * String))
+    = @ g, func, k ->
+        ((let m : Maybe (String * String) -> (Gen * (String * String)) =
+            @ ? Maybe:Val x -> (g * x)
+              ? Maybe:Nil ->
+                let sg = maybe_val (SigVal:SigVal ([] * [] * Mir:MTy:MUnit)) (sig_of g func) in
+                let ptys = sig_ptys sg in
+                let n = fresh_int g in
+                let g1 = fst n in
+                let res = cond (eq (add k 1) (len ptys)) (sig_ret sg) (Mir:MTy:MFn (Mir:MTy:MUnit * Mir:MTy:MUnit)) in
+                let code = concat "pap$" (concat (show (rst n)) (concat "$" (show k))) in
+                let dr = new_clo_drop g1 (susp_cap_tys (take_list ptys k)) in
+                let g2 = fst dr in
+                let drop = rst dr in
+                let g3 = with_g_paps (List:Cons ((func * k * code * drop) * g_paps g2)) g2 in
+                let g4 = with_g_jobs (List:Cons (CodegenJob:JPap (code * func * k) * g_jobs g3)) g3 in
+                (g4 * (code * drop)) ; in m) (look_pap func k (g_paps g))) ;
+;
+
+
+# ---- sizes, values and constructors ----
+
+let fields_size_align : Gen -> List Mir:MTy -> Int -> Int -> (Int * Int)
+    = @ ? _, [], off, al -> (align_up off al * al)
+        ? g, List:Cons (c * rest), off, al ->
+            let sa = Mir:facts_val_size_align (g_facts g) c in
+            let off2 = add (align_up off (rst sa)) (fst sa) in
+            let al2 = max al (rst sa) in
+            fields_size_align g rest off2 al2 ;
+;
+
+let clo_size : Gen -> List Mir:MTy -> Int
+    = @ g, caps -> fst (fields_size_align g caps 24 8) ;
+;
+
+let thunk_words : Gen -> List Mir:MTy -> Mir:MTy -> Int
+    = @ g, caps, ret ->
+        let off = cap_bytes g caps 0 in
+        let bytes = max off (fst (Mir:facts_val_size_align (g_facts g) ret)) in
+        max (ceil_div bytes 8) 1 ;
+;
+
+let thunk_size : Gen -> List Mir:MTy -> Mir:MTy -> Int
+    = @ g, caps, ret -> add 24 (mul 8 (thunk_words g caps ret)) ;
+;
+
+let obj_size : Gen -> Int -> Int -> Int
+    = @ g, did, ci -> Mir:facts_obj_size (g_facts g) did ci ;
+;
+
+let alloc_obj : Gen -> Int -> Int -> (Gen * Val)
+    = @ g, did, ci -> alloc_size g (obj_size g did ci) ;
+;
+
+let extract_at : Gen -> String -> Val -> Int -> (Gen * Val)
+    = @ g, ty, v, i ->
+        emit_tmp_val g ty (join_nl ["extractvalue ", vty v, " ", vop v, ", ", show i]) ;
+;
+
+let insert_at : Gen -> Val -> Val -> Int -> (Gen * Val)
+    = @ g, agg, v, i ->
+        emit_tmp_val g (vty agg) (join_nl ["insertvalue ", vty agg, " ", vop agg, ", ",
+            vty v, " ", vop v, ", ", show i]) ;
+;
+
+let is_unit_ty : Mir:MTy -> Bool
+    = @ ? Mir:MTy:MUnit -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let imm_encode : Gen -> Val -> Mir:MTy -> (Gen * Val)
+    = @ g, v, t ->
+        cond (is_unit_ty t)
+            (let r = i2p g (i64c 1) in (fst r * rst r))
+            (let z = zext_or_cast g v ty_i64 in
+             let sh = bin (fst z) "shl" ty_i64 (rst z) (i64c 32) in
+             let o = bin (fst sh) "or" ty_i64 (rst sh) (i64c 1) in
+             i2p (fst o) (rst o)) ;
+;
+
+let imm_decode : Gen -> Val -> Mir:MTy -> (Gen * Val)
+    = @ g, w, t ->
+        cond (is_unit_ty t)
+            (g * unit_val)
+            (let r1 = p2i g w in
+             let sh = bin (fst r1) "lshr" ty_i64 (rst r1) (i64c 32) in
+             trunc_or_cast (fst sh) (rst sh) (lty g t)) ;
+;
+
+let packed_ty : Gen -> Int -> Int -> Int -> Maybe Mir:MTy
+    = @ g, did, ci, i ->
+        cond (is_packed g did ci i)
+            (list_at (Mir:facts_stored_leaves (g_facts g) did ci) i)
+            Maybe:Nil ;
+;
+
+let store_leaf : Gen -> String -> Val -> Int -> Maybe Mir:MTy -> Val -> Gen
+    = @ g, oty, obj, idx, packed, w ->
+        let r = gep_struct g oty obj idx in
+        let g1 = fst r in
+        let rv = ((let m : Maybe Mir:MTy -> (Gen * Val) =
+            @ ? Maybe:Nil -> (g1 * w)
+              ? Maybe:Val t -> imm_decode g1 w t ; in m) packed) in
+        store_v (fst rv) (rst rv) (rst r) ;
+;
+
+let load_leaf : Gen -> String -> Val -> Int -> Maybe Mir:MTy -> (Gen * Val)
+    = @ g, oty, obj, idx, packed ->
+        let gp = gep_struct g oty obj idx in
+        ((let m : Maybe Mir:MTy -> (Gen * Val) =
+            @ ? Maybe:Nil -> load_v (fst gp) ty_ptr (rst gp)
+              ? Maybe:Val t ->
+                let ld = load_v (fst gp) (lty g t) (rst gp) in
+                imm_encode (fst ld) (rst ld) t ; in m) packed) ;
+;
+
+let store_payload : Gen -> Int -> Int -> Val -> Val -> Gen
+    = @ g, did, ci, obj, v ->
+        let oty = obj_ty g did ci in
+        let base = base_of g did in
+        let pty = ctor_payload_of g did ci in
+        ((let m : Mir:MTy -> Gen =
+            @ ? Mir:MTy:MUnit -> g
+              ? Mir:MTy:MProd (a * b) ->
+                let e0 = extract_at g ty_ptr v 0 in
+                let g1 = store_leaf (fst e0) oty obj base (packed_ty g did ci 0) (rst e0) in
+                let e1 = extract_at g1 ty_ptr v 1 in
+                store_leaf (fst e1) oty obj (add base 1) (packed_ty g did ci 1) (rst e1)
+              ? _ -> store_leaf g oty obj base (packed_ty g did ci 0) v ; in m) pty) ;
+;
+
+let load_payload : Gen -> Int -> Int -> Val -> (Gen * Val)
+    = @ g, did, ci, obj ->
+        let oty = obj_ty g did ci in
+        let base = base_of g did in
+        let pty = ctor_payload_of g did ci in
+        ((let m : Mir:MTy -> (Gen * Val) =
+            @ ? Mir:MTy:MUnit -> imm_encode g unit_val Mir:MTy:MUnit
+              ? Mir:MTy:MProd _ ->
+                let a = load_leaf g oty obj base (packed_ty g did ci 0) in
+                let b = load_leaf (fst a) oty obj (add base 1) (packed_ty g did ci 1) in
+                let s0 = mkval (lty g pty) "undef" in
+                let i0 = insert_at (fst b) s0 (rst a) 0 in
+                insert_at (fst i0) (rst i0) (rst b) 1
+              ? _ -> load_leaf g oty obj base (packed_ty g did ci 0) ; in m) pty) ;
+;
+
+let init_ctor : Gen -> Int -> Int -> Val -> Val -> (Gen * Val)
+    = @ g, did, tag, obj, pv ->
+        let oty = obj_ty g did tag in
+        let p0 = gep_struct g oty obj 0 in
+        let g2 = store_v (fst p0) (i32c 1) (rst p0) in
+        let g3 = cond (wide g did)
+            (let p1 = gep_struct g2 oty obj 1 in
+             store_v (fst p1) (i32c tag) (rst p1))
+            g2 in
+        let g4 = store_payload g3 did tag obj pv in
+        cond (wide g did)
+            (g4 * obj)
+            (let r1 = p2i g4 obj in
+             let sh = bin (fst r1) "or" ty_i64 (rst r1) (i64c (shl_int (add tag 1) 1)) in
+             i2p (fst sh) (rst sh)) ;
+;
+
+let build_ctor : Gen -> Int -> String -> Maybe Val -> (Gen * Val)
+    = @ g, did, ctor, payload ->
+        let d = data_at g did in
+        let tag = maybe_val 0 (Mir:data_tag_of d ctor) in
+        cond (Mir:data_is_enum d)
+            (g * mkval (tag_ty (len (Mir:data_ctors d))) (show tag))
+            ((let m : Maybe Val -> (Gen * Val) =
+                @ ? Maybe:Val pv ->
+                    let obj = alloc_obj g did tag in
+                    init_ctor (fst obj) did tag (rst obj) pv
+                  ? Maybe:Nil ->
+                    let r = i2p g (i64c (add (shl_int (add tag 1) 1) 1)) in
+                    (fst r * rst r) ; in m) payload) ;
+;
+
+let shl_int : Int -> Int -> Int
+    = @ a, n -> mul a (pow2 n) ;
+;
+let pow2 : Int -> Int
+    = @ ? 0 -> 1
+        ? n -> mul 2 (pow2 (sub n 1)) ;
+;
+
+let pair_value : Gen -> Mir:MTy -> Val -> Val -> (Gen * Val)
+    = @ g, ty, a, b ->
+        let s0 = mkval (lty g ty) "undef" in
+        let i0 = insert_at g s0 a 0 in
+        insert_at (fst i0) (rst i0) b 1 ;
+;
+
+let wrap : Gen -> Val -> Mir:MTy -> (Gen * Val)
+    = @ g, v, t ->
+        ((let m : Mir:SuspKind -> (Gen * Val) =
+            @ ? Mir:SuspKind:SuspImm -> imm_encode g v t
+              ? Mir:SuspKind:SuspDirect -> (g * v)
+              ? Mir:SuspKind:SuspBoxed ->
+                let dr = thunk_drop_fn g [] t in
+                let drop_sym = rst dr in
+                let g1 = fst dr in
+                let obj = alloc_size g1 (thunk_size g1 [] t) in
+                let o = rst obj in
+                let g2 = fst obj in
+                let cty = clo_ty g2 [] in
+                let p0 = gep_struct g2 cty o 0 in
+                let g3 = store_v (fst p0) (i32c 1) (rst p0) in
+                let g4 = store_state g3 o st_done in
+                let p2 = gep_struct g4 cty o 2 in
+                let g5 = store_v (fst p2) null_ptr (rst p2) in
+                let p3 = gep_struct g5 cty o 3 in
+                let g6 = store_v (fst p3) (mkval ty_ptr (quote_name drop_sym)) (rst p3) in
+                let p4 = gep_struct g6 (res_ty g6 t) o 4 in
+                let g7 = store_v (fst p4) v (rst p4) in
+                (g7 * o) ; in m) (susp_kind_of g t)) ;
+;
+
+# ---- emitted helper functions ----
+
+let param_val : Gen -> Int -> String -> Val
+    = @ g, i, ty -> mkval ty (join_nl ["%p", show i]) ;
+;
+
+let ptr_to : String -> Val
+    = @ sym -> mkval ty_ptr (quote_name sym) ;
+;
+
+let tail_leaf_match : Int -> Mir:MTy -> Bool
+    = @ did, leaf ->
+        ((let m : Mir:MTy -> Bool =
+            @ ? Mir:MTy:MSusp (Mir:MTy:MData d) -> eq d did
+              ? _ -> Bool:False ; in m) leaf) ;
+;
+
+let tail_leaf_go : Int -> List Mir:MTy -> Int -> Maybe Int -> Maybe Int
+    = @ ? _, [], _, last -> last
+        ? did, List:Cons (l * rest), i, last ->
+            let last2 = cond (tail_leaf_match did l) (Maybe:Val i) last in
+            tail_leaf_go did rest (add i 1) last2 ;
+;
+
+let tail_leaf : Int -> Mir:MTy -> Maybe Int
+    = @ did, payload -> tail_leaf_go did (leaves_of payload) 0 Maybe:Nil ;
+;
+
+let is_nil_list : [a : Type] -> List a -> Bool
+    = @ ? [] -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let mk_ctor_blocks : Gen -> Int -> List Mir:CtorDef -> Int
+    -> List (Int * String) -> List (String * Int * Mir:MTy)
+    -> (Gen * List (Int * String) * List (String * Int * Mir:MTy))
+    = @ ? g, did, [], _, cases, bodies -> (g * reverse cases * reverse bodies)
+        ? g, did, List:Cons (c * rest), i, cases, bodies ->
+            let p = Mir:ctor_payload c in
+            ((let m : Maybe Mir:MTy -> (Gen * List (Int * String) * List (String * Int * Mir:MTy)) =
+                @ ? Maybe:Nil -> mk_ctor_blocks g did rest (add i 1) cases bodies
+                  ? Maybe:Val pt ->
+                    cond (is_nil_list (leaves_of pt))
+                        (mk_ctor_blocks g did rest (add i 1) cases bodies)
+                        (let bb = new_block g "ctor" in
+                         mk_ctor_blocks (fst bb) did rest (add i 1)
+                            (List:Cons ((i * rst bb) * cases))
+                            (List:Cons ((rst bb * i * pt) * bodies))) ; in m) p) ;
+;
+
+let emit_dup : Gen -> String -> Mir:MTy -> Gen
+    = @ ? g, sym, Mir:MTy:MProd (a * b) ->
+            let g0 = start_fn g sym ty_void [lty g (Mir:MTy:MProd (a * b))] in
+            let arg = param_val g0 0 (lty g0 (Mir:MTy:MProd (a * b))) in
+            let e0 = extract_at g0 (lty g0 (Mir:MTy:MProd (a * b))) arg 0 in
+            let g1 = dup (fst e0) (rst e0) (Mir:MTy:MSusp a) in
+            let e1 = extract_at g1 (lty g1 (Mir:MTy:MProd (a * b))) arg 1 in
+            let g2 = dup (fst e1) (rst e1) (Mir:MTy:MSusp b) in
+            finish_fn (ret_void g2)
+        ? g, sym, Mir:MTy:MFn (a * b) ->
+            let g0 = start_fn g sym ty_void [ty_ptr] in
+            let arg = param_val g0 0 ty_ptr in
+            let g1 = inc_rc g0 arg in
+            finish_fn (ret_void g1)
+        ? g, sym, Mir:MTy:MData id ->
+            let g0 = start_fn g sym ty_void [ty_ptr] in
+            let p = param_val g0 0 ty_ptr in
+            let heap = new_block g0 "heap" in
+            let g1 = fst heap in
+            let bb_h = rst heap in
+            let done = new_block g1 "done" in
+            let g2 = fst done in
+            let bb_d = rst done in
+            let im = is_imm g2 p in
+            let g3 = cbr (fst im) (rst im) bb_d bb_h in
+            let g4 = position_at_end bb_h g3 in
+            let obj = untag g4 id p in
+            let g5 = inc_rc (fst obj) (rst obj) in
+            let g6 = br bb_d g5 in
+            let g7 = position_at_end bb_d g6 in
+            finish_fn (ret_void g7)
+        ? g, sym, Mir:MTy:MSusp inner ->
+            let g0 = start_fn g sym ty_void [ty_ptr] in
+            let p = param_val g0 0 ty_ptr in
+            let heap = new_block g0 "heap" in
+            let g1 = fst heap in
+            let bb_h = rst heap in
+            let done = new_block g1 "done" in
+            let g2 = fst done in
+            let bb_d = rst done in
+            let g3 = cond (eq_susp_kind (susp_kind_of g2 inner) Mir:SuspKind:SuspImm)
+                (let im = is_imm g2 p in cbr (fst im) (rst im) bb_d bb_h)
+                (br bb_h g2) in
+            let g4 = position_at_end bb_h g3 in
+            let g5 = inc_rc g4 p in
+            let g6 = br bb_d g5 in
+            let g7 = position_at_end bb_d g6 in
+            finish_fn (ret_void g7)
+        ? g, sym, _ ->
+            let g0 = start_fn g sym ty_void [lty g (Mir:MTy:MUnit)] in
+            finish_fn (ret_void g0) ;
+;
+
+let drop_non_tail : Gen -> Int -> Int -> String -> Val -> Int -> List Mir:MTy -> Int -> Maybe Int -> Gen
+    = @ ? g, _, _, _, _, _, [], _, _ -> g
+        ? g, did, ci, oty, obj, base, List:Cons (l * rest), i, tail ->
+            let skip = cond (eq tail (Maybe:Val i)) Bool:True (is_packed g did ci i) in
+            let g1 = cond skip g
+                (let fp = gep_struct g oty obj (add base i) in
+                 let fv = load_v (fst fp) ty_ptr (rst fp) in
+                 drop_v (fst fv) (rst fv) l) in
+            drop_non_tail g1 did ci oty obj base rest (add i 1) tail ;
+;
+
+let drop_data_body : Gen -> Int -> Val -> Val -> String -> String -> String -> Int -> Mir:MTy -> Gen
+    = @ g, did, obj, cur, lp, freeb, bb, ci, pt ->
+        let g0 = position_at_end bb g in
+        let oty = obj_ty g0 did ci in
+        let leaves = leaves_of pt in
+        let tail = tail_leaf did pt in
+        let base = base_of g0 did in
+        let g1 = drop_non_tail g0 did ci oty obj base leaves 0 tail in
+        ((let m : Maybe Int -> Gen =
+            @ ? Maybe:Val ti ->
+                let fp = gep_struct g1 oty obj (add base ti) in
+                let nv = load_v (fst fp) ty_ptr (rst fp) in
+                let g2 = free_ptr (fst nv) obj in
+                let cont = new_block g2 "tail.cell" in
+                let g3 = fst cont in
+                let bb_cont = rst cont in
+                let other = new_block g3 "tail.other" in
+                let g4 = fst other in
+                let bb_other = rst other in
+                let nonimm = new_block g4 "tail.nonimm" in
+                let g5 = fst nonimm in
+                let bb_nonimm = rst nonimm in
+                let im = is_imm g5 (rst nv) in
+                let g6 = cbr (fst im) (rst im) bb_cont bb_nonimm in
+                let g7 = position_at_end bb_nonimm g6 in
+                let isth = is_thunk_direct g7 (Mir:MTy:MData did) (rst nv) in
+                let g8 = cbr (fst isth) (rst isth) bb_other bb_cont in
+                let g9 = position_at_end bb_other g8 in
+                let g10 = drop_v g9 (rst nv) (Mir:MTy:MSusp (Mir:MTy:MData did)) in
+                let g11 = ret_void g10 in
+                let g12 = position_at_end bb_cont g11 in
+                let g13 = store_v g12 (rst nv) cur in
+                br lp g13
+              ? Maybe:Nil -> br freeb g1 ; in m) tail) ;
+;
+
+let drop_data_bodies : Gen -> Int -> Val -> Val -> String -> String
+    -> List (String * Int * Mir:MTy) -> Gen
+    = @ ? g, _, _, _, _, _, [] -> g
+        ? g, did, obj, cur, lp, freeb, List:Cons ((bb * ci * pt) * rest) ->
+            let g1 = drop_data_body g did obj cur lp freeb bb ci pt in
+            drop_data_bodies g1 did obj cur lp freeb rest ;
+;
+
+let emit_drop_data : Gen -> String -> Int -> Gen
+    = @ g, sym, did ->
+        let g0 = start_fn g sym ty_void [ty_ptr] in
+        let arg = param_val g0 0 ty_ptr in
+        let cur = alloca_v g0 ty_ptr in
+        let g1 = store_v (fst cur) arg (rst cur) in
+        let lp = new_block g1 "loop" in
+        let g2 = fst lp in
+        let bb_lp = rst lp in
+        let g3 = br bb_lp g2 in
+        let g4 = position_at_end bb_lp g3 in
+        let v = load_v g4 ty_ptr (rst cur) in
+        let heap = new_block (fst v) "heap" in
+        let g5 = fst heap in
+        let bb_h = rst heap in
+        let done = new_block g5 "done" in
+        let g6 = fst done in
+        let bb_d = rst done in
+        let im = is_imm g6 (rst v) in
+        let g7 = cbr (fst im) (rst im) bb_d bb_h in
+        let g8 = position_at_end bb_d g7 in
+        let g9 = ret_void g8 in
+        let g10 = position_at_end bb_h g9 in
+        let obj = untag g10 did (rst v) in
+        let g11 = release_or_return (fst obj) (rst obj) in
+        let tag = get_tag g11 did (rst v) in
+        let freeb = new_block (fst tag) "free" in
+        let g12 = fst freeb in
+        let bb_free = rst freeb in
+        let d = data_at g12 did in
+        let cs = mk_ctor_blocks g12 did (Mir:data_ctors d) 0 [] [] in
+        let g13 = fst cs in
+        let cases = fst (rst cs) in
+        let bodies = rst (rst cs) in
+        let g14 = switch_i32 g13 (rst tag) bb_free cases in
+        let g15 = drop_data_bodies g14 did (rst obj) (rst cur) bb_lp bb_free bodies in
+        let g16 = position_at_end bb_free g15 in
+        let g17 = free_ptr g16 (rst obj) in
+        finish_fn (ret_void g17) ;
+;
+
+let emit_drop : Gen -> String -> Mir:MTy -> Gen
+    = @ ? g, sym, Mir:MTy:MProd (a * b) ->
+            let g0 = start_fn g sym ty_void [lty g (Mir:MTy:MProd (a * b))] in
+            let arg = param_val g0 0 (lty g0 (Mir:MTy:MProd (a * b))) in
+            let e0 = extract_at g0 (lty g0 (Mir:MTy:MProd (a * b))) arg 0 in
+            let g1 = drop_v (fst e0) (rst e0) (Mir:MTy:MSusp a) in
+            let e1 = extract_at g1 (lty g1 (Mir:MTy:MProd (a * b))) arg 1 in
+            let g2 = drop_v (fst e1) (rst e1) (Mir:MTy:MSusp b) in
+            finish_fn (ret_void g2)
+        ? g, sym, Mir:MTy:MFn (a * b) ->
+            let g0 = start_fn g sym ty_void [ty_ptr] in
+            let p = param_val g0 0 ty_ptr in
+            let g1 = release_or_return g0 p in
+            let fp = gep_struct g1 (clo_ty g1 []) p 3 in
+            let dfn = load_v (fst fp) ty_ptr (rst fp) in
+            let g2 = fst (call_indirect (fst dfn) Bool:False ty_void (rst dfn) [p]) in
+            finish_fn (ret_void g2)
+        ? g, sym, Mir:MTy:MData id -> emit_drop_data g sym id
+        ? g, sym, Mir:MTy:MSusp inner ->
+            let g0 = start_fn g sym ty_void [ty_ptr] in
+            let p = param_val g0 0 ty_ptr in
+            let thunk = new_block g0 "thunk" in
+            let g1 = fst thunk in
+            let bb_t = rst thunk in
+            let value = new_block g1 "value" in
+            let g2 = fst value in
+            let bb_v = rst value in
+            let done = new_block g2 "done" in
+            let g3 = fst done in
+            let bb_d = rst done in
+            let kind = susp_kind_of g3 inner in
+            let g4 = ((let m : Mir:SuspKind -> Gen =
+                @ ? Mir:SuspKind:SuspImm ->
+                    let im = is_imm g3 p in cbr (fst im) (rst im) bb_d bb_t
+                  ? Mir:SuspKind:SuspBoxed -> br bb_t g3
+                  ? Mir:SuspKind:SuspDirect ->
+                    let nonimm = new_block g3 "nonimm" in
+                    let g3a = fst nonimm in
+                    let bb_n = rst nonimm in
+                    let im = is_imm g3a p in
+                    let g3b = cbr (fst im) (rst im) bb_v bb_n in
+                    let g3c = position_at_end bb_n g3b in
+                    let isth = is_thunk_direct g3c inner p in
+                    cbr (fst isth) (rst isth) bb_t bb_v ; in m) kind) in
+            let g5 = position_at_end bb_v g4 in
+            let g6 = cond (eq_susp_kind (susp_kind_of g5 inner) Mir:SuspKind:SuspDirect)
+                (drop_v g5 p inner) g5 in
+            let g7 = br bb_d g6 in
+            let g8 = position_at_end bb_t g7 in
+            let obj2 = ((let m : Mir:MTy -> (Gen * Val) =
+                @ ? Mir:MTy:MData d -> untag g8 d p
+                  ? _ -> (g8 * p) ; in m) inner) in
+            let g9 = release_obj (fst obj2) (rst obj2) in
+            let g10 = br bb_d g9 in
+            let g11 = position_at_end bb_d g10 in
+            finish_fn (ret_void g11)
+        ? g, sym, _ ->
+            let g0 = start_fn g sym ty_void [lty g (Mir:MTy:MUnit)] in
+            finish_fn (ret_void g0) ;
+;
+
+let drop_all_nonpacked : Gen -> Int -> Int -> String -> Val -> Int -> List Mir:MTy -> Int -> Gen
+    = @ ? g, _, _, _, _, _, [], _ -> g
+        ? g, did, ci, oty, obj, base, List:Cons (l * rest), i ->
+            let g1 = cond (is_packed g did ci i) g
+                (let fp = gep_struct g oty obj (add base i) in
+                 let fv = load_v (fst fp) ty_ptr (rst fp) in
+                 drop_v (fst fv) (rst fv) l) in
+            drop_all_nonpacked g1 did ci oty obj base rest (add i 1) ;
+;
+
+let drop_fields_body : Gen -> Int -> Val -> String -> String -> Int -> Mir:MTy -> Gen
+    = @ g, did, obj, done_bb, bb, ci, pt ->
+        let g0 = position_at_end bb g in
+        let oty = obj_ty g0 did ci in
+        let base = base_of g0 did in
+        let g1 = drop_all_nonpacked g0 did ci oty obj base (leaves_of pt) 0 in
+        br done_bb g1 ;
+;
+
+let drop_fields_bodies : Gen -> Int -> Val -> String -> List (String * Int * Mir:MTy) -> Gen
+    = @ ? g, _, _, _, [] -> g
+        ? g, did, obj, done_bb, List:Cons ((bb * ci * pt) * rest) ->
+            let g1 = drop_fields_body g did obj done_bb bb ci pt in
+            drop_fields_bodies g1 did obj done_bb rest ;
+;
+
+let emit_fields : Gen -> String -> Int -> Gen
+    = @ g, sym, did ->
+        let g0 = start_fn g sym ty_void [ty_ptr] in
+        let v = param_val g0 0 ty_ptr in
+        let obj = untag g0 did v in
+        let tag = get_tag (fst obj) did v in
+        let g1 = fst tag in
+        let done = new_block g1 "done" in
+        let g2 = fst done in
+        let bb_done = rst done in
+        let d = data_at g2 did in
+        let cs = mk_ctor_blocks g2 did (Mir:data_ctors d) 0 [] [] in
+        let g3 = fst cs in
+        let cases = fst (rst cs) in
+        let bodies = rst (rst cs) in
+        let g4 = switch_i32 g3 (rst tag) bb_done cases in
+        let g5 = drop_fields_bodies g4 did (rst obj) bb_done bodies in
+        let g6 = position_at_end bb_done g5 in
+        finish_fn (ret_void g6) ;
+;
+
+let drop_caps : Gen -> String -> Val -> List Mir:MTy -> Int -> Gen
+    = @ ? g, _, _, [], _ -> g
+        ? g, cty, obj, List:Cons (t * rest), i ->
+            let g1 = cond (needs_rc_of g t)
+                (let fp = gep_struct g cty obj (add 4 i) in
+                 let v = load_v (fst fp) (lty g t) (rst fp) in
+                 drop_v (fst v) (rst v) t)
+                g in
+            drop_caps g1 cty obj rest (add i 1) ;
+;
+
+let emit_thunk_drop : Gen -> String -> List Mir:MTy -> Mir:MTy -> Gen
+    = @ g, sym, caps, ret ->
+        let g0 = start_fn g sym ty_void [ty_ptr] in
+        let obj = param_val g0 0 ty_ptr in
+        let st = load_state g0 obj in
+        let uneval = new_block (fst st) "uneval" in
+        let g1 = fst uneval in
+        let bb_u = rst uneval in
+        let done = new_block g1 "done" in
+        let g2 = fst done in
+        let bb_d = rst done in
+        let fin = new_block g2 "free" in
+        let g3 = fst fin in
+        let bb_f = rst fin in
+        let g4 = switch_i32 g3 (rst st) bb_f [(st_uneval * bb_u), (st_done * bb_d)] in
+        let g5 = position_at_end bb_u g4 in
+        let cty = clo_ty g5 caps in
+        let g6 = drop_caps g5 cty obj caps 0 in
+        let g7 = br bb_f g6 in
+        let g8 = position_at_end bb_d g7 in
+        let g9 = cond (needs_rc_of g8 ret)
+            (let fp = gep_struct g8 (res_ty g8 ret) obj 4 in
+             let v = load_v (fst fp) (lty g8 ret) (rst fp) in
+             drop_v (fst v) (rst v) ret)
+            g8 in
+        let g10 = br bb_f g9 in
+        let g11 = position_at_end bb_f g10 in
+        let g12 = free_ptr g11 obj in
+        finish_fn (ret_void g12) ;
+;
+
+let emit_clo_drop : Gen -> String -> List Mir:MTy -> Gen
+    = @ g, sym, caps ->
+        let g0 = start_fn g sym ty_void [ty_ptr] in
+        let clo = param_val g0 0 ty_ptr in
+        let cty = clo_ty g0 caps in
+        let g1 = drop_caps g0 cty clo caps 0 in
+        let g2 = free_ptr g1 clo in
+        finish_fn (ret_void g2) ;
+;
+
+let emit_force : Gen -> String -> Mir:MTy -> Gen
+    = @ g, sym, t ->
+        let g0 = start_fn g sym (lty g t) [ty_ptr] in
+        let p = param_val g0 0 ty_ptr in
+        let thunk = new_block g0 "thunk" in
+        let g1 = fst thunk in
+        let bb_t = rst thunk in
+        let kind = susp_kind_of g1 t in
+        let g2 = ((let m : Mir:SuspKind -> Gen =
+            @ ? Mir:SuspKind:SuspImm ->
+                let imm = new_block g1 "imm" in
+                let g1a = fst imm in
+                let bb_i = rst imm in
+                let im = is_imm g1a p in
+                let g1b = cbr (fst im) (rst im) bb_i bb_t in
+                let g1c = position_at_end bb_i g1b in
+                let v = imm_decode g1c p t in
+                ret_val (fst v) (rst v)
+              ? Mir:SuspKind:SuspDirect ->
+                let value = new_block g1 "value" in
+                let g1a = fst value in
+                let bb_v = rst value in
+                let nonimm = new_block g1a "nonimm" in
+                let g1b = fst nonimm in
+                let bb_n = rst nonimm in
+                let im = is_imm g1b p in
+                let g1c = cbr (fst im) (rst im) bb_v bb_n in
+                let g1d = position_at_end bb_n g1c in
+                let isth = is_thunk_direct g1d t p in
+                let g1e = cbr (fst isth) (rst isth) bb_t bb_v in
+                let g1f = position_at_end bb_v g1e in
+                ret_val g1f p
+              ? Mir:SuspKind:SuspBoxed -> br bb_t g1 ; in m) kind) in
+        let g3 = position_at_end bb_t g2 in
+        let obj = ((let m : Mir:MTy -> (Gen * Val) =
+            @ ? Mir:MTy:MData d -> untag g3 d p
+              ? _ -> (g3 * p) ; in m) t) in
+        let g4 = fst obj in
+        let o = rst obj in
+        let st = load_state g4 o in
+        let done_bb = new_block (fst st) "done" in
+        let g5 = fst done_bb in
+        let bb_done = rst done_bb in
+        let eval_bb = new_block g5 "eval" in
+        let g6 = fst eval_bb in
+        let bb_eval = rst eval_bb in
+        let loop_bb = new_block g6 "blackhole" in
+        let g7 = fst loop_bb in
+        let bb_loop = rst loop_bb in
+        let g8 = switch_i32 g7 (rst st) bb_eval [(st_done * bb_done), (st_blackhole * bb_loop)] in
+        let rty = res_ty g8 t in
+        let g9 = position_at_end bb_loop g8 in
+        let g9 = fail_with g9 Abi:msg_blackhole in
+        let g9 = unreachable g9 in
+        let g10 = position_at_end bb_done g9 in
+        let fp = gep_struct g10 rty o 4 in
+        let v = load_v (fst fp) (lty g10 t) (rst fp) in
+        let g11 = dup (fst v) (rst v) t in
+        let g12 = release_obj g11 o in
+        let g13 = ret_val g12 (rst v) in
+        let g14 = position_at_end bb_eval g13 in
+        let g15 = store_state g14 o st_blackhole in
+        let cp = gep_struct g15 (clo_ty g15 []) o 2 in
+        let code = load_v (fst cp) ty_ptr (rst cp) in
+        let cs = call_indirect (fst code) Bool:True (lty g15 t) (rst code) [o] in
+        let g16 = fst cs in
+        let res = maybe_val unit_val (rst cs) in
+        let g17 = dup g16 res t in
+        let rp = gep_struct g17 rty o 4 in
+        let g18 = store_v (fst rp) res (rst rp) in
+        let g19 = store_state g18 o st_done in
+        let g20 = release_obj g19 o in
+        finish_fn (ret_val g20 res) ;
+;
+
+let load_caps : Gen -> Val -> String -> List Mir:MTy -> Int -> List Val -> (Gen * List Val)
+    = @ ? g, _, _, [], _, acc -> (g * reverse acc)
+        ? g, clo, cty, List:Cons (t * rest), i, acc ->
+            let fp = gep_struct g cty clo (add 4 i) in
+            let v = load_v (fst fp) (lty g t) (rst fp) in
+            load_caps (fst v) clo cty rest (add i 1) (List:Cons (rst v * acc)) ;
+;
+
+let dup_caps : Gen -> List Val -> List Mir:MTy -> Gen
+    = @ ? g, [], _ -> g
+        ? g, _, [] -> g
+        ? g, List:Cons (v * vs), List:Cons (t * ts) ->
+            let g1 = dup g v t in
+            dup_caps g1 vs ts ;
+;
+
+let closure_prologue : Gen -> Val -> List Mir:MTy -> (Gen * List Val)
+    = @ g, clo, caps ->
+        let cty = clo_ty g caps in
+        let vals = load_caps g clo cty caps 0 [] in
+        let g1 = fst vals in
+        let vs = rst vals in
+        let rc = load_v g1 ty_i32 clo in
+        let uniq = icmp (fst rc) "eq" ty_i32 (rst rc) (i32c 1) in
+        let bu = new_block (fst uniq) "clo.unique" in
+        let g2 = fst bu in
+        let bb_u = rst bu in
+        let bs = new_block g2 "clo.shared" in
+        let g3 = fst bs in
+        let bb_s = rst bs in
+        let bj = new_block g3 "clo.go" in
+        let g4 = fst bj in
+        let bb_j = rst bj in
+        let g5 = cbr (fst uniq) (rst uniq) bb_u bb_s in
+        let g6 = position_at_end bb_u g5 in
+        let g7 = free_ptr g6 clo in
+        let g8 = br bb_j g7 in
+        let g9 = position_at_end bb_s g8 in
+        let g10 = dup_caps g9 vs caps in
+        let rc1 = bin g10 "sub" ty_i32 (rst rc) (i32c 1) in
+        let g11 = store_v (fst rc1) (rst rc1) clo in
+        let g12 = br bb_j g11 in
+        let g13 = position_at_end bb_j g12 in
+        (g13 * vs) ;
+;
+
+let store_caps : Gen -> String -> Val -> List (Val * Mir:MTy) -> Int -> Gen
+    = @ ? g, _, _, [], _ -> g
+        ? g, cty, p, List:Cons ((v * _) * rest), i ->
+            let fp = gep_struct g cty p (add 4 i) in
+            let g1 = store_v (fst fp) v (rst fp) in
+            store_caps g1 cty p rest (add i 1) ;
+;
+
+let zip_vals_tys : List Val -> List Mir:MTy -> List (Val * Mir:MTy)
+    = @ ? [], _ -> []
+        ? _, [] -> []
+        ? List:Cons (v * vs), List:Cons (t * ts) ->
+            List:Cons ((v * t) * zip_vals_tys vs ts) ;
+;
+
+let new_closure : Gen -> String -> String -> List (Val * Mir:MTy) -> (Gen * Val)
+    = @ g, code, drop, caps ->
+        let tys = map (@ p -> rst p ;) caps in
+        let cty = clo_ty g tys in
+        let p = alloc_size g (clo_size g tys) in
+        let g1 = fst p in
+        let ptr = rst p in
+        let a0 = gep_struct g1 cty ptr 0 in
+        let g2 = store_v (fst a0) (i32c 1) (rst a0) in
+        let g3 = store_state g2 ptr 0 in
+        let a2 = gep_struct g3 cty ptr 2 in
+        let g4 = store_v (fst a2) (ptr_to code) (rst a2) in
+        let a3 = gep_struct g4 cty ptr 3 in
+        let g5 = store_v (fst a3) (ptr_to drop) (rst a3) in
+        let g6 = store_caps g5 cty ptr caps 0 in
+        (g6 * ptr) ;
+;
+
+let make_pap : Gen -> String -> List Val -> (Gen * Val)
+    = @ g, func, args ->
+        let sg = maybe_val (SigVal:SigVal ([] * [] * Mir:MTy:MUnit)) (sig_of g func) in
+        let ptys = sig_ptys sg in
+        let k = len args in
+        let pf = pap_fns g func k in
+        let g1 = fst pf in
+        let code = fst (rst pf) in
+        let drop = rst (rst pf) in
+        let tys = susp_cap_tys (take_list ptys k) in
+        let caps = zip_vals_tys args tys in
+        new_closure g1 code drop caps ;
+;
+
+let apply_closure : Gen -> Val -> Val -> Mir:MTy -> (Gen * Val)
+    = @ g, clo, arg, rt ->
+        let fp = gep_struct g (clo_ty g []) clo 2 in
+        let code = load_v (fst fp) ty_ptr (rst fp) in
+        let r = call_indirect (fst code) Bool:True (lty g rt) (rst code) [clo, arg] in
+        (fst r * maybe_val unit_val (rst r)) ;
+;
+
+
+let list_info : Gen -> Mir:ListInfo
+    = @ g -> maybe_val (Mir:ListInfo:ListInfo (0 * 0 * 0)) (Mir:mprogram_list (g_prog g)) ;
+;
+
+let li_data : Mir:ListInfo -> Int
+    = @ ? Mir:ListInfo:ListInfo (d * _ * _) -> d ;
+;
+let li_nil : Mir:ListInfo -> Int
+    = @ ? Mir:ListInfo:ListInfo (_ * n * _) -> n ;
+;
+let li_cons : Mir:ListInfo -> Int
+    = @ ? Mir:ListInfo:ListInfo (_ * _ * c) -> c ;
+;
+
+let ctor_name_at : Gen -> Int -> Int -> String
+    = @ g, did, i -> Mir:ctor_name (maybe_val (Mir:CtorDef:CtorDef ("" * Maybe:Nil * [])) (list_at (Mir:data_ctors (data_at g did)) i)) ;
+;
+
+let list_helpers : Gen -> (Gen * (String * String))
+    = @ g ->
+        ((let m : Maybe (String * String) -> (Gen * (String * String)) =
+            @ ? Maybe:Val hs -> (g * hs)
+              ? Maybe:Nil ->
+                let li = list_info g in
+                let did = li_data li in
+                let nil_name = ctor_name_at g did (li_nil li) in
+                let cons_name = ctor_name_at g did (li_cons li) in
+                let cons_pty = ctor_payload_of g did (li_cons li) in
+                let saved = g_cur g in
+
+                let g1 = start_fn g Abi:fn_from_buf ty_ptr [ty_ptr, ty_i64] in
+                let buf = param_val g1 0 ty_ptr in
+                let lenv = param_val g1 1 ty_i64 in
+                let acc = alloca_v g1 ty_ptr in
+                let g2 = fst acc in
+                let idx = alloca_v g2 ty_i64 in
+                let g3 = fst idx in
+                let nilv = build_ctor g3 did nil_name Maybe:Nil in
+                let g4 = fst nilv in
+                let g4 = store_v g4 (rst nilv) (rst acc) in
+                let g4 = store_v g4 lenv (rst idx) in
+                let lp = new_block g4 "loop" in
+                let g5 = fst lp in
+                let bb_lp = rst lp in
+                let g5 = br bb_lp g5 in
+                let g6 = position_at_end bb_lp g5 in
+                let iv = load_v g6 ty_i64 (rst idx) in
+                let body = new_block (fst iv) "body" in
+                let g7 = fst body in
+                let bb_body = rst body in
+                let done = new_block g7 "done" in
+                let g8 = fst done in
+                let bb_done = rst done in
+                let zero = icmp g8 "eq" ty_i64 (rst iv) (i64c 0) in
+                let g9 = cbr (fst zero) (rst zero) bb_done bb_body in
+                let g10 = position_at_end bb_body g9 in
+                let i1 = bin g10 "sub" ty_i64 (rst iv) (i64c 1) in
+                let g11 = store_v (fst i1) (rst i1) (rst idx) in
+                let cp = gep_array g11 ty_i32 buf (rst i1) in
+                let ch = load_v (fst cp) ty_i32 (rst cp) in
+                let head = imm_encode (fst ch) (rst ch) (Mir:MTy:MChar) in
+                let tail = load_v (fst head) ty_ptr (rst acc) in
+                let cell = pair_value (fst tail) cons_pty (rst head) (rst tail) in
+                let c = build_ctor (fst cell) did cons_name (Maybe:Val (rst cell)) in
+                let g12 = store_v (fst c) (rst c) (rst acc) in
+                let g13 = br bb_lp g12 in
+                let g14 = position_at_end bb_done g13 in
+                let g15 = free_ptr g14 buf in
+                let rv = load_v g15 ty_ptr (rst acc) in
+                let g16 = finish_fn (ret_val (fst rv) (rst rv)) in
+
+                let g17 = start_fn g16 Abi:fn_to_sb ty_ptr [ty_ptr] in
+                let listp = param_val g17 0 ty_ptr in
+                let sb = rt1 g17 Abi:rt_sb_new ty_ptr [] [] in
+                let g18 = fst sb in
+                let sbv = rst sb in
+                let cur = alloca_v g18 ty_ptr in
+                let g19 = store_v (fst cur) listp (rst cur) in
+                let lp2 = new_block g19 "loop" in
+                let g20 = fst lp2 in
+                let bb_lp2 = rst lp2 in
+                let g20 = br bb_lp2 g20 in
+                let g21 = position_at_end bb_lp2 g20 in
+                let p = load_v g21 ty_ptr (rst cur) in
+                let cellb = new_block (fst p) "cell" in
+                let g22 = fst cellb in
+                let bb_cell = rst cellb in
+                let done2 = new_block g22 "done" in
+                let g23 = fst done2 in
+                let bb_done2 = rst done2 in
+                let im = is_imm g23 (rst p) in
+                let g24 = cbr (fst im) (rst im) bb_done2 bb_cell in
+                let g25 = position_at_end bb_cell g24 in
+                let obj = untag g25 did (rst p) in
+                let payload = load_payload (fst obj) did (li_cons li) (rst obj) in
+                let g26 = fst payload in
+                let ptyv = rst payload in
+                let head = extract_at g26 ty_ptr ptyv 0 in
+                let tail = extract_at (fst head) ty_ptr (rst head) 1 in
+                let g27 = dup (fst tail) (rst head) (Mir:MTy:MSusp (Mir:MTy:MChar)) in
+                let g28 = dup (fst tail) (rst tail) (Mir:MTy:MSusp (Mir:MTy:MData did)) in
+                let fc = force_fn g28 (Mir:MTy:MChar) in
+                let chs = call_direct (fst fc) Bool:True (lty (fst fc) (Mir:MTy:MChar)) (quote_name (rst fc)) [(rst head)] in
+                let g29 = fst chs in
+                let chv = maybe_val unit_val (rst chs) in
+                let g30 = fst (call_rt g29 Abi:rt_sb_push ty_void [ty_ptr, ty_i32] [sbv, chv]) in
+                let fl = force_fn g30 (Mir:MTy:MData did) in
+                let nx = call_direct (fst fl) Bool:True (lty (fst fl) (Mir:MTy:MData did)) (quote_name (rst fl)) [(rst tail)] in
+                let g31 = fst nx in
+                let nextv = maybe_val unit_val (rst nx) in
+                let g32 = drop_v g31 (rst p) (Mir:MTy:MData did) in
+                let g32 = store_v g32 nextv (rst cur) in
+                let g33 = br bb_lp2 g32 in
+                let g34 = position_at_end bb_done2 g33 in
+                let g35 = finish_fn (ret_val g34 sbv) in
+
+                let g36 = start_fn g35 Abi:fn_print_list ty_void [ty_ptr, ty_i32] in
+                let lst = param_val g36 0 ty_ptr in
+                let nl = param_val g36 1 ty_i32 in
+                let sb2 = call_direct g36 Bool:False ty_ptr (quote_name Abi:fn_to_sb) [lst] in
+                let g37 = fst sb2 in
+                let sbv2 = maybe_val unit_val (rst sb2) in
+                let g38 = fst (call_rt g37 Abi:rt_print_sb ty_void [ty_ptr, ty_i32] [sbv2, nl]) in
+                let g39 = finish_fn (ret_void g38) in
+
+                let g40 = with_g_helpers (Maybe:Val (Abi:fn_from_buf * Abi:fn_print_list)) g39 in
+                let g41 = with_g_to_sb (Maybe:Val Abi:fn_to_sb) g40 in
+                let g42 = with_g_cur saved g41 in
+                (g42 * (Abi:fn_from_buf * Abi:fn_print_list)) ; in m) (g_helpers g)) ;
+;
+
+let to_sb_helper : Gen -> (Gen * String)
+    = @ g ->
+        let r = list_helpers g in
+        (fst r * Abi:fn_to_sb) ;
+;
+
+
+# ---- atom and value lowering ----
+
+let CodegenSt : Type = HashMap String (Val * Mir:MTy);
+
+let st_get : CodegenSt -> String -> Maybe (Val * Mir:MTy)
+    = @ st, n -> HashMap:get n st ;
+;
+
+let st_val : CodegenSt -> String -> Val
+    = @ st, n ->
+        ((let m : Maybe (Val * Mir:MTy) -> Val =
+            @ ? Maybe:Val (v * _) -> v
+              ? Maybe:Nil -> unit_val ; in m) (st_get st n)) ;
+;
+
+let st_add : String -> Val -> Mir:MTy -> CodegenSt -> CodegenSt
+    = @ n, v, t, st -> HashMap:insert n (v * t) st ;
+;
+
+let atom : CodegenSt -> Mir:MAtom -> Val
+    = @ ? st, Mir:MAtom:AVar n -> st_val st n
+      ? _, Mir:MAtom:AUnit -> unit_val
+      ? _, Mir:MAtom:AInt n -> i32c n
+      ? _, Mir:MAtom:AFloat x -> f64c x
+      ? _, Mir:MAtom:AChar c -> mkval ty_i32 (show (ord c)) ;
+;
+
+let atom_ty : CodegenSt -> Mir:MAtom -> Mir:MTy
+    = @ ? st, Mir:MAtom:AVar n ->
+            ((let m : Maybe (Val * Mir:MTy) -> Mir:MTy =
+                @ ? Maybe:Val (_ * t) -> t
+                  ? Maybe:Nil -> Mir:MTy:MUnit ; in m) (st_get st n))
+      ? _, Mir:MAtom:AUnit -> Mir:MTy:MUnit
+      ? _, Mir:MAtom:AInt _ -> Mir:MTy:MInt
+      ? _, Mir:MAtom:AFloat _ -> Mir:MTy:MFloat
+      ? _, Mir:MAtom:AChar _ -> Mir:MTy:MChar ;
+;
+
+let atom_args : CodegenSt -> List Mir:MAtom -> List Val
+    = @ ? _, [] -> []
+        ? st, List:Cons (a * rest) -> List:Cons (atom st a * atom_args st rest) ;
+;
+
+let argn : List Val -> Int -> Val
+    = @ a, i -> maybe_val unit_val (list_at a i) ;
+;
+
+let bool_res : Gen -> Mir:MTy -> Val -> (Gen * Val)
+    = @ g, ty, c ->
+        let tags = bool_result_tags g in
+        let tagty = lty g ty in
+        let tv = mkval tagty (show (rst tags)) in
+        let fv = mkval tagty (show (fst tags)) in
+        select_v g c tv fv ;
+;
+
+let take_vals : List Val -> Int -> List Val
+    = @ ? [], _ -> []
+        ? _, 0 -> []
+        ? List:Cons (v * rest), n -> List:Cons (v * take_vals rest (sub n 1)) ;
+;
+
+let show_to_list : Gen -> String -> String -> List String -> Val -> (Gen * Val)
+    = @ g, rtname, pty, ptys, arg0 ->
+        let len = alloca_v g ty_i64 in
+        let g1 = fst len in
+        let r = call_rt g1 rtname ty_ptr (append [pty] [ty_ptr]) [arg0, rst len] in
+        let g2 = fst r in
+        let buf = maybe_val unit_val (rst r) in
+        let n = load_v g2 ty_i64 (rst len) in
+        let g3 = fst n in
+        let lh = list_helpers g3 in
+        let g4 = fst lh in
+        let from_f = fst (rst lh) in
+        let out = call_direct g4 Bool:False ty_ptr (quote_name from_f) [buf, rst n] in
+        (fst out * maybe_val unit_val (rst out)) ;
+;
+
+let prim_pure : Gen -> Mir:MTy -> String -> List Val -> (Gen * Val)
+    = @ ? g, ty, "iadd", a -> bin g "add" ty_i32 (argn a 0) (argn a 1)
+      ? g, ty, "isub", a -> bin g "sub" ty_i32 (argn a 0) (argn a 1)
+      ? g, ty, "imul", a -> bin g "mul" ty_i32 (argn a 0) (argn a 1)
+      ? g, ty, "nsub", a ->
+            let x = argn a 0 in
+            let y = argn a 1 in
+            let lt = icmp g "ult" ty_i32 x y in
+            let d = bin (fst lt) "sub" ty_i32 x y in
+            let s = select_v (fst d) (rst lt) x (rst d) in
+            (fst s * rst s)
+      ? g, ty, "idiv", a -> rt1 g Abi:rt_idiv ty_i32 [ty_i32, ty_i32] [argn a 0, argn a 1]
+      ? g, ty, "imod", a -> rt1 g Abi:rt_imod ty_i32 [ty_i32, ty_i32] [argn a 0, argn a 1]
+      ? g, ty, "ieq", a ->
+            let c = icmp g "eq" ty_i32 (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "ineq", a ->
+            let c = icmp g "ne" ty_i32 (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "igr", a ->
+            let c = icmp g "sgt" ty_i32 (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "igre", a ->
+            let c = icmp g "sge" ty_i32 (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "ils", a ->
+            let c = icmp g "slt" ty_i32 (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "ilse", a ->
+            let c = icmp g "sle" ty_i32 (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "fadd", a -> bin g "fadd" ty_f64 (argn a 0) (argn a 1)
+      ? g, ty, "fsub", a -> bin g "fsub" ty_f64 (argn a 0) (argn a 1)
+      ? g, ty, "fmul", a -> bin g "fmul" ty_f64 (argn a 0) (argn a 1)
+      ? g, ty, "fdiv", a -> bin g "fdiv" ty_f64 (argn a 0) (argn a 1)
+      ? g, ty, "feq", a ->
+            let c = fcmp g "oeq" (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "fneq", a ->
+            let c = fcmp g "une" (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "fgr", a ->
+            let c = fcmp g "ogt" (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "fgre", a ->
+            let c = fcmp g "oge" (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "fls", a ->
+            let c = fcmp g "olt" (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "flse", a ->
+            let c = fcmp g "ole" (argn a 0) (argn a 1) in bool_res (fst c) ty (rst c)
+      ? g, ty, "show_int", a -> show_to_list g Abi:rt_show_int ty_i32 [] (argn a 0)
+      ? g, ty, "show_float", a -> show_to_list g Abi:rt_show_float ty_f64 [] (argn a 0)
+      ? g, ty, "float_repr", a -> show_to_list g Abi:rt_float_repr ty_f64 [] (argn a 0)
+      ? g, ty, "iand", a -> bin g "and" ty_i32 (argn a 0) (argn a 1)
+      ? g, ty, "ior", a -> bin g "or" ty_i32 (argn a 0) (argn a 1)
+      ? g, ty, "ixor", a -> bin g "xor" ty_i32 (argn a 0) (argn a 1)
+      ? g, ty, "ishl", a ->
+            let n = bin g "and" ty_i32 (argn a 1) (i32c 31) in
+            bin (fst n) "shl" ty_i32 (argn a 0) (rst n)
+      ? g, ty, "ishr", a ->
+            let n = bin g "and" ty_i32 (argn a 1) (i32c 31) in
+            bin (fst n) "lshr" ty_i32 (argn a 0) (rst n)
+      ? g, ty, "isar", a ->
+            let n = bin g "and" ty_i32 (argn a 1) (i32c 31) in
+            bin (fst n) "ashr" ty_i32 (argn a 0) (rst n)
+      ? g, ty, "ord", a -> (g * argn a 0)
+      ? g, ty, "chr", a -> (g * argn a 0)
+      ? g, ty, "itof", a -> cast g "sitofp" (argn a 0) ty_f64
+      ? g, ty, "ftoi", a -> rt1 g Abi:rt_ftoi ty_i32 [ty_f64] [argn a 0]
+      ? g, ty, "putstr", a ->
+            let lh = list_helpers g in
+            let g1 = fst lh in
+            let pr = rst (rst lh) in
+            let g2 = fst (call_direct g1 Bool:False ty_void (quote_name pr) [argn a 0, i32c 0]) in
+            (g2 * unit_val)
+      ? g, ty, "putstrln", a ->
+            let lh = list_helpers g in
+            let g1 = fst lh in
+            let pr = rst (rst lh) in
+            let g2 = fst (call_direct g1 Bool:False ty_void (quote_name pr) [argn a 0, i32c 1]) in
+            (g2 * unit_val)
+      ? g, ty, "getln", a ->
+            let len = alloca_v g ty_i64 in
+            let g1 = fst len in
+            let r = call_rt g1 Abi:rt_getln ty_ptr [ty_ptr] [rst len] in
+            let g2 = fst r in
+            let buf = maybe_val unit_val (rst r) in
+            let n = load_v g2 ty_i64 (rst len) in
+            let g3 = fst n in
+            let lh = list_helpers g3 in
+            let g4 = fst lh in
+            let from_f = fst (rst lh) in
+            let out = call_direct g4 Bool:False ty_ptr (quote_name from_f) [buf, rst n] in
+            (fst out * maybe_val unit_val (rst out))
+      ? g, ty, _, _ -> (g * unit_val) ;
+;
+
+
+# ---- foreign calls ----
+
+let flat_map : [a : Type] -> [b : Type] -> (a -> List b) -> List a -> List b
+    = @ ? _, [] -> []
+        ? f, List:Cons (x * rest) -> append (f x) (flat_map f rest) ;
+;
+
+let cint32 : Bool -> Ffi:CTy = @ s -> Ffi:CTy:CInt (32 * s);
+;
+
+let foreign_params : Ffi:Foreign -> List Ffi:CTy
+    = @ ? Ffi:Foreign:Foreign (_ * _ * _ * p * _ * _) -> p ;
+;
+
+let foreign_ret : Ffi:Foreign -> Ffi:CTy
+    = @ ? Ffi:Foreign:Foreign (_ * _ * _ * _ * r * _) -> r ;
+;
+
+let scalar_kinds : Ffi:CTy -> List Ffi:CTy
+    = @ ? Ffi:CTy:CStruct fs -> flat_map scalar_kinds fs
+        ? Ffi:CTy:CInt64 _ -> [cint32 Bool:True, cint32 Bool:False]
+        ? Ffi:CTy:CPtr _ -> [cint32 Bool:True, cint32 Bool:False]
+        ? Ffi:CTy:CFun _ -> [cint32 Bool:True, cint32 Bool:False]
+        ? Ffi:CTy:CVa _ -> [cint32 Bool:True]
+        ? other -> [other] ;
+;
+
+let address_ctor_of : Ffi:CTy -> Maybe String
+    = @ ? Ffi:CTy:CPtr _ -> Maybe:Val Ffi:ptr_ctor
+        ? Ffi:CTy:CFun _ -> Maybe:Val Ffi:fun_ctor
+        ? _ -> Maybe:Nil ;
+;
+
+let int_lty_of : Gen -> Mir:MTy -> String
+    = @ g, t ->
+        let s = lty g t in
+        cond (or (eq s ty_i8) (eq s ty_i32)) s ty_i32 ;
+;
+
+let foreign_leaf : Gen -> Ffi:CTy -> Mir:MTy -> Val -> Int -> (Gen * Val * Int)
+    = @ g, c, t, out, next ->
+        let slot = gep_array g ty_i64 out (i64c next) in
+        let g1 = fst slot in
+        let n1 = add next 1 in
+        cond (or (is_c_f32 c) (is_c_f64 c))
+            (let lv = load_v g1 ty_f64 (rst slot) in
+             (fst lv * (rst lv * n1)))
+            (let lv = load_v g1 ty_i64 (rst slot) in
+             let want = int_lty_of (fst lv) t in
+             let tr = trunc_or_cast (fst lv) (rst lv) want in
+             (fst tr * (rst tr * n1))) ;
+;
+
+let is_c_f32 : Ffi:CTy -> Bool
+    = @ ? Ffi:CTy:CF32 -> Bool:True
+        ? _ -> Bool:False ;
+;
+let is_c_f64 : Ffi:CTy -> Bool
+    = @ ? Ffi:CTy:CF64 -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let foreign_struct
+    : (Gen -> Ffi:CTy -> Mir:MTy -> Val -> Int -> (Gen * Val * Int))
+      -> Gen -> List Ffi:CTy -> Mir:MTy -> Val -> Int -> (Gen * Val * Int)
+    = @ rec, g, fields, t, out, next ->
+        ((let m : Mir:MTy -> (Gen * Val * Int) =
+            @ ? Mir:MTy:MProd (x * y) ->
+                let f0 = maybe_val (cint32 Bool:False) (list_at fields 0) in
+                let r1 = rec g f0 x out next in
+                let g1 = fst r1 in
+                let v1 = fst (rst r1) in
+                let n1 = rst (rst r1) in
+                let rest_c = cond (eq (len fields) 2)
+                    (maybe_val (cint32 Bool:False) (list_at fields 1))
+                    (Ffi:CTy:CStruct (drop_n fields 1)) in
+                let r2 = rec g1 rest_c y out n1 in
+                let g2 = fst r2 in
+                let v2 = fst (rst r2) in
+                let n2 = rst (rst r2) in
+                let w1 = wrap g2 v1 x in
+                let w2 = wrap (fst w1) v2 y in
+                let pair = pair_value (fst w2) t (rst w1) (rst w2) in
+                (fst pair * (rst pair * n2))
+              ? _ -> (g * (unit_val * next)) ; in m) t) ;
+;
+
+let foreign_result : Gen -> Ffi:CTy -> Mir:MTy -> Val -> Int -> (Gen * Val * Int)
+    = @ g, c, t, out, next ->
+        ((let m : Maybe String -> (Gen * Val * Int) =
+            @ ? Maybe:Val ctor ->
+                let did = data_id_of t in
+                let payload = ctor_payload_of g did 0 in
+                let r1 = foreign_result g (Ffi:CTy:CInt64 Bool:False) payload out next in
+                let g1 = fst r1 in
+                let v1 = fst (rst r1) in
+                let n1 = rst (rst r1) in
+                let bc = build_ctor g1 did ctor (Maybe:Val v1) in
+                (fst bc * (rst bc * n1))
+              ? Maybe:Nil ->
+                ((let m2 : Ffi:CTy -> (Gen * Val * Int) =
+                    @ ? Ffi:CTy:CStruct fs -> foreign_struct foreign_result g fs t out next
+                      ? Ffi:CTy:CInt64 _ ->
+                        foreign_struct foreign_result g [cint32 Bool:True, cint32 Bool:False] t out next
+                      ? leaf -> foreign_leaf g leaf t out next ; in m2) c) ; in m) (address_ctor_of c)) ;
+;
+
+let foreign_args : Gen -> List Ffi:CTy -> List Val -> List Val -> List String
+    -> (Gen * List Val * List String)
+    = @ ? g, [], _, cargs, ptys -> (g * reverse cargs * reverse ptys)
+        ? g, _, [], cargs, ptys -> (g * reverse cargs * reverse ptys)
+        ? g, List:Cons (k * ks), List:Cons (v * vs), cargs, ptys ->
+            ((let m : Ffi:CTy -> (Gen * List Val * List String) =
+                @ ? Ffi:CTy:CF32 -> foreign_args g ks vs (List:Cons (v * cargs)) (List:Cons (ty_f64 * ptys))
+                  ? Ffi:CTy:CF64 -> foreign_args g ks vs (List:Cons (v * cargs)) (List:Cons (ty_f64 * ptys))
+                  ? Ffi:CTy:CStr ->
+                    let ts = to_sb_helper g in
+                    let g1 = fst ts in
+                    let call = call_direct g1 Bool:False ty_ptr (quote_name (rst ts)) [v] in
+                    let sbv = maybe_val unit_val (rst call) in
+                    foreign_args (fst call) ks vs (List:Cons (sbv * cargs)) (List:Cons (ty_ptr * ptys))
+                  ? Ffi:CTy:CCallback _ ->
+                    foreign_args g ks vs (List:Cons (v * cargs)) (List:Cons (ty_ptr * ptys))
+                  ? Ffi:CTy:CEnum _ ->
+                    let z = zext_or_cast g v ty_i32 in
+                    foreign_args (fst z) ks vs (List:Cons (rst z * cargs)) (List:Cons (ty_i32 * ptys))
+                  ? _ ->
+                    foreign_args g ks vs (List:Cons (v * cargs)) (List:Cons (ty_i32 * ptys)) ; in m) k) ;
+;
+
+let foreign_call : Gen -> Mir:MTy -> Int -> List Val -> (Gen * Val)
+    = @ g, ty, i, a ->
+        let decl_m = list_at (Mir:mprogram_foreign (g_prog g)) i in
+        let decl1 = maybe_val (Maybe:Nil) decl_m in
+        let decl = maybe_val (Ffi:Foreign:Foreign ("" * "" * "" * [] * Ffi:CTy:CUnit * Bool:False)) decl1 in
+        let params = foreign_params decl in
+        let kinds = flat_map scalar_kinds params in
+        let fa = foreign_args g kinds a [] [] in
+        let g1 = fst fa in
+        let cargs = fst (rst fa) in
+        let ptys = rst (rst fa) in
+        let name = Ffi:wrapper_name i in
+        let ret = foreign_ret decl in
+        ((let m : Ffi:CTy -> (Gen * Val) =
+            @ ? Ffi:CTy:CUnit ->
+                let g2 = fst (call_rt g1 name ty_void ptys cargs) in
+                (g2 * unit_val)
+              ? Ffi:CTy:CF32 ->
+                let r = call_rt g1 name ty_f64 ptys cargs in
+                (fst r * maybe_val unit_val (rst r))
+              ? Ffi:CTy:CF64 ->
+                let r = call_rt g1 name ty_f64 ptys cargs in
+                (fst r * maybe_val unit_val (rst r))
+              ? Ffi:CTy:CInt _ ->
+                let r = call_rt g1 name ty_i32 ptys cargs in
+                let g2 = fst r in
+                let rv = maybe_val (i32c 0) (rst r) in
+                let tr = trunc_or_cast g2 rv (int_lty_of g2 ty) in
+                (fst tr * rst tr)
+              ? Ffi:CTy:CEnum _ ->
+                let r = call_rt g1 name ty_i32 ptys cargs in
+                let g2 = fst r in
+                let rv = maybe_val (i32c 0) (rst r) in
+                let tr = trunc_or_cast g2 rv (int_lty_of g2 ty) in
+                (fst tr * rst tr)
+              ? Ffi:CTy:CStr ->
+                let len = alloca_v g1 ty_i64 in
+                let g2 = fst len in
+                let r = call_rt g2 name ty_ptr (append ptys [ty_ptr]) (append cargs [rst len]) in
+                let g3 = fst r in
+                let buf = maybe_val unit_val (rst r) in
+                let n = load_v g3 ty_i64 (rst len) in
+                let g4 = fst n in
+                let lh = list_helpers g4 in
+                let g5 = fst lh in
+                let from_f = fst (rst lh) in
+                let out = call_direct g5 Bool:False ty_ptr (quote_name from_f) [buf, rst n] in
+                (fst out * maybe_val unit_val (rst out))
+              ? Ffi:CTy:CCallback _ -> (g1 * unit_val)
+              ? Ffi:CTy:CVa _ -> (g1 * unit_val)
+              ? compound ->
+                let leaves = scalar_kinds compound in
+                let slots_ty = concat "[" (concat (show (len leaves)) " x i64]") in
+                let out = alloca_v g1 slots_ty in
+                let g2 = fst out in
+                let rr = call_rt g2 name ty_void (append ptys [ty_ptr]) (append cargs [rst out]) in
+                let g3 = fst rr in
+                let fr = foreign_result g3 compound ty (rst out) 0 in
+                (fst fr * fst (rst fr)) ; in m) ret) ;
+;
+
+
+# ---- primitive dispatch ----
+
+let prim_libm : Gen -> String -> List Val -> (Gen * Val)
+    = @ g, k, a ->
+        ((let m : Maybe (String * Int) -> (Gen * Val) =
+            @ ? Maybe:Val (sym * n) ->
+                let ptys = repeat_str ty_f64 n in
+                rt1 g sym ty_f64 ptys (take_vals a n)
+              ? Maybe:Nil -> (g * unit_val) ; in m) (Lang:libm (Lang:Intrinsic:Prim k))) ;
+;
+
+let repeat_str : String -> Int -> List String
+    = @ ? _, 0 -> []
+        ? s, n -> List:Cons (s * repeat_str s (sub n 1)) ;
+;
+
+let rt_args : Gen -> List Val -> List RtPrims:RtKind -> Int -> List Val -> List String
+    -> (Gen * List Val * List String)
+    = @ ? g, _, [], _, cargs, ptys -> (g * reverse cargs * reverse ptys)
+        ? g, a, List:Cons (kind * rest), i, cargs, ptys ->
+            let v = argn a i in
+            ((let m : RtPrims:RtKind -> (Gen * List Val * List String) =
+                @ ? RtPrims:RtKind:KInt ->
+                    rt_args g a rest (add i 1) (List:Cons (v * cargs)) (List:Cons (ty_i32 * ptys))
+                  ? RtPrims:RtKind:KFloat ->
+                    rt_args g a rest (add i 1) (List:Cons (v * cargs)) (List:Cons (ty_f64 * ptys))
+                  ? RtPrims:RtKind:KUnit ->
+                    rt_args g a rest (add i 1) cargs ptys
+                  ? RtPrims:RtKind:KStr ->
+                    let ts = to_sb_helper g in
+                    let g1 = fst ts in
+                    let call = call_direct g1 Bool:False ty_ptr (quote_name (rst ts)) [v] in
+                    let sbv = maybe_val unit_val (rst call) in
+                    rt_args (fst call) a rest (add i 1) (List:Cons (sbv * cargs)) (List:Cons (ty_ptr * ptys)) ; in m) kind) ;
+;
+
+let rt_prim : Gen -> Mir:MTy -> String -> List Val -> (Gen * Val)
+    = @ g, ty, k, a ->
+        ((let m : Maybe RtPrims:RtPrim -> (Gen * Val) =
+            @ ? Maybe:Nil -> (g * unit_val)
+              ? Maybe:Val p ->
+                let ra = rt_args g a (RtPrims:rt_prim_args p) 0 [] [] in
+                let g1 = fst ra in
+                let cargs = fst (rst ra) in
+                let ptys = rst (rst ra) in
+                let sym = RtPrims:rt_prim_c p in
+                let ret = RtPrims:rt_prim_ret p in
+                ((let m2 : RtPrims:RtKind -> (Gen * Val) =
+                    @ ? RtPrims:RtKind:KUnit ->
+                        let g2 = fst (call_rt g1 sym ty_void ptys cargs) in
+                        (g2 * zero_ty_val g2 ty)
+                      ? RtPrims:RtKind:KInt -> rt1 g1 sym ty_i32 ptys cargs
+                      ? RtPrims:RtKind:KFloat -> rt1 g1 sym ty_f64 ptys cargs
+                      ? RtPrims:RtKind:KStr ->
+                        let len = alloca_v g1 ty_i64 in
+                        let g2 = fst len in
+                        let r = call_rt g2 sym ty_ptr (append ptys [ty_ptr]) (append cargs [rst len]) in
+                        let g3 = fst r in
+                        let buf = maybe_val unit_val (rst r) in
+                        let n = load_v g3 ty_i64 (rst len) in
+                        let g4 = fst n in
+                        let lh = list_helpers g4 in
+                        let g5 = fst lh in
+                        let from_f = fst (rst lh) in
+                        let out = call_direct g5 Bool:False ty_ptr (quote_name from_f) [buf, rst n] in
+                        (fst out * maybe_val unit_val (rst out)) ; in m2) ret) ; in m) (RtPrims:rt_get k)) ;
+;
+
+let zero_ty_val : Gen -> Mir:MTy -> Val
+    = @ g, ty -> zero_val (lty g ty) ;
+;
+
+let maybe_present : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? _ -> Bool:True ;
+;
+
+let prim : Gen -> CodegenSt -> Mir:MTy -> Lang:Intrinsic -> List Mir:MAtom -> (Gen * Val)
+    = @ ? g, st, ty, Lang:Intrinsic:Foreign i, ms ->
+            foreign_call g ty i (atom_args st ms)
+        ? g, st, ty, Lang:Intrinsic:Prim k, ms ->
+            let a = atom_args st ms in
+            cond (maybe_present (Lang:libm (Lang:Intrinsic:Prim k)))
+                (prim_libm g k a)
+                (cond (maybe_present (RtPrims:rt_get k))
+                    (rt_prim g ty k a)
+                    (prim_pure g ty k a)) ;
+;
+
+
+# ---- value lowering ----
+
+let fn_ret_of : Mir:MTy -> Mir:MTy
+    = @ ? Mir:MTy:MFn (a * r) -> r
+        ? Mir:MTy:MSusp (Mir:MTy:MFn (a * r)) -> r
+        ? _ -> Mir:MTy:MUnit ;
+;
+
+let free_caps : CodegenSt -> List (String * Mir:MTy) -> List (Val * Mir:MTy)
+    = @ ? _, [] -> []
+        ? st, List:Cons ((n * t) * rest) ->
+            List:Cons ((st_val st n * t) * free_caps st rest) ;
+;
+
+let free_tys : List (String * Mir:MTy) -> List Mir:MTy
+    = @ ? [] -> []
+        ? List:Cons ((_ * t) * rest) -> List:Cons (t * free_tys rest) ;
+;
+
+let build_str_go : Gen -> Int -> String -> String -> Mir:MTy -> Val -> (Gen * Val)
+    = @ ? g, _, [], _, _, acc -> (g * acc)
+        ? g, did, List:Cons (c * rest), cons_name, cons_pty, acc ->
+            let hd = imm_encode g (i32c (ord c)) (Mir:MTy:MChar) in
+            let cell = pair_value (fst hd) cons_pty (rst hd) acc in
+            let bc = build_ctor (fst cell) did cons_name (Maybe:Val (rst cell)) in
+            build_str_go (fst bc) did rest cons_name cons_pty (rst bc) ;
+;
+
+let value : Gen -> CodegenSt -> Mir:MTy -> Mir:MTerm -> (Gen * Val)
+    = @ ? g, st, ty, Mir:MTerm:VAtom a -> (g * atom st a)
+        ? g, st, ty, Mir:MTerm:VStr s ->
+            let li = list_info g in
+            let did = li_data li in
+            let nil_name = ctor_name_at g did (li_nil li) in
+            let cons_name = ctor_name_at g did (li_cons li) in
+            let cons_pty = ctor_payload_of g did (li_cons li) in
+            let nilv = build_ctor g did nil_name Maybe:Nil in
+            build_str_go (fst nilv) did (reverse s) cons_name cons_pty (rst nilv)
+        ? g, st, ty, Mir:MTerm:VFail msg ->
+            let g1 = fail_with g msg in
+            (g1 * zero_val (lty g1 ty))
+        ? g, st, ty, Mir:MTerm:VPair (a * b) ->
+            pair_value g ty (atom st a) (atom st b)
+        ? g, st, ty, Mir:MTerm:VCtor (ctor * payload) ->
+            let did = data_id_of ty in
+            let pv = ((let m : Maybe Mir:MAtom -> Maybe Val =
+                @ ? Maybe:Nil -> Maybe:Nil
+                  ? Maybe:Val a -> Maybe:Val (atom st a) ; in m) payload) in
+            build_ctor g did ctor pv
+        ? g, st, ty, Mir:MTerm:VCtorReuse (token * ctor * payload) ->
+            let did = data_id_of ty in
+            let tag = maybe_val 0 (Mir:data_tag_of (data_at g did) ctor) in
+            let tok = st_val st token in
+            let pi = p2i g tok in
+            let isnull = icmp (fst pi) "eq" ty_i64 (rst pi) (i64c 0) in
+            let g1 = fst isnull in
+            let balloc = new_block g1 "reuse.alloc" in
+            let g2 = fst balloc in
+            let bb_alloc = rst balloc in
+            let bjoin = new_block g2 "reuse.join" in
+            let g3 = fst bjoin in
+            let bb_join = rst bjoin in
+            let bfrom = cur_label (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) (g_cur g3)) in
+            let g4 = cbr g3 (rst isnull) bb_alloc bb_join in
+            let g5 = position_at_end bb_alloc g4 in
+            let fresh = alloc_obj g5 did tag in
+            let g6 = fst fresh in
+            let b_alloc_end = cur_label (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) (g_cur g6)) in
+            let g7 = br bb_join g6 in
+            let g8 = position_at_end bb_join g7 in
+            let ph = phi_v g8 ty_ptr [(tok * bfrom), (rst fresh * b_alloc_end)] in
+            let g9 = fst ph in
+            let obj = rst ph in
+            let pv = atom st payload in
+            init_ctor g9 did tag obj pv
+        ? g, st, ty, Mir:MTerm:VProj (a * side) ->
+            let sv = atom st a in
+            let idx = ((let m : Ir:Side -> Int =
+                @ ? Ir:Side:Fst -> 0
+                  ? Ir:Side:Rst -> 1 ; in m) side) in
+            let r = extract_at g (lty g ty) sv idx in
+            let g1 = dup (fst r) (rst r) ty in
+            (g1 * rst r)
+        ? g, st, ty, Mir:MTerm:VUnwrap (a * ctor) ->
+            let at = atom_ty st a in
+            let did = data_id_of at in
+            let ci = maybe_val 0 (Mir:data_tag_of (data_at g did) ctor) in
+            let obj = untag g did (atom st a) in
+            let r = load_payload (fst obj) did ci (rst obj) in
+            let g1 = dup (fst r) (rst r) ty in
+            (g1 * rst r)
+        ? g, st, ty, Mir:MTerm:VField (a * ctor * fi) ->
+            let at = atom_ty st a in
+            let did = data_id_of at in
+            let ci = maybe_val 0 (Mir:data_tag_of (data_at g did) ctor) in
+            let obj = untag g did (atom st a) in
+            let g1 = fst obj in
+            let oty = obj_ty g1 did ci in
+            let packed = packed_ty g1 did ci fi in
+            let r = load_leaf g1 oty (rst obj) (add (base_of g1 did) fi) packed in
+            let g2 = ((let m : Maybe Mir:MTy -> Gen =
+                @ ? Maybe:Nil -> dup (fst r) (rst r) ty
+                  ? Maybe:Val _ -> fst r ; in m) packed) in
+            (g2 * rst r)
+        ? g, st, ty, Mir:MTerm:VLambda (param * body * free) ->
+            let n = fresh_int g in
+            let g1 = fst n in
+            let ret = fn_ret_of ty in
+            let code = concat "lam$" (show (rst n)) in
+            let dr = new_clo_drop g1 (free_tys free) in
+            let g2 = fst dr in
+            let drop = rst dr in
+            let g3 = with_g_jobs (List:Cons (CodegenJob:JLambda (code * ret * param * free * body) * g_jobs g2)) g2 in
+            let caps = free_caps st free in
+            new_closure g3 code drop caps
+        ? g, st, ty, Mir:MTerm:VDelay (body * free) ->
+            let n = fresh_int g in
+            let g1 = fst n in
+            let ret = Mir:mt_inner ty in
+            let code = concat "thunk$" (show (rst n)) in
+            let cap_tys = free_tys free in
+            let dr = thunk_drop_fn g1 cap_tys ret in
+            let g2 = fst dr in
+            let drop = rst dr in
+            let g3 = with_g_jobs (List:Cons (CodegenJob:JThunk (code * ret * free * body) * g_jobs g2)) g2 in
+            let obj = alloc_size g3 (thunk_size g3 cap_tys ret) in
+            let g4 = fst obj in
+            let o = rst obj in
+            let cty = clo_ty g4 cap_tys in
+            let p0 = gep_struct g4 cty o 0 in
+            let g5 = store_v (fst p0) (i32c 1) (rst p0) in
+            let g6 = store_state g5 o st_uneval in
+            let p2 = gep_struct g6 cty o 2 in
+            let g7 = store_v (fst p2) (ptr_to code) (rst p2) in
+            let p3 = gep_struct g7 cty o 3 in
+            let g8 = store_v (fst p3) (ptr_to drop) (rst p3) in
+            let caps = free_caps st free in
+            let g9 = store_caps g8 cty o caps 0 in
+            (g9 * o)
+        ? g, st, ty, Mir:MTerm:VCall (func * args) ->
+            let sym = maybe_val func (func_name g func) in
+            let rty = ((let m : Maybe SigVal -> Mir:MTy =
+                @ ? Maybe:Val sg -> sig_ret sg
+                  ? Maybe:Nil -> ty ; in m) (sig_of g func)) in
+            let vals = atom_args st args in
+            let r = call_direct g Bool:True (lty g rty) (quote_name sym) vals in
+            (fst r * maybe_val unit_val (rst r))
+        ? g, st, ty, Mir:MTerm:VMakePap (func * args) ->
+            let vals = atom_args st args in
+            make_pap g func vals
+        ? g, st, ty, Mir:MTerm:VApply (f * a) ->
+            let rt = fn_ret_of (atom_ty st f) in
+            let clo = atom st f in
+            let arg = atom st a in
+            apply_closure g clo arg rt
+        ? g, st, ty, Mir:MTerm:VPrim (p * args) ->
+            prim g st ty p args
+        ? g, st, ty, Mir:MTerm:VForce a ->
+            let inner = Mir:mt_inner (atom_ty st a) in
+            let fg = force_fn g inner in
+            let s = atom st a in
+            let r = call_direct (fst fg) Bool:False (lty (fst fg) inner) (quote_name (rst fg)) [s] in
+            (fst r * maybe_val unit_val (rst r))
+        ? g, st, ty, Mir:MTerm:VWrap a ->
+            let t = atom_ty st a in
+            wrap g (atom st a) t
+        ? g, st, ty, other -> (g * unit_val) ;
+;
+
+
+# ---- expression lowering ----
+
+let st_ty : CodegenSt -> String -> Mir:MTy
+    = @ st, n ->
+        ((let m : Maybe (Val * Mir:MTy) -> Mir:MTy =
+            @ ? Maybe:Val (_ * t) -> t
+              ? Maybe:Nil -> Mir:MTy:MUnit ; in m) (st_get st n)) ;
+;
+
+let new_n_blocks : Gen -> String -> Int -> List String -> (Gen * List String)
+    = @ ? g, _, 0, acc -> (g * reverse acc)
+        ? g, name, n, acc ->
+            let b = new_block g name in
+            new_n_blocks (fst b) name (sub n 1) (List:Cons (rst b * acc)) ;
+;
+
+let arm_blocks : Gen -> Int -> (Gen * List String)
+    = @ g, n -> new_n_blocks g "arm" n [] ;
+;
+
+let block_at : List String -> Int -> String
+    = @ bs, i -> maybe_val "arm" (list_at bs i) ;
+;
+
+let wild_index : List Mir:MTerm -> Maybe Int
+    = @ arms -> wild_go arms 0 ;
+;
+
+let wild_go : List Mir:MTerm -> Int -> Maybe Int
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (Mir:MTerm:MArm (Mir:MPat:PWild * _) * rest), i -> Maybe:Val i
+        ? List:Cons (_ * rest), i -> wild_go rest (add i 1) ;
+;
+
+let ctor_cases : Gen -> Int -> List Mir:MTerm -> List String -> Int -> List (Int * String)
+    = @ ? g, did, [], _, _ -> []
+        ? g, did, List:Cons (Mir:MTerm:MArm (pat * _) * rest), bs, i ->
+            let tail = ctor_cases g did rest bs (add i 1) in
+            ((let m : Mir:MPat -> List (Int * String) =
+                @ ? Mir:MPat:PCtor c ->
+                    let t = maybe_val 0 (Mir:data_tag_of (data_at g did) c) in
+                    List:Cons ((t * block_at bs i) * tail)
+                  ? _ -> tail ; in m) pat)
+        ? g, did, List:Cons (_ * rest), bs, i -> ctor_cases g did rest bs (add i 1) ;
+;
+
+let int_cases : Gen -> List Mir:MTerm -> List String -> Int -> List (Int * String)
+    = @ ? g, [], _, _ -> []
+        ? g, List:Cons (Mir:MTerm:MArm (pat * _) * rest), bs, i ->
+            let tail = int_cases g rest bs (add i 1) in
+            ((let m : Mir:MPat -> List (Int * String) =
+                @ ? Mir:MPat:PInt n -> List:Cons ((n * block_at bs i) * tail)
+                  ? Mir:MPat:PChar c -> List:Cons ((ord c * block_at bs i) * tail)
+                  ? _ -> tail ; in m) pat)
+        ? g, List:Cons (_ * rest), bs, i -> int_cases g rest bs (add i 1) ;
+;
+
+let float_arms : Gen -> Val -> List Mir:MTerm -> List String -> Int -> String -> Gen
+    = @ ? g, _, [], _, _, def -> br def g
+        ? g, sv, List:Cons (Mir:MTerm:MArm (pat * _) * rest), bs, i, def ->
+            ((let m : Mir:MPat -> Gen =
+                @ ? Mir:MPat:PFloat x ->
+                    let c = fcmp g "oeq" sv (f64c x) in
+                    let next = new_block (fst c) "fcmp" in
+                    let g1 = cbr (fst c) (rst c) (block_at bs i) (rst next) in
+                    let g2 = position_at_end (rst next) g1 in
+                    float_arms g2 sv rest bs (add i 1) def
+                  ? _ -> float_arms g sv rest bs (add i 1) def ; in m) pat)
+        ? g, sv, List:Cons (_ * rest), bs, i, def -> float_arms g sv rest bs (add i 1) def ;
+;
+
+let is_float_ty : Mir:MTy -> Bool
+    = @ ? Mir:MTy:MFloat -> Bool:True
+        ? _ -> Bool:False ;
+;
+let is_int_char_ty : Mir:MTy -> Bool
+    = @ ? Mir:MTy:MInt -> Bool:True
+        ? Mir:MTy:MChar -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let arm_bodies : (Gen -> CodegenSt -> Mir:MTerm -> (Gen * CodegenSt)) -> Gen -> CodegenSt
+    -> List Mir:MTerm -> List String -> Int -> Gen
+    = @ ? _, g, _, [], _, _ -> g
+        ? rec, g, st, List:Cons (Mir:MTerm:MArm (_ * body) * rest), bs, i ->
+            let g1 = position_at_end (block_at bs i) g in
+            let res = rec g1 st body in
+            arm_bodies rec (fst res) st rest bs (add i 1)
+        ? rec, g, st, List:Cons (_ * rest), bs, i -> arm_bodies rec g st rest bs (add i 1) ;
+;
+
+let expr_case : (Gen -> CodegenSt -> Mir:MTerm -> (Gen * CodegenSt)) -> Gen -> CodegenSt
+    -> Mir:MAtom -> List Mir:MTerm -> (Gen * CodegenSt)
+    = @ rec, g, st, a, arms ->
+        let sty = atom_ty st a in
+        let sv = atom st a in
+        let fail_bb = new_block g "nomatch" in
+        let g1 = fst fail_bb in
+        let bb_fail = rst fail_bb in
+        let ab = arm_blocks g1 (len arms) in
+        let g2 = fst ab in
+        let bs = rst ab in
+        let def = ((let m : Maybe Int -> String =
+            @ ? Maybe:Val i -> block_at bs i
+              ? Maybe:Nil -> bb_fail ; in m) (wild_index arms)) in
+        let g3 = ((let m : Mir:MTy -> Gen =
+            @ ? Mir:MTy:MData id ->
+                let tag = get_tag g2 id sv in
+                let g2a = fst tag in
+                let cases = ctor_cases g2a id arms bs 0 in
+                switch_i32 g2a (rst tag) def cases
+              ? t -> cond (is_int_char_ty t)
+                (let cases = int_cases g2 arms bs 0 in
+                 switch_i32 g2 sv def cases)
+                (cond (is_float_ty t)
+                    (float_arms g2 sv arms bs 0 def)
+                    (br def g2)) ; in m) sty) in
+        let g4 = arm_bodies rec g3 st arms bs 0 in
+        let g5 = position_at_end bb_fail g4 in
+        let g6 = fail_with g5 Abi:msg_no_match in
+        let g7 = unreachable g6 in
+        (g7 * st) ;
+;
+
+
+# ---- take / drop-reuse and expression driver ----
+
+let is_none_m : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let load_words_ci : Gen -> Int -> Int -> String -> Val -> List Mir:MTy -> Int -> List Val -> (Gen * List Val)
+    = @ ? g, _, _, _, _, [], _, acc -> (g * reverse acc)
+        ? g, did, ci, oty, obj, List:Cons (l * rest), i, acc ->
+            let r = load_leaf g oty obj (add (base_of g did) i) (packed_ty g did ci i) in
+            load_words_ci (fst r) did ci oty obj rest (add i 1) (List:Cons (rst r * acc)) ;
+;
+
+let bound_at : Int -> List (String * Mir:MTy * Int) -> Bool
+    = @ ? _, [] -> Bool:False
+        ? i, List:Cons ((_ * _ * j) * rest) ->
+            cond (eq i j) Bool:True (bound_at i rest) ;
+;
+
+let word_at : List Val -> Int -> Val
+    = @ ws, i -> maybe_val unit_val (list_at ws i) ;
+;
+
+let drop_unbound : Gen -> Int -> Int -> String -> Val -> List Mir:MTy -> List Val -> Int
+    -> List (String * Mir:MTy * Int) -> Gen
+    = @ ? g, _, _, _, _, [], _, _, _ -> g
+        ? g, did, ci, oty, obj, List:Cons (l * rest), words, i, binds ->
+            let skip = or (bound_at i binds) (is_packed g did ci i) in
+            let g1 = cond skip g (drop_v g (word_at words i) l) in
+            drop_unbound g1 did ci oty obj rest words (add i 1) binds ;
+;
+
+let dup_bound : Gen -> Int -> Int -> String -> Val -> List Mir:MTy -> List Val -> Int
+    -> List (String * Mir:MTy * Int) -> Gen
+    = @ ? g, _, _, _, _, [], _, _, _ -> g
+        ? g, did, ci, oty, obj, List:Cons (l * rest), words, i, binds ->
+            let do_it = and (bound_at i binds) (not (is_packed g did ci i)) in
+            let g1 = cond do_it (dup g (word_at words i) l) g in
+            dup_bound g1 did ci oty obj rest words (add i 1) binds ;
+;
+
+let apply_binds : List (String * Mir:MTy * Int) -> List Val -> CodegenSt -> CodegenSt
+    = @ ? [], _, st -> st
+        ? List:Cons ((n * ty * idx) * rest), words, st ->
+            apply_binds rest words (st_add n (word_at words idx) ty st) ;
+;
+
+let expr : Gen -> CodegenSt -> Mir:MTerm -> (Gen * CodegenSt)
+    = @ ? g, st, Mir:MTerm:ELet (x * ty * v * rest) ->
+            let vr = value g st ty v in
+            let st1 = st_add x (rst vr) ty st in
+            expr (fst vr) st1 rest
+        ? g, st, Mir:MTerm:EDup (n * r) ->
+            let v = st_val st n in
+            let t = st_ty st n in
+            let g1 = dup g v t in
+            expr g1 st r
+        ? g, st, Mir:MTerm:EDrop (n * r) ->
+            let v = st_val st n in
+            let t = st_ty st n in
+            let g1 = drop_v g v t in
+            expr g1 st r
+        ? g, st, Mir:MTerm:ERet a ->
+            (ret_val g (atom st a) * st)
+        ? g, st, Mir:MTerm:ETake (binds * from * ctor * token * rest) ->
+            let v = st_val st from in
+            let t = st_ty st from in
+            let did = data_id_of t in
+            let ci = maybe_val 0 (Mir:data_tag_of (data_at g did) ctor) in
+            let obj = untag g did v in
+            let g1 = fst obj in
+            let o = rst obj in
+            let oty = obj_ty g1 did ci in
+            let leaves = leaves_of (ctor_payload_of g1 did ci) in
+            let wr = load_words_ci g1 did ci oty o leaves 0 [] in
+            let g2 = fst wr in
+            let words = rst wr in
+            let rc = load_v g2 ty_i32 o in
+            let g3 = fst rc in
+            let uniq = icmp g3 "eq" ty_i32 (rst rc) (i32c 1) in
+            let g4 = fst uniq in
+            let bu = new_block g4 "take.unique" in
+            let g5 = fst bu in
+            let bb_u = rst bu in
+            let bs = new_block g5 "take.shared" in
+            let g6 = fst bs in
+            let bb_s = rst bs in
+            let bj = new_block g6 "take.join" in
+            let g7 = fst bj in
+            let bb_j = rst bj in
+            let g8 = cbr g7 (rst uniq) bb_u bb_s in
+            let g9 = position_at_end bb_u g8 in
+            let g10 = drop_unbound g9 did ci oty o leaves words 0 binds in
+            let g11 = cond (is_none_m token) (free_ptr g10 o) g10 in
+            let bb_uend = cur_label (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) (g_cur g11)) in
+            let g12 = br bb_j g11 in
+            let g13 = position_at_end bb_s g12 in
+            let g14 = dup_bound g13 did ci oty o leaves words 0 binds in
+            let rc1 = bin g14 "sub" ty_i32 (rst rc) (i32c 1) in
+            let g15 = store_v (fst rc1) (rst rc1) o in
+            let g16 = br bb_j g15 in
+            let g17 = position_at_end bb_j g16 in
+            let tok_st = ((let m : Maybe String -> (Gen * CodegenSt) =
+                @ ? Maybe:Val tok ->
+                    let ph = phi_v g17 ty_ptr [(o * bb_uend), (null_ptr * bb_s)] in
+                    (fst ph * st_add tok (rst ph) (Mir:MTy:MToken) st)
+                  ? Maybe:Nil -> (g17 * st) ; in m) token) in
+            let st1 = apply_binds binds words (rst tok_st) in
+            expr (fst tok_st) st1 rest
+        ? g, st, Mir:MTerm:EDropReuse (tok * x * r) ->
+            let v = st_val st x in
+            let t = st_ty st x in
+            let did = data_id_of t in
+            let obj = untag g did v in
+            let g1 = fst obj in
+            let o = rst obj in
+            let rc = load_v g1 ty_i32 o in
+            let g2 = fst rc in
+            let uniq = icmp g2 "eq" ty_i32 (rst rc) (i32c 1) in
+            let g3 = fst uniq in
+            let bu = new_block g3 "dr.unique" in
+            let g4 = fst bu in
+            let bb_u = rst bu in
+            let bs = new_block g4 "dr.shared" in
+            let g5 = fst bs in
+            let bb_s = rst bs in
+            let bj = new_block g5 "dr.join" in
+            let g6 = fst bj in
+            let bb_j = rst bj in
+            let g7 = cbr g6 (rst uniq) bb_u bb_s in
+            let g8 = position_at_end bb_u g7 in
+            let fg = fields_fn g8 did in
+            let g9 = fst (call_direct (fst fg) Bool:False ty_void (quote_name (rst fg)) [v]) in
+            let bb_uend = cur_label (maybe_val (Cur:Cur ("" * Bool:False * ty_void * [] * [] * "entry")) (g_cur g9)) in
+            let g10 = br bb_j g9 in
+            let g11 = position_at_end bb_s g10 in
+            let rc1 = bin g11 "sub" ty_i32 (rst rc) (i32c 1) in
+            let g12 = store_v (fst rc1) (rst rc1) o in
+            let g13 = br bb_j g12 in
+            let g14 = position_at_end bb_j g13 in
+            let ph = phi_v g14 ty_ptr [(o * bb_uend), (null_ptr * bb_s)] in
+            let st1 = st_add tok (rst ph) (Mir:MTy:MToken) st in
+            expr (fst ph) st1 r
+        ? g, st, Mir:MTerm:ECase (a * arms) ->
+            expr_case expr g st a arms
+        ? g, st, other -> (g * st) ;
+;
+
+
+# ---- helper job emission and drain ----
+
+let add_free_vals : List (String * Mir:MTy) -> List Val -> CodegenSt -> CodegenSt
+    = @ ? [], _, st -> st
+        ? List:Cons ((n * t) * rest), List:Cons (v * vs), st ->
+            add_free_vals rest vs (st_add n v t st)
+        ? _, _, st -> st ;
+;
+
+let drop_borrowed : Gen -> List Val -> List Mir:MTy -> List Bool -> Int -> Bool -> Gen
+    = @ ? g, [], _, _, _, _ -> g
+        ? g, _, [], _, _, _ -> g
+        ? g, _, _, [], _, _ -> g
+        ? g, List:Cons (v * vs), List:Cons (t * ts), List:Cons (b * bs), i, skip0 ->
+            let skip = and skip0 (eq i 0) in
+            let g1 = cond (and b (not skip)) (drop_v g v t) g in
+            drop_borrowed g1 vs ts bs (add i 1) skip0 ;
+;
+
+let force_one : Gen -> Val -> Mir:MTy -> (Gen * Val)
+    = @ g, v, t ->
+        let fg = force_fn g t in
+        let r = call_direct (fst fg) Bool:False (lty (fst fg) t) (quote_name (rst fg)) [v] in
+        (fst r * maybe_val unit_val (rst r)) ;
+;
+
+let force_args : Gen -> List Val -> List Mir:MTy -> List Val -> (Gen * List Val)
+    = @ ? g, [], _, acc -> (g * reverse acc)
+        ? g, _, [], acc -> (g * reverse acc)
+        ? g, List:Cons (v * vs), List:Cons (t * ts), acc ->
+            let r = cond (Mir:mt_is_susp t) (g * v) (force_one g v t) in
+            force_args (fst r) vs ts (List:Cons (rst r * acc)) ;
+;
+
+let emit_job : Gen -> CodegenJob -> Gen
+    = @ ? g, CodegenJob:JDup (sym * ty) -> emit_dup g sym ty
+        ? g, CodegenJob:JDrop (sym * ty) -> emit_drop g sym ty
+        ? g, CodegenJob:JForce (sym * ty) -> emit_force g sym ty
+        ? g, CodegenJob:JFields (sym * did) -> emit_fields g sym did
+        ? g, CodegenJob:JThunkDrop (sym * caps * ret) -> emit_thunk_drop g sym caps ret
+        ? g, CodegenJob:JCloDrop (sym * caps) -> emit_clo_drop g sym caps
+        ? g, CodegenJob:JLambda (sym * ret * param * free * body) ->
+            let g0 = start_fn_fast g sym (lty g ret) [ty_ptr, ty_ptr] in
+            let clo = param_val g0 0 ty_ptr in
+            let arg = param_val g0 1 ty_ptr in
+            let caps = free_tys free in
+            let pl = closure_prologue g0 clo caps in
+            let st0 = add_free_vals free (rst pl) HashMap:empty in
+            let st1 = st_add (fst param) arg (rst param) st0 in
+            let res = expr (fst pl) st1 body in
+            finish_fn (fst res)
+        ? g, CodegenJob:JThunk (sym * ret * free * body) ->
+            let g0 = start_fn_fast g sym (lty g ret) [ty_ptr] in
+            let obj = param_val g0 0 ty_ptr in
+            let caps = free_tys free in
+            let cty = clo_ty g0 caps in
+            let lv = load_caps g0 obj cty caps 0 [] in
+            let st0 = add_free_vals free (rst lv) HashMap:empty in
+            let res = expr (fst lv) st0 body in
+            finish_fn (fst res)
+        ? g, CodegenJob:JPap (sym * func * k) ->
+            let sg = maybe_val (SigVal:SigVal ([] * [] * Mir:MTy:MUnit)) (sig_of g func) in
+            let ptys = sig_ptys sg in
+            let borrowed = sig_borrowed sg in
+            let res_mty = cond (eq (add k 1) (len ptys)) (sig_ret sg) (Mir:MTy:MFn (Mir:MTy:MUnit * Mir:MTy:MUnit)) in
+            let g0 = start_fn_fast g sym (lty g res_mty) [ty_ptr, ty_ptr] in
+            let clo = param_val g0 0 ty_ptr in
+            let arg = param_val g0 1 ty_ptr in
+            let cap_tys = susp_cap_tys (take_list ptys k) in
+            let pl = closure_prologue g0 clo cap_tys in
+            let vals = append (rst pl) [arg] in
+            let g1 = fst pl in
+            cond (eq (add k 1) (len ptys))
+                (let target = maybe_val func (func_name g1 func) in
+                 let ca = force_args g1 vals ptys [] in
+                 let g2 = fst ca in
+                 let call_args = rst ca in
+                 let r = call_direct g2 Bool:True (lty g2 (sig_ret sg)) (quote_name target) call_args in
+                 let g3 = fst r in
+                 let rv = maybe_val unit_val (rst r) in
+                 let g4 = drop_borrowed g3 call_args ptys borrowed 0 Bool:False in
+                 finish_fn (ret_val g4 rv))
+                (let r = make_pap g1 func vals in
+                 finish_fn (ret_val (fst r) (rst r))) ;
+;
+
+let drain : Gen -> Gen
+    = @ g ->
+        ((let m : List CodegenJob -> Gen =
+            @ ? [] -> g
+              ? List:Cons (j * rest) ->
+                let g1 = with_g_jobs rest g in
+                let g2 = emit_job g1 j in
+                drain g2 ; in m) (g_jobs g)) ;
+;
+
+let build_params : Gen -> List (String * Mir:MTy) -> Int -> CodegenSt -> CodegenSt
+    = @ ? g, [], _, st -> st
+        ? g, List:Cons ((n * t) * rest), i, st ->
+            let v = param_val g i (lty g t) in
+            build_params g rest (add i 1) (st_add n v t st) ;
+;
+
+let emit_body : Gen -> Mir:MFunc -> Gen
+    = @ g, f ->
+        let name = Mir:mfunc_name f in
+        let params = Mir:mfunc_params f in
+        let ret = Mir:mfunc_ret f in
+        let ptys = map (@ p -> lty g (rst p) ;) params in
+        let g1 = start_fn_fast g name (lty g ret) ptys in
+        let st0 = build_params g1 params 0 HashMap:empty in
+        let res = expr g1 st0 (Mir:mfunc_body f) in
+        finish_fn (fst res) ;
+;
+
+
+# ---- callbacks, CAFs, entry point and module assembly ----
+
+let find_mfunc : List Mir:MFunc -> String -> Maybe Mir:MFunc
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (f * rest), n ->
+            cond (eq (Mir:mfunc_name f) n) (Maybe:Val f) (find_mfunc rest n) ;
+;
+
+let rename_mfunc : String -> Mir:MFunc -> Mir:MFunc
+    = @ ? n, Mir:MFunc:MFunc (_ * p * b * r * c * body * s) ->
+        Mir:MFunc:MFunc (n * p * b * r * c * body * s) ;
+;
+
+let setup_sigs : Gen -> List Mir:MFunc -> Gen
+    = @ ? g, [] -> g
+        ? g, List:Cons (f * rest) ->
+            let n = Mir:mfunc_name f in
+            let ps = map (@ p -> rst p ;) (Mir:mfunc_params f) in
+            let sv = SigVal:SigVal (ps * Mir:mfunc_borrowed f * Mir:mfunc_ret f) in
+            let g1 = with_g_sigs (HashMap:insert n sv (g_sigs g)) g in
+            let g2 = add_fn_name n n g1 in
+            setup_sigs g2 rest ;
+;
+
+let zero_const_text : String -> String
+    = @ t ->
+        cond (eq t ty_ptr) "null"
+            (cond (eq t ty_f64) "0.0"
+                (cond (or (eq t ty_i32) (or (eq t ty_i64) (or (eq t ty_i8) (eq t ty_i1)))) "0"
+                    "zeroinitializer")) ;
+;
+
+let emit_caf : Gen -> Mir:MFunc -> Gen
+    = @ g, f ->
+        let name = Mir:mfunc_name f in
+        let ret = Mir:mfunc_ret f in
+        let ret_lty = lty g ret in
+        let init_name = concat name ".init" in
+        let g1 = emit_body g (rename_mfunc init_name f) in
+        let g2 = drain g1 in
+        let cache_name = concat name ".cache" in
+        let done_name = concat name ".done" in
+        let gcache = join_nl [quote_name cache_name, " = global ", ret_lty, " ", zero_const_text ret_lty] in
+        let gdone = join_nl [quote_name done_name, " = global i8 0"] in
+        let g3 = with_g_globals (List:Cons (gdone * List:Cons (gcache * g_globals g2))) g2 in
+        let g4 = start_fn_fast g3 name ret_lty [] in
+        let fv = fresh_tmp g4 in
+        let g5 = fst fv in
+        let flag = load_v g5 ty_i8 (mkval ty_ptr (quote_name done_name)) in
+        let g6 = fst flag in
+        let isdone = icmp g6 "ne" ty_i8 (rst flag) (i8c 0) in
+        let g7 = fst isdone in
+        let bcomp = new_block g7 "compute" in
+        let g8 = fst bcomp in
+        let bb_comp = rst bcomp in
+        let bload = new_block g8 "load" in
+        let g9 = fst bload in
+        let bb_load = rst bload in
+        let g10 = cbr g9 (rst isdone) bb_load bb_comp in
+        let g11 = position_at_end bb_comp g10 in
+        let callinit = call_direct g11 Bool:True ret_lty (quote_name init_name) [] in
+        let g12 = fst callinit in
+        let iv = maybe_val unit_val (rst callinit) in
+        let g13 = store_v g12 iv (mkval ty_ptr (quote_name cache_name)) in
+        let g14 = store_v g13 (i8c 1) (mkval ty_ptr (quote_name done_name)) in
+        let g15 = br bb_load g14 in
+        let g16 = position_at_end bb_load g15 in
+        let rv = load_v g16 ret_lty (mkval ty_ptr (quote_name cache_name)) in
+        let g17 = dup (fst rv) (rst rv) ret in
+        let g18 = ret_val g17 (rst rv) in
+        finish_fn g18 ;
+;
+
+let gen_funcs : Gen -> List Mir:MFunc -> Gen
+    = @ ? g, [] -> g
+        ? g, List:Cons (f * rest) ->
+            let g1 = cond (Mir:mfunc_caf f) (emit_caf g f) (emit_body g f) in
+            let g2 = drain g1 in
+            gen_funcs g2 rest ;
+;
+
+let emit_ffi_drop_clo : Gen -> Gen
+    = @ g ->
+        let g0 = start_fn g "iota_ffi_drop_clo" ty_void [ty_ptr] in
+        let clo = param_val g0 0 ty_ptr in
+        let g1 = drop_v g0 clo (Mir:MTy:MFn (Mir:MTy:MUnit * Mir:MTy:MUnit)) in
+        finish_fn (ret_void g1) ;
+;
+
+let cb_param_ty : Gen -> Int -> Mir:MTy -> String
+    = @ g, k, pt ->
+        cond (eq k 0) ty_ptr
+            (cond (is_float_ty (Mir:mt_inner pt)) ty_f64 ty_i32) ;
+;
+
+let cb_vals : Gen -> List (String * Mir:MTy) -> List Bool -> String -> Int -> List Val -> (Gen * List Val)
+    = @ ? g, [], _, _, _, acc -> (g * reverse acc)
+        ? g, List:Cons ((_ * pt) * rest), borrowed, fname, k, acc ->
+            let rawty = cb_param_ty g k pt in
+            let raw = param_val g k rawty in
+            let inner = Mir:mt_inner pt in
+            let v0r = cond (or (is_float_ty inner) (is_fn_ty inner))
+                (g * raw)
+                (trunc_or_cast g raw (int_lty_of g inner)) in
+            let g1 = fst v0r in
+            let v0 = rst v0r in
+            let g2 = cond (and (eq k 0) (not (borrowed_at borrowed 0)))
+                (dup g1 v0 inner) g1 in
+            let wrapped = cond (Mir:mt_is_susp pt) (wrap g2 v0 inner) (g2 * v0) in
+            cb_vals (fst wrapped) rest borrowed fname (add k 1) (List:Cons (rst wrapped * acc)) ;
+;
+
+let borrowed_at : List Bool -> Int -> Bool
+    = @ bs, i -> maybe_val Bool:False (list_at bs i) ;
+;
+
+let is_fn_ty : Mir:MTy -> Bool
+    = @ ? Mir:MTy:MFn _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let emit_callback_entry : Gen -> Int -> String -> Gen
+    = @ g, decl, func ->
+        let dm0 = list_at (Mir:mprogram_foreign (g_prog g)) decl in
+        let dm1 = maybe_val (Maybe:Nil) dm0 in
+        let d = maybe_val (Ffi:Foreign:Foreign ("" * "" * "" * [] * Ffi:CTy:CUnit * Bool:False)) dm1 in
+        let p0 = maybe_val (Ffi:CTy:CUnit) (list_at (foreign_params d) 0) in
+        let sig = ((let m : Ffi:CTy -> (List Ffi:CTy * Ffi:CTy) =
+            @ ? Ffi:CTy:CCallback (Ffi:CTy:Sig (ps * rt)) -> (ps * rt)
+              ? _ -> ([] * Ffi:CTy:CUnit) ; in m) p0) in
+        let mf = maybe_val (Mir:MFunc:MFunc ("" * [] * [] * Mir:MTy:MUnit * Bool:False * Mir:MTerm:ERet (Mir:MAtom:AUnit) * Maybe:Nil)) (find_mfunc (Mir:mprogram_funcs (g_prog g)) func) in
+        let i32t = ty_i32 in
+        let f64t = ty_f64 in
+        let params = Mir:mfunc_params mf in
+        let cparams = List:Cons (ty_ptr * map (@ p -> cb_param_ty g 1 (rst p) ;) (drop_n params 1)) in
+        let sret = rst sig in
+        let cret = ((let m : Ffi:CTy -> String =
+            @ ? Ffi:CTy:CUnit -> ty_void
+              ? Ffi:CTy:CF32 -> ty_f64
+              ? Ffi:CTy:CF64 -> ty_f64
+              ? _ -> ty_i32 ; in m) sret) in
+        let g0 = start_fn g (concat "iota_cb" (show decl)) cret cparams in
+        let cb = cb_vals g0 params (Mir:mfunc_borrowed mf) func 0 [] in
+        let g1 = fst cb in
+        let vals = rst cb in
+        let rty = Mir:mfunc_ret mf in
+        let call = call_direct g1 Bool:True (lty g1 rty) (quote_name func) vals in
+        let g2 = fst call in
+        let rm = rst call in
+        let g3 = drop_borrowed g2 vals (map (@ p -> rst p ;) params) (Mir:mfunc_borrowed mf) 0 Bool:True in
+        let r0 = maybe_val unit_val rm in
+        let r1 = ((let m : Mir:MTy -> (Gen * Val) =
+            @ ? Mir:MTy:MSusp inner ->
+                cond (maybe_present rm)
+                    (let fr = force_one g3 r0 inner in (fst fr * rst fr))
+                    (g3 * r0)
+              ? _ -> (g3 * r0) ; in m) rty) in
+        let g4 = fst r1 in
+        let rv = rst r1 in
+        ((let m : Ffi:CTy -> Gen =
+            @ ? Ffi:CTy:CUnit -> finish_fn (ret_void g4)
+              ? Ffi:CTy:CF32 -> finish_fn (ret_val g4 rv)
+              ? Ffi:CTy:CF64 -> finish_fn (ret_val g4 rv)
+              ? _ ->
+                let z = zext_or_cast g4 rv ty_i32 in
+                finish_fn (ret_val (fst z) (rst z)) ; in m) sret) ;
+;
+
+let gen_callbacks : Gen -> List (Int * String) -> Gen
+    = @ ? g, [] -> g
+        ? g, List:Cons ((decl * func) * rest) ->
+            let g1 = emit_callback_entry g decl func in
+            gen_callbacks (drain g1) rest ;
+;
+
+let emit_main : Gen -> Gen
+    = @ g ->
+        let prog = g_prog g in
+        let entry = Mir:mprogram_entry prog in
+        let entry_ret = Mir:mprogram_entry_ret prog in
+        let entry_mf = maybe_val
+            (Mir:MFunc:MFunc (entry * [] * [] * entry_ret * Bool:False
+                * Mir:MTerm:ERet (Mir:MAtom:AUnit) * Maybe:Nil))
+            (find_mfunc (Mir:mprogram_funcs prog) entry) in
+        let entry_fn_ret = Mir:mfunc_ret entry_mf in
+        let g0 = start_fn g Abi:iota_main ty_i32 [] in
+        let call = call_direct g0 Bool:True (lty g0 entry_fn_ret) (quote_name entry) [] in
+        let g1 = fst call in
+        let r0 = maybe_val unit_val (rst call) in
+        let r1 = ((let m : Mir:EntryKind -> (Gen * Val) =
+            @ ? Mir:EntryKind:EKAction ->
+                let world = imm_encode g1 unit_val (Mir:MTy:MUnit) in
+                apply_closure (fst world) r0 (rst world) entry_ret
+              ? _ -> (g1 * r0) ; in m) (Mir:mprogram_entry_kind prog)) in
+        let g2 = fst r1 in
+        let rv = rst r1 in
+        ((let m : Mir:MTy -> Gen =
+            @ ? Mir:MTy:MInt -> finish_fn (ret_val g2 rv)
+              ? t ->
+                let g3 = drop_v g2 rv t in
+                finish_fn (ret_val g3 (i32c 0)) ; in m) entry_ret) ;
+;
+
+let render_module : Gen -> String
+    = @ g ->
+        let decls = reverse (g_decls g) in
+        let globals = reverse (g_globals g) in
+        let defs = reverse (g_defs g) in
+        join_lines (append (append decls globals) defs) ;
+;
+
+let generate : Gen -> Gen
+    = @ g ->
+        let prog = g_prog g in
+        let g0 = setup_sigs g (Mir:mprogram_funcs prog) in
+        let g1 = gen_funcs g0 (Mir:mprogram_funcs prog) in
+        let g2 = cond (is_nil_list (Mir:mprogram_callbacks prog))
+            g1
+            (let gd = drain (emit_ffi_drop_clo g1) in
+             gen_callbacks gd (Mir:mprogram_callbacks prog)) in
+        emit_main g2 ;
+;
+
+export emit
+let emit : Mir:MProgram -> String
+    = @ prog ->
+        let facts = Mir:Facts:Facts (Mir:mprogram_datas prog) in
+        let g0 = Gen:Gen (prog * facts * HashMap:empty * [] * [] * [] * HashMap:empty
+            * [] * [] * [] * 0 * Maybe:Nil * Maybe:Nil * [] * [] * [] * Maybe:Nil) in
+        render_module (generate g0) ;
+;
+
+# ---- end ----

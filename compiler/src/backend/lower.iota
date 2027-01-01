@@ -147,7 +147,7 @@ let atom
 
 let head
     : LowerBase:Low -> LowerBase:Frame -> Ir:Atom -> List (String * Mir:MTy * Mir:MTerm)
-      -> Either String (LowerBase:Low * LowerBase:Frame * List (String * Mir:MTy * Mir:MTerm) * LowerBase:Head)
+      -> Either String (LowerBase:Low * LowerBase:Frame * List (String * Mir:MTy * Mir:MTerm) * LowerBase:LowerHead)
     = @ l, fr, f, pre ->
         ((let ml51 = @ ? Ir:Atom:AGlobal (g * t) ->
                 LowerBase:and_then (@ rp ->
@@ -159,19 +159,19 @@ let head
                             let fr2 = fst (rst rga) in
                             let pre2 = fst (rst (rst rga)) in
                             let ma = rst (rst (rst rga)) in
-                            Either:Right (l2 * fr2 * pre2 * LowerBase:Head:HeadClosure ma) ;
+                            Either:Right (l2 * fr2 * pre2 * LowerBase:LowerHead:HeadClosure ma) ;
                         ) (global_atom l1 fr g t pre))
-                        (Either:Right (l1 * fr * pre * LowerBase:Head:HeadPap p)) ;
+                        (Either:Right (l1 * fr * pre * LowerBase:LowerHead:HeadPap p)) ;
                 ) (pap_for l g t)
             ? Ir:Atom:AVar n ->
-                ((let ml52 = @ ? Maybe:Val p -> Either:Right (l * fr * pre * LowerBase:Head:HeadPap p)
+                ((let ml52 = @ ? Maybe:Val p -> Either:Right (l * fr * pre * LowerBase:LowerHead:HeadPap p)
                     ? Maybe:Nil ->
                         LowerBase:and_then (@ ra ->
                             let l1 = fst ra in
                             let fr1 = fst (rst ra) in
                             let pre1 = fst (rst (rst ra)) in
                             let ma = rst (rst (rst ra)) in
-                            Either:Right (l1 * fr1 * pre1 * LowerBase:Head:HeadClosure ma) ;
+                            Either:Right (l1 * fr1 * pre1 * LowerBase:LowerHead:HeadClosure ma) ;
                         ) (atom l fr f pre) ; in ml52) (HashMap:get n (LowerBase:fr_pap fr)))
             ? _ -> Either:Left "a literal was applied as a function" ; in ml51) f) ;
 ;
@@ -298,14 +298,14 @@ let unwrap_val
 ;
 
 let apply_head
-    : LowerBase:Low -> LowerBase:Frame -> LowerBase:Head -> Mir:MAtom -> List (String * Mir:MTy * Mir:MTerm)
+    : LowerBase:Low -> LowerBase:Frame -> LowerBase:LowerHead -> Mir:MAtom -> List (String * Mir:MTy * Mir:MTerm)
       -> Either String (LowerBase:Low * LowerBase:Frame * LowerBase:VR * List (String * Mir:MTy * Mir:MTerm))
-    = @ ? l, fr, LowerBase:Head:HeadPap p, ma, pre ->
+    = @ ? l, fr, LowerBase:LowerHead:HeadPap p, ma, pre ->
             let p2 = LowerBase:with_pap_args (append (LowerBase:pap_args p) [ma]) p in
             cond (eq (len (LowerBase:pap_args p2)) (len (LowerBase:pap_ptys p2)))
                 (Either:Right (l * fr * LowerBase:VR:VRValue (Mir:MTerm:VCall (LowerBase:pap_func p2 * LowerBase:pap_args p2)) * pre))
                 (Either:Right (l * fr * LowerBase:VR:VRPap p2 * pre))
-        ? l, fr, LowerBase:Head:HeadClosure mf, ma, pre ->
+        ? l, fr, LowerBase:LowerHead:HeadClosure mf, ma, pre ->
             Either:Right (l * fr * LowerBase:VR:VRValue (Mir:MTerm:VApply (mf * ma)) * pre) ;
 ;
 

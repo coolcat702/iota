@@ -1,0 +1,49 @@
+module Abi |=
+
+# The names generated code uses to talk to the C runtime (`runtime/iota_rt.c`,
+# `src/backend/abi.rs`). `codegen.iota` refers to these values, and the C file
+# defines the same symbols.
+
+export rt_alloc
+let rt_alloc : String = "rt_alloc";
+export rt_free
+let rt_free : String = "rt_free";
+export rt_fail
+let rt_fail : String = "rt_fail";
+export rt_idiv
+let rt_idiv : String = "rt_idiv";
+export rt_imod
+let rt_imod : String = "rt_imod";
+export rt_show_int
+let rt_show_int : String = "rt_show_int";
+export rt_show_float
+let rt_show_float : String = "rt_show_float";
+export rt_float_repr
+let rt_float_repr : String = "rt_float_repr";
+export rt_getln
+let rt_getln : String = "rt_getln";
+export rt_sb_new
+let rt_sb_new : String = "rt_sb_new";
+export rt_sb_push
+let rt_sb_push : String = "rt_sb_push";
+export rt_print_sb
+let rt_print_sb : String = "rt_print_sb";
+export rt_ftoi
+let rt_ftoi : String = "rt_ftoi";
+
+# The program entry the runtime's `main` calls.
+export iota_main
+let iota_main : String = "iota_main";
+
+# Helper functions the code generator emits into the module itself.
+export fn_from_buf
+let fn_from_buf : String = "iota.from_buf";
+export fn_print_list
+let fn_print_list : String = "iota.print_list";
+export fn_to_sb
+let fn_to_sb : String = "iota.to_sb";
+
+export msg_blackhole
+let msg_blackhole : String = "a value depends on itself (infinite loop)";
+export msg_no_match
+let msg_no_match : String = "non-exhaustive pattern match";

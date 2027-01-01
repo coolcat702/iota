@@ -224,20 +224,20 @@ let Tbl : Type = HashMap String Mod;
 
 # the names of the modules (sorted), and the type names of the program; the module we are in and
 # the ones around it
-let Env : Type
-    = Env
-& Env : (HashMap String Mod * List String * HashSet String * String * List String) -> Env
+let VisibilityEnv : Type
+    = VisibilityEnv
+& VisibilityEnv : (HashMap String Mod * List String * HashSet String * String * List String) -> VisibilityEnv
 ;
 
 
-let e_tbl : Env -> HashMap String Mod = @ ? Env:Env (t * _ * _ * _ * _) -> t;;
-let e_names : Env -> List String = @ ? Env:Env (_ * n * _ * _ * _) -> n;;
-let e_known : Env -> HashSet String = @ ? Env:Env (_ * _ * k * _ * _) -> k;;
-let e_cur : Env -> String = @ ? Env:Env (_ * _ * _ * c * _) -> c;;
-let e_encl : Env -> List String = @ ? Env:Env (_ * _ * _ * _ * e) -> e;;
+let e_tbl : VisibilityEnv -> HashMap String Mod = @ ? VisibilityEnv:VisibilityEnv (t * _ * _ * _ * _) -> t;;
+let e_names : VisibilityEnv -> List String = @ ? VisibilityEnv:VisibilityEnv (_ * n * _ * _ * _) -> n;;
+let e_known : VisibilityEnv -> HashSet String = @ ? VisibilityEnv:VisibilityEnv (_ * _ * k * _ * _) -> k;;
+let e_cur : VisibilityEnv -> String = @ ? VisibilityEnv:VisibilityEnv (_ * _ * _ * c * _) -> c;;
+let e_encl : VisibilityEnv -> List String = @ ? VisibilityEnv:VisibilityEnv (_ * _ * _ * _ * e) -> e;;
 
-let enter : String -> Env -> Env
-    = @ ? n, Env:Env (t * ns * k * c * e) -> Env:Env (t * ns * k * n * cons c e)
+let enter : String -> VisibilityEnv -> VisibilityEnv
+    = @ ? n, VisibilityEnv:VisibilityEnv (t * ns * k * c * e) -> VisibilityEnv:VisibilityEnv (t * ns * k * n * cons c e)
     ;
 ;
 
@@ -374,29 +374,29 @@ let Res : Type
 ;
 
 
-let is_own : Env -> String -> Bool
+let is_own : VisibilityEnv -> String -> Bool
     = @env, m -> or (eq m (e_cur env)) (elem m (e_encl env));
 ;
 
-let module_of : Env -> String -> Maybe Mod
+let module_of : VisibilityEnv -> String -> Maybe Mod
     = @env, d -> HashMap:get d (e_tbl env);
 ;
 
-let has_module : Env -> String -> Bool
+let has_module : VisibilityEnv -> String -> Bool
     = @env, d -> HashMap:member d (e_tbl env);
 ;
 
-let in_module : Env -> String -> List String -> List RefKind -> List Cand
+let in_module : VisibilityEnv -> String -> List String -> List RefKind -> List Cand
     = @env, d, rest, kinds -> in_module_of env d (module_of env d) rest kinds;
 ;
 
-let in_module_of : Env -> String -> Maybe Mod -> List String -> List RefKind -> List Cand
+let in_module_of : VisibilityEnv -> String -> Maybe Mod -> List String -> List RefKind -> List Cand
     = @ ? _, _, Maybe:Nil, _, _ -> []
         ? env, d, Maybe:Val dm, rest, kinds -> in_rest env d dm (is_own env d) rest kinds
     ;
 ;
 
-let in_rest : Env -> String -> Mod -> Bool -> List String -> List RefKind -> List Cand
+let in_rest : VisibilityEnv -> String -> Mod -> Bool -> List String -> List RefKind -> List Cand
     = @ ? env, d, dm, own, List:Cons (x * []), kinds -> in_name d dm own x kinds (lookup dm x kinds)
         ? env, d, dm, own, List:Cons (t * List:Cons (c * [])), kinds -> cond (ctor_of dm t c) [Cand:Cand (d * [t] * or own (exported t dm))]
                                                  (in_next env d dm own [t, c] kinds)
@@ -417,14 +417,14 @@ let in_name : String -> Mod -> Bool -> String -> List RefKind -> Maybe Bool -> L
     ;
 ;
 
-let in_next : Env -> String -> Mod -> Bool -> List String -> List RefKind -> List Cand
+let in_next : VisibilityEnv -> String -> Mod -> Bool -> List String -> List RefKind -> List Cand
     = @ ? env, _, dm, own, List:Cons (next * tail), kinds ->
             cond (and (has_module env next) (or own (exported next dm))) (in_module env next tail kinds) []
         ? _, _, _, _, [], _ -> []
     ;
 ;
 
-let resolve : Env -> List String -> List String -> List RefKind -> Res
+let resolve : VisibilityEnv -> List String -> List String -> List RefKind -> Res
     = @env, ls, q, kinds -> resolve_by env ls q kinds (single q);
 ;
 
@@ -435,20 +435,20 @@ let single : List String -> Maybe String
     ;
 ;
 
-let resolve_by : Env -> List String -> List String -> List RefKind -> Maybe String -> Res
+let resolve_by : VisibilityEnv -> List String -> List String -> List RefKind -> Maybe String -> Res
     = @ ? env, ls, _, kinds, Maybe:Val name -> resolve_name env ls name kinds
         ? env, _, q, kinds, Maybe:Nil -> resolve_qualified env q kinds
     ;
 ;
 
-let resolve_name : Env -> List String -> String -> List RefKind -> Res
+let resolve_name : VisibilityEnv -> List String -> String -> List RefKind -> Res
     = @env, ls, name, kinds ->
         cond (elem name ls) (Res:ROk Maybe:Nil)
         (cond (own_name env name kinds) (Res:ROk Maybe:Nil)
               (prelude_step env name kinds));
 ;
 
-let own_name : Env -> String -> List RefKind -> Bool
+let own_name : VisibilityEnv -> String -> List RefKind -> Bool
     = @env, name, kinds -> own_name_in (module_of env (e_cur env)) name kinds;
 ;
 
@@ -458,18 +458,18 @@ let own_name_in : Maybe Mod -> String -> List RefKind -> Bool
     ;
 ;
 
-let prelude_step : Env -> String -> List RefKind -> Res
+let prelude_step : VisibilityEnv -> String -> List RefKind -> Res
     = @env, name, kinds -> cond (eq (e_cur env) "Prelude") (globals env name kinds Maybe:Nil)
         (prelude_hit env name kinds (module_of env "Prelude"));
 ;
 
-let prelude_hit : Env -> String -> List RefKind -> Maybe Mod -> Res
+let prelude_hit : VisibilityEnv -> String -> List RefKind -> Maybe Mod -> Res
     = @ ? env, name, kinds, Maybe:Nil -> globals env name kinds Maybe:Nil
         ? env, name, kinds, Maybe:Val p -> prelude_found env name kinds p (lookup p name kinds)
     ;
 ;
 
-let prelude_found : Env -> String -> List RefKind -> Mod -> Maybe Bool -> Res
+let prelude_found : VisibilityEnv -> String -> List RefKind -> Mod -> Maybe Bool -> Res
     = @ ? env, name, kinds, _, Maybe:Nil -> globals env name kinds Maybe:Nil
         ? env, name, kinds, p, Maybe:Val exp ->
             cond exp (Res:ROk (Maybe:Val ("Prelude" * export_names p name kinds)))
@@ -478,12 +478,12 @@ let prelude_found : Env -> String -> List RefKind -> Mod -> Maybe Bool -> Res
 ;
 
 # types, classes, constructors and methods are global names
-let globals : Env -> String -> List RefKind -> Maybe (String * List String) -> Res
+let globals : VisibilityEnv -> String -> List RefKind -> Maybe (String * List String) -> Res
     = @env, name, kinds, private ->
         scan env name (filter (@k -> not (is_value_kind k);) kinds) private (e_names env);
 ;
 
-let scan : Env -> String -> List RefKind -> Maybe (String * List String) -> List String -> Res
+let scan : VisibilityEnv -> String -> List RefKind -> Maybe (String * List String) -> List String -> Res
     = @ ? _, _, _, Maybe:Nil, [] -> Res:RUnknown
         ? _, _, _, Maybe:Val (d * names), [] -> Res:RPrivate (d * names)
         ? env, name, kinds, private, List:Cons (d * rest) ->
@@ -492,7 +492,7 @@ let scan : Env -> String -> List RefKind -> Maybe (String * List String) -> List
     ;
 ;
 
-let scan_hit : Env -> String -> List RefKind -> Maybe (String * List String) -> String -> List String -> Maybe Bool -> Res
+let scan_hit : VisibilityEnv -> String -> List RefKind -> Maybe (String * List String) -> String -> List String -> Maybe Bool -> Res
     = @ ? env, name, kinds, private, _, rest, Maybe:Nil -> scan env name kinds private rest
         ? env, name, kinds, private, d, rest, Maybe:Val exp ->
             cond exp (Res:ROk (Maybe:Val (d * export_names (HashMap:get_or no_mod d (e_tbl env)) name kinds)))
@@ -506,7 +506,7 @@ let keep_first : Maybe (String * List String) -> String * List String -> Maybe (
     ;
 ;
 
-let resolve_qualified : Env -> List String -> List RefKind -> Res
+let resolve_qualified : VisibilityEnv -> List String -> List RefKind -> Res
     = @ ? env, List:Cons (m * rest), kinds ->
             pick (append (in_module env m rest kinds) (ctor_cands env (List:Cons (m * rest))))
         ? _, [], _ -> Res:RUnknown
@@ -514,13 +514,13 @@ let resolve_qualified : Env -> List String -> List RefKind -> Res
 ;
 
 # `Type:Ctor`: any module with that constructor
-let ctor_cands : Env -> List String -> List Cand
+let ctor_cands : VisibilityEnv -> List String -> List Cand
     = @ ? env, List:Cons (t * List:Cons (c * [])) -> cat_cands (map (@d -> ctor_cand env d t c;) (e_names env))
         ? _, _ -> []
     ;
 ;
 
-let ctor_cand : Env -> String -> String -> String -> List Cand
+let ctor_cand : VisibilityEnv -> String -> String -> String -> List Cand
     = @env, d, t, c -> cond (ctor_of (HashMap:get_or no_mod d (e_tbl env)) t c)
         [Cand:Cand (d * [t] * or (is_own env d) (exported t (HashMap:get_or no_mod d (e_tbl env))))] [];
 ;
@@ -563,7 +563,7 @@ let first_or_last : List String -> List String -> String
     ;
 ;
 
-let check_ref : Env -> List String -> List String -> List RefKind -> Lexer:Span -> List Diagnostic
+let check_ref : VisibilityEnv -> List String -> List String -> List RefKind -> Lexer:Span -> List Diagnostic
     = @env, ls, q, kinds, sp -> ref_result q sp (resolve env ls q kinds);
 ;
 
@@ -574,7 +574,7 @@ let ref_result : List String -> Lexer:Span -> Res -> List Diagnostic
     ;
 ;
 
-let check_name : Env -> String -> List RefKind -> Lexer:Span -> List Diagnostic
+let check_name : VisibilityEnv -> String -> List RefKind -> Lexer:Span -> List Diagnostic
     = @env, name, kinds, sp -> check_ref env [] (Str:split ':' name) kinds sp;
 ;
 
@@ -584,17 +584,17 @@ let concat_all : List (List Diagnostic) -> List Diagnostic
     ;
 ;
 
-let walk_all : Env -> Lexer:Span -> List String -> List Ast:Expr -> List Diagnostic
+let walk_all : VisibilityEnv -> Lexer:Span -> List String -> List Ast:Expr -> List Diagnostic
     = @env, sp, ls, es -> concat_all (map (walk env sp ls) es);
 ;
 
-let walk_opt : Env -> Lexer:Span -> List String -> Maybe Ast:Expr -> List Diagnostic
+let walk_opt : VisibilityEnv -> Lexer:Span -> List String -> Maybe Ast:Expr -> List Diagnostic
     = @ ? _, _, _, Maybe:Nil -> []
         ? env, sp, ls, Maybe:Val e -> walk env sp ls e
     ;
 ;
 
-let walk2 : Env -> Lexer:Span -> List String -> Ast:Expr -> Ast:Expr -> List Diagnostic
+let walk2 : VisibilityEnv -> Lexer:Span -> List String -> Ast:Expr -> Ast:Expr -> List Diagnostic
     = @env, sp, ls, a, b -> append (walk env sp ls a) (walk env sp ls b);
 ;
 
@@ -612,7 +612,7 @@ let is_inferred_q : Ast:Qualified -> Bool
     ;
 ;
 
-let walk : Env -> Lexer:Span -> List String -> Ast:Expr -> List Diagnostic
+let walk : VisibilityEnv -> Lexer:Span -> List String -> Ast:Expr -> List Diagnostic
     = @ ? env, sp, ls, Ast:Expr:Qual q -> cond (is_inferred_q q) [] (check_ref env ls q expr_kinds sp)
         ? env, sp, ls, Ast:Expr:Lit (Ast:Literal:LCtor q) -> cond (is_inferred_q q) [] (check_ref env ls q expr_kinds sp)
         ? _, _, _, Ast:Expr:Lit _ -> []
@@ -638,22 +638,22 @@ let walk : Env -> Lexer:Span -> List String -> Ast:Expr -> List Diagnostic
     ;
 ;
 
-let walk_clause : Env -> Lexer:Span -> List String -> (List Ast:Pattern * Ast:Expr) -> List Diagnostic
+let walk_clause : VisibilityEnv -> Lexer:Span -> List String -> (List Ast:Pattern * Ast:Expr) -> List Diagnostic
     = @env, sp, ls, clause -> walk_clause_in env sp (patterns env sp ls (fst clause)) (rst clause);
 ;
 
-let walk_clause_in : Env -> Lexer:Span -> (List String * List Diagnostic) -> Ast:Expr -> List Diagnostic
+let walk_clause_in : VisibilityEnv -> Lexer:Span -> (List String * List Diagnostic) -> Ast:Expr -> List Diagnostic
     = @env, sp, bound, rhs -> append (rst bound) (walk env sp (fst bound) rhs);
 ;
 
 # the variables the patterns bind, and what is wrong in them
-let patterns : Env -> Lexer:Span -> List String -> List Ast:Pattern -> (List String * List Diagnostic)
+let patterns : VisibilityEnv -> Lexer:Span -> List String -> List Ast:Pattern -> (List String * List Diagnostic)
     = @ ? _, _, ls, [] -> (ls * [])
         ? env, sp, ls, List:Cons (p * rest) -> patterns_step env sp rest (pattern env sp ls p)
     ;
 ;
 
-let patterns_step : Env -> Lexer:Span -> List Ast:Pattern -> (List String * List Diagnostic) -> (List String * List Diagnostic)
+let patterns_step : VisibilityEnv -> Lexer:Span -> List Ast:Pattern -> (List String * List Diagnostic) -> (List String * List Diagnostic)
     = @env, sp, rest, first -> then_patterns (rst first) (patterns env sp (fst first) rest);
 ;
 
@@ -661,7 +661,7 @@ let then_patterns : List Diagnostic -> (List String * List Diagnostic) -> (List 
     = @d1, later -> (fst later * append d1 (rst later));
 ;
 
-let pattern : Env -> Lexer:Span -> List String -> Ast:Pattern -> (List String * List Diagnostic)
+let pattern : VisibilityEnv -> Lexer:Span -> List String -> Ast:Pattern -> (List String * List Diagnostic)
     = @ ? _, _, ls, Ast:Pattern:Hole -> (ls * [])
         ? _, _, ls, Ast:Pattern:Var v -> (cons v ls * [])
         ? env, sp, ls, Ast:Pattern:Lit (Ast:Literal:LCtor q) ->
@@ -676,30 +676,30 @@ let pattern : Env -> Lexer:Span -> List String -> Ast:Pattern -> (List String * 
     ;
 ;
 
-let constraint_errors : Env -> Lexer:Span -> Ast:Constraint -> List Diagnostic
+let constraint_errors : VisibilityEnv -> Lexer:Span -> Ast:Constraint -> List Diagnostic
     = @ ? env, sp, Ast:Constraint:Constraint (_ * classes * _ * kind) ->
             append (concat_all (map (@c -> check_name env c class_kinds sp;) classes)) (kind_errors env sp kind)
     ;
 ;
 
 # `(l : List Int)`: the names in a type written as the binder's annotation
-let kind_errors : Env -> Lexer:Span -> Maybe Ast:Kind -> List Diagnostic
+let kind_errors : VisibilityEnv -> Lexer:Span -> Maybe Ast:Kind -> List Diagnostic
     = @ ? env, sp, Maybe:Val (Ast:Kind:Term ann) -> walk env sp [] ann
         ? _, _, _ -> []
     ;
 ;
 
-let constraints : Env -> Lexer:Span -> List Ast:Constraint -> List Diagnostic
+let constraints : VisibilityEnv -> Lexer:Span -> List Ast:Constraint -> List Diagnostic
     = @env, sp, cs -> concat_all (map (constraint_errors env sp) cs);
 ;
 
-let binding : Env -> List String -> Ast:Binding -> List Diagnostic
+let binding : VisibilityEnv -> List String -> Ast:Binding -> List Diagnostic
     = @ ? env, ls, Ast:Binding:Binding (name * sp * cs * typ * value * withs * _) ->
             binding_in env sp (append (map binding_name withs) ls) ls cs typ value withs
     ;
 ;
 
-let binding_in : Env -> Lexer:Span -> List String -> List String -> List Ast:Constraint -> Ast:Typ -> Maybe Ast:Expr -> List Ast:Binding -> List Diagnostic
+let binding_in : VisibilityEnv -> Lexer:Span -> List String -> List String -> List Ast:Constraint -> Ast:Typ -> Maybe Ast:Expr -> List Ast:Binding -> List Diagnostic
     = @env, sp, inner, ls, cs, typ, value, withs ->
         append (constraints env sp cs)
         (append (walk env sp ls typ)
@@ -708,12 +708,12 @@ let binding_in : Env -> Lexer:Span -> List String -> List String -> List Ast:Con
 ;
 
 # a `type` declaration: the arms that declare a constructor are checked by their fields
-let type_def : Env -> Lexer:Span -> String -> Ast:Typ -> List Diagnostic
+let type_def : VisibilityEnv -> Lexer:Span -> String -> Ast:Typ -> List Diagnostic
     = @env, sp, own, body -> cond (is_clauses body) (walk env sp [] body)
         (concat_all (map (ctor_arm env sp own) (sum_arms body)));
 ;
 
-let ctor_arm : Env -> Lexer:Span -> String -> Ast:Typ -> List Diagnostic
+let ctor_arm : VisibilityEnv -> Lexer:Span -> String -> Ast:Typ -> List Diagnostic
     = @env, sp, own, arm -> cond (is_none_s (ctor_arm_name arm (e_known env) own))
         (walk env sp [] arm) (ctor_fields env sp (strip_annot arm) (annot_result arm));
 ;
@@ -730,17 +730,17 @@ let annot_result : Ast:Typ -> Maybe Ast:Typ
     ;
 ;
 
-let ctor_fields : Env -> Lexer:Span -> Ast:Typ -> Maybe Ast:Typ -> List Diagnostic
+let ctor_fields : VisibilityEnv -> Lexer:Span -> Ast:Typ -> Maybe Ast:Typ -> List Diagnostic
     = @env, sp, inner, result -> append (field_args env sp inner) (walk_opt env sp [] result);
 ;
 
-let field_args : Env -> Lexer:Span -> Ast:Typ -> List Diagnostic
+let field_args : VisibilityEnv -> Lexer:Span -> Ast:Typ -> List Diagnostic
     = @ ? env, sp, Ast:Expr:TApp (f * a) -> append (walk env sp [] a) (field_args env sp f)
         ? _, _, _ -> []
     ;
 ;
 
-let export_errors : Env -> Lexer:Span -> Ast:Qualified -> List Diagnostic
+let export_errors : VisibilityEnv -> Lexer:Span -> Ast:Qualified -> List Diagnostic
     = @ ? env, sp, List:Cons (x * []) -> cond (export_defined env x) []
             [Diagnostic:Diagnostic (concat "cannot export `" (concat x (concat "`: module `" (concat (e_cur env) "` defines no such name")))
                          * "only a name defined in this module, an alias made by `import .. as ..`, or an imported module can be exported"
@@ -749,7 +749,7 @@ let export_errors : Env -> Lexer:Span -> Ast:Qualified -> List Diagnostic
     ;
 ;
 
-let export_defined : Env -> String -> Bool
+let export_defined : VisibilityEnv -> String -> Bool
     = @env, x -> or (has_module env x) (defined_here (module_of env (e_cur env)) x);
 ;
 
@@ -759,11 +759,11 @@ let defined_here : Maybe Mod -> String -> Bool
     ;
 ;
 
-let check_item : Env -> Ast:Item -> List Diagnostic
+let check_item : VisibilityEnv -> Ast:Item -> List Diagnostic
     = @env, it -> check_top env (rst it) (fst it);
 ;
 
-let check_top : Env -> Lexer:Span -> Ast:TopLevel -> List Diagnostic
+let check_top : VisibilityEnv -> Lexer:Span -> Ast:TopLevel -> List Diagnostic
     = @ ? env, _, Ast:TopLevel:Module (name * body) -> concat_all (map (check_item (enter name env)) body)
         ? env, _, Ast:TopLevel:Bind b -> binding env [] b
         ? env, sp, Ast:TopLevel:TypeDef (name * _ * body * _) -> type_def env sp (join_q name) body
@@ -780,7 +780,7 @@ let check_top : Env -> Lexer:Span -> Ast:TopLevel -> List Diagnostic
     ;
 ;
 
-let class_method : Env -> Ast:Binding -> List Diagnostic
+let class_method : VisibilityEnv -> Ast:Binding -> List Diagnostic
     = @ ? env, Ast:Binding:Binding (_ * sp * cs * typ * _) -> append (constraints env sp cs) (walk env sp [] typ)
     ;
 ;
@@ -791,18 +791,18 @@ let check : Ast:Program -> List Diagnostic
     = @items -> check_all (build_env items) items;
 ;
 
-let build_env : Ast:Program -> Env
+let build_env : Ast:Program -> VisibilityEnv
     = @items -> build_env_of (collect_types (HashSet:from_list builtin_types) items) items;
 ;
 
-let build_env_of : HashSet String -> Ast:Program -> Env
+let build_env_of : HashSet String -> Ast:Program -> VisibilityEnv
     = @known, items -> env_of known (collect known "" HashMap:empty items);
 ;
 
-let env_of : HashSet String -> HashMap String Mod -> Env
-    = @known, tbl -> Env:Env (tbl * Sort:sort (map fst (HashMap:to_list tbl)) * known * "" * []);
+let env_of : HashSet String -> HashMap String Mod -> VisibilityEnv
+    = @known, tbl -> VisibilityEnv:VisibilityEnv (tbl * Sort:sort (map fst (HashMap:to_list tbl)) * known * "" * []);
 ;
 
-let check_all : Env -> Ast:Program -> List Diagnostic
+let check_all : VisibilityEnv -> Ast:Program -> List Diagnostic
     = @env, items -> concat_all (map (check_item env) items);
 ;

@@ -64,8 +64,8 @@ let Folded : Type
 & FoldStr : String -> Folded
 ;
 
-export Binds
-let Binds : Type = List (String * Types:Ty * Ir:Itm);
+export OptBinds
+let OptBinds : Type = List (String * Types:Ty * Ir:Itm);
 
 let SubstMap : Type = HashMap String Ir:Atom;
 let FactMap : Type = HashMap String Fact;
@@ -101,7 +101,7 @@ let ctx_inline : OptCtx -> Bool
 # Working state for one `simplify` call: substitution, facts, emitted lets (forward order),
 # CSE table, and whether anything changed.
 let Sim : Type = Sim
-& Sim : (SubstMap * FactMap * Binds * CseMap * Bool * OptCtx) -> Sim
+& Sim : (SubstMap * FactMap * OptBinds * CseMap * Bool * OptCtx) -> Sim
 ;
 
 let sim_subst : Sim -> SubstMap
@@ -110,7 +110,7 @@ let sim_subst : Sim -> SubstMap
 let sim_facts : Sim -> FactMap
     = @ ? Sim:Sim (_ * m * _ * _ * _ * _) -> m ;
 ;
-let sim_out : Sim -> Binds
+let sim_out : Sim -> OptBinds
     = @ ? Sim:Sim (_ * _ * m * _ * _ * _) -> m ;
 ;
 let sim_cse : Sim -> CseMap
@@ -125,7 +125,7 @@ let with_sim_subst : SubstMap -> Sim -> Sim
 let with_sim_facts : FactMap -> Sim -> Sim
     = @ ? m, Sim:Sim (a * _ * c * d * e * f) -> Sim:Sim (a * m * c * d * e * f) ;
 ;
-let with_sim_out : Binds -> Sim -> Sim
+let with_sim_out : OptBinds -> Sim -> Sim
     = @ ? m, Sim:Sim (a * b * _ * d * e * f) -> Sim:Sim (a * b * m * d * e * f) ;
 ;
 let with_sim_cse : CseMap -> Sim -> Sim
@@ -311,19 +311,19 @@ let expr_size : Ir:Itm -> Int
         ? _ -> 0 ;
 ;
 
-let flatten_go : Ir:Itm -> Binds -> (Binds * Ir:Itm)
+let flatten_go : Ir:Itm -> OptBinds -> (OptBinds * Ir:Itm)
     = @ ? Ir:Itm:ELet (x * t * v * rest), acc ->
             flatten_go rest (List:Cons ((x * t * v) * acc))
         ? tail, acc -> (reverse acc * tail) ;
 ;
 
 export flatten
-let flatten : Ir:Itm -> (Binds * Ir:Itm)
+let flatten : Ir:Itm -> (OptBinds * Ir:Itm)
     = @ e -> flatten_go e [] ;
 ;
 
 export rebuild
-let rebuild : Binds -> Ir:Itm -> Ir:Itm
+let rebuild : OptBinds -> Ir:Itm -> Ir:Itm
     = @ ? [], tail -> tail
         ? List:Cons ((x * t * v) * rest), tail ->
             Ir:Itm:ELet (x * t * v * rebuild rest tail) ;
@@ -802,7 +802,7 @@ let subst_value : Ir:Itm -> SubstMap -> Ir:Itm
         ? other, _ -> other ;
 ;
 
-let dce_loop : Binds -> HashSet String -> Binds -> Bool -> (Binds * Bool)
+let dce_loop : OptBinds -> HashSet String -> OptBinds -> Bool -> (OptBinds * Bool)
     = @ ? [], _, acc, ch -> (acc * ch)
         ? List:Cons ((x * t * v) * rest), live, acc, ch ->
             cond (HashSet:member x live)
@@ -1007,7 +1007,7 @@ let cheap_tail : Ir:Itm -> HashMap String Int -> HashMap String (String * Int) -
 ;
 
 let add_tail_apps : Ir:Atom -> Types:Ty -> List (String * Types:Ty) -> Int ->
-        (Binds * Ir:Atom * Int)
+        (OptBinds * Ir:Atom * Int)
     = @ ? a, _, [], ctr -> ([] * a * ctr)
         ? a, fn_ty, List:Cons ((name * _) * rest), ctr ->
             let (ctr1 * nm) = fresh ctr "eta" in
@@ -1356,8 +1356,8 @@ let inline_tail : (Ir:Itm -> Ir:Itm) -> OptCtx -> String ->
 ;
 
 let inline_chain : (Ir:Itm -> Ir:Itm) -> OptCtx -> String ->
-        HashMap String (String * List Ir:Atom) -> Binds -> Ir:Itm ->
-        (Binds * HashMap String (String * List Ir:Atom) * Ir:Itm)
+        HashMap String (String * List Ir:Atom) -> OptBinds -> Ir:Itm ->
+        (OptBinds * HashMap String (String * List Ir:Atom) * Ir:Itm)
     = @ rec, ctx, owner, paps, binds, tail ->
         let stepf = @ acc, bind ->
             let out = fst acc in
@@ -1544,7 +1544,7 @@ let known_push_for : Ir:Atom -> Ir:CasePat -> List (String * String) -> List (St
         ? _, _, known -> known ;
 ;
 
-let lift_chain : List String -> Int -> Ir:Atom -> String -> Types:Ty -> Types:Ty -> Int -> Binds -> (Binds * Int)
+let lift_chain : List String -> Int -> Ir:Atom -> String -> Types:Ty -> Types:Ty -> Int -> OptBinds -> (OptBinds * Int)
     = @ ? [], _, _, _, _, _, ctr, acc -> (acc * ctr)
         ? List:Cons (fv * rest), k, head, x, full_ty, ty, ctr, acc ->
             let last = is_empty rest in
@@ -1827,7 +1827,7 @@ let caps_find : Int -> List (Int * List Ir:Atom) -> Maybe (List Ir:Atom)
             cond (eq ci i) (Maybe:Val caps) (caps_find i rest) ;
 ;
 
-let add_caps : Int -> Int -> String -> Types:Ty -> List Types:Ty -> Types:Ty -> Ir:Atom -> Int -> Binds -> List (String * Types:Ty) -> (Int * Binds * List (String * Types:Ty))
+let add_caps : Int -> Int -> String -> Types:Ty -> List Types:Ty -> Types:Ty -> Ir:Atom -> Int -> OptBinds -> List (String * Types:Ty) -> (Int * OptBinds * List (String * Types:Ty))
     = @ c, k, pname, pty, cap_tys, h_ty, head, ctr, prefix, params ->
         cond (gre c k)
             (ctr * prefix * params)
@@ -1841,7 +1841,7 @@ let add_caps : Int -> Int -> String -> Types:Ty -> List Types:Ty -> Types:Ty -> 
              add_caps (add c 1) k pname pty cap_tys h_ty (Ir:Atom:AVar nm) ctr2 prefix1 params1) ;
 ;
 
-let spec_params_go : List (String * Types:Ty) -> Int -> List (Int * String * Int) -> HashMap String Types:Ty -> HashMap String (List Types:Ty) -> Int -> Binds -> List (String * Types:Ty) -> (Int * Binds * List (String * Types:Ty))
+let spec_params_go : List (String * Types:Ty) -> Int -> List (Int * String * Int) -> HashMap String Types:Ty -> HashMap String (List Types:Ty) -> Int -> OptBinds -> List (String * Types:Ty) -> (Int * OptBinds * List (String * Types:Ty))
     = @ ? [], _, _, _, _, ctr, pre, ps -> (ctr * pre * ps)
         ? List:Cons ((pname * pty) * rest), i, parts, fn_tys, param_tys, ctr, pre, ps ->
             ap (@ ? Maybe:Nil ->
@@ -1961,7 +1961,7 @@ let try_specialize : String -> List Ir:Atom -> HashMap String (String * List Ir:
             (HashMap:get g (ss_cands st)) ;
 ;
 
-let emit_sp_go : List Ir:Atom -> Int -> Ir:Atom -> String -> Types:Ty -> Types:Ty -> SpecSt -> Binds -> (SpecSt * Binds)
+let emit_sp_go : List Ir:Atom -> Int -> Ir:Atom -> String -> Types:Ty -> Types:Ty -> SpecSt -> OptBinds -> (SpecSt * OptBinds)
     = @ ? [], _, _, _, _, _, st, acc -> (st * acc)
         ? List:Cons (arg * rest), k, head, x, spec_ty, ty, st, acc ->
             let last = is_empty rest in
@@ -1972,7 +1972,7 @@ let emit_sp_go : List Ir:Atom -> Int -> Ir:Atom -> String -> Types:Ty -> Types:T
                 (append acc [(nm * rty * Ir:Itm:VApp (head * arg))]) ;
 ;
 
-let emit_sp_call : SpecSt -> String -> Types:Ty -> String -> List Ir:Atom -> (SpecSt * Binds)
+let emit_sp_call : SpecSt -> String -> Types:Ty -> String -> List Ir:Atom -> (SpecSt * OptBinds)
     = @ st, spec_name, ty, x, new_args ->
         let spec_ty = maybe_or Types:Ty:TyUnit (HashMap:get spec_name (ss_fn_tys st)) in
         cond (is_empty new_args)

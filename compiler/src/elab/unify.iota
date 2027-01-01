@@ -73,7 +73,7 @@ let force_val : Value -> E Value
 ;
 
 let apply_val : Value -> Value -> E Value
-    = @ f, a -> e_lift_n (Nbe:apply f a) ;
+    = @ f, a -> e_lift_n (Nbe:apply_value f a) ;
 ;
 
 let inst_val : Closure Value -> Value -> E Value

@@ -249,7 +249,7 @@ let inst_cl : Closure Value -> Value -> E Value
 ;
 
 let apply_val : Value -> Value -> E Value
-    = @ f, v -> ElabState:e_lift_n (Nbe:apply f v) ;
+    = @ f, v -> ElabState:e_lift_n (Nbe:apply_value f v) ;
 ;
 
 let eval_in_cx : CheckCtx -> Term -> E Value

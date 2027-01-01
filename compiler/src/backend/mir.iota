@@ -20,8 +20,8 @@ import std/hashset.iota
 import std/hashmap.iota
 import std/str.iota
 
-export Name
-let Name : Type = String;
+export MirName
+let MirName : Type = String;
 
 export DataId
 let DataId : Type = Int;

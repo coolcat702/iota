@@ -542,7 +542,7 @@ let unroll_lift : Term -> List Term -> (String -> Int -> Int) -> E (Maybe Term)
                              let d = foldl (@ acc, a -> free_depth a 0 fc acc ;) 0 args5 in
                              let env = foldl (@ en, i -> Values:env_push en (Values:var i) ;) (Values:env_new []) (count_up 0 d) in
                              e_lift_n (Nbe:eval env (TermUtil:app_all head_t args5)) > bind (@ v ->
-                             e_lift_n (Nbe:apply v (Values:var d)) > bind (@ va ->
+                             e_lift_n (Nbe:apply_value v (Values:var d)) > bind (@ va ->
                              unroll_nf (add d 1) va > bind (@ inner ->
                              let inner_head = fst (spine_t inner) in
                              let still = @ ? Term:TGlobal (n * _) -> or (eq n "lift") (Str:starts_with "lift&" n)

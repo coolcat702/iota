@@ -47,14 +47,18 @@ This directory is the Iota compiler written in Iota.
 | `src/spec.iota`                   | module `Spec`: monomorphization (`spec.rs`)                          |
 | `src/optimize.iota`               | module `Optimize`: optimization and lambda lifting (`optimize.rs` + `lift_spec.rs`) |
 | `src/erase.iota`                  | module `Erase`: elaborator output to IR (`erase.rs`)                 |
-| `src/ffi.iota`                    | module `Ffi`: FFI data types only (`ffi.rs`, data types)             |
+| `src/ffi.iota`                    | module `Ffi`: FFI data types only (`ffi.rs`, data types)              |
+| `src/rtprims.iota`                | module `RtPrims`: runtime primitives (`rtprims.rs`)                  |
 | `src/backend/mir.iota`            | module `Mir`: monomorphic IR (`backend/mir.rs`)                      |
+| `src/backend/abi.iota`            | module `Abi`: runtime symbol names (`backend/abi.rs`)                |
+| `src/backend/codegen.iota`        | module `Codegen`: textual LLVM IR code generation (`backend/codegen.rs`) |
 | `src/backend/lower_base.iota`     | module `LowerBase`: lowering state, types and canonicalization (`backend/lower.rs`, part 1) |
 | `src/backend/lower.iota`          | module `Lower`: IR to MIR (`backend/lower.rs`, part 2; does not elaborate yet) |
 | `src/backend/lazy.iota`           | module `Lazy`: lazy evaluation and strictness (`backend/lazy.rs`)    |
 | `src/backend/pack.iota`           | module `Pack`: packed constructor fields (`backend/pack.rs`)         |
 | `src/backend/refcount.iota`       | module `Refcount`: reference counting and reuse (`backend/refcount.rs`) |
-| `src/backend/check.iota`          | module `Check`: MIR consistency checker (`backend/check.rs`)         |
+| `src/backend/check.iota`          | module `BackendCheck`: MIR consistency checker (`backend/check.rs`)  |
+| `main.iota`                       | module `Main`: self-hosted compiler driver and full pipeline         |
 
 ## Roadmap
 
@@ -242,9 +246,20 @@ Roughly in dependency order.
      full-sweep solver for very large constraint sets in `src/dtt/level.rs`, `conv.rs`,
      `data.rs`, `mod.rs`, `check.rs` and `src/elab/classes.rs`, `mod.rs`. The 23 level unit
      tests pass.
-7. **Codegen**: the Rust back end drives LLVM through `inkwell`, which Iota cannot call.
-   `--emit llvm` already writes textual LLVM IR, so the self-hosted back end can print `.ll`
-   text and run `clang` through `std/process.iota`, together with `runtime/iota_rt.c`.
+7. **Codegen** (in progress): the Rust back end drives LLVM through `inkwell`, which Iota cannot call.
+   `--emit llvm` already writes textual LLVM IR, so the self-hosted back end prints `.ll`
+   text and runs `clang` through `std/process.iota`, together with `runtime/iota_rt.c`.
+   `src/rtprims.iota`, `src/backend/abi.iota` and `src/backend/codegen.iota` port the runtime
+   primitive table, the runtime symbol names and the code generator. `codegen.iota` returns
+   the whole module as a `String` from `Codegen:emit` and covers the runtime representation,
+   suspensions and thunks, closures and PAPs, reference counting, cases, primitives, string
+   helpers, foreign calls and results, callbacks, CAFs and `iota_main`. All three files
+   elaborate cleanly (codegen: about 15 seconds, 1,452 definitions).
+   - *Known gaps:* the emitted `.ll` has not been compiled with `clang` or run against
+     `runtime/iota_rt.c` yet (no LLVM toolchain in this environment). `compiler/main.iota` wires
+     the pipeline (parse through `Codegen:emit`, C shim, runtime and `clang`), but it cannot
+     elaborate yet: the merged self-hosted elaborator in `src/elab/elab.iota` still has type and
+     definition-order errors under the Rust bootstrap compiler.
 8. **Bootstrap**: stage 0 (Rust) builds `compiler/main.iota` into stage 1; stage 1 builds itself into
    stage 2; stage 1 and stage 2 must be identical.
 9. **Celebrate**: Yippee :D

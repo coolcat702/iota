@@ -24,7 +24,7 @@ module Nbe |=
 #   - Errors for a too deep evaluation do not mention the term (`IOTA_DEBUG_DEEP`).
 #   - `Nbe:show_value` takes the printable names as a list with the innermost first.
 #
-# The functions here call each other all round, but only through `N`: `eval`, `apply`, `force`,
+# The functions here call each other all round, but only through `N`: `eval`, `apply_value`, `force`,
 # `unfold_raw`, `run_case`, `prim` and `quote` are one recursive group.
 
 import level.iota
@@ -228,7 +228,7 @@ let eval_binder : ((Qty * Value * Closure Value) -> Value) -> Env Value -> Qty -
 ;
 
 let eval_app : Env Value -> Term -> Term -> N Value
-    = @ env, f, a -> eval env f > bind (@ fv -> eval env a > bind (@ av -> apply fv av ;) ;) ;
+    = @ env, f, a -> eval env f > bind (@ fv -> eval env a > bind (@ av -> apply_value fv av ;) ;) ;
 ;
 
 let eval_pair : Env Value -> Term -> Term -> N Value
@@ -283,8 +283,8 @@ let global_unfolds : Maybe Term -> Int -> Bool -> Terms:Name -> List Level -> N 
 
 # ---- application ----
 
-export apply
-let apply : Value -> Value -> N Value
+export apply_value
+let apply_value : Value -> Value -> N Value
     = @ f, a -> Kern:tick > then (force f > bind (@ fv -> apply_forced fv a ;)) ;
 ;
 
@@ -305,7 +305,7 @@ let apply_spine : Value -> List (Elim Value) -> N Value
 ;
 
 let apply_elim : Value -> Elim Value -> N Value
-    = @ ? f, Elim:ElApp a -> apply f a
+    = @ ? f, Elim:ElApp a -> apply_value f a
         ? f, Elim:ElFst   -> val_fst f
         ? f, Elim:ElSnd   -> val_snd f
     ;
@@ -522,7 +522,7 @@ let forced : Maybe (Value * List (Elim Value)) -> Value -> N Value
     ;
 ;
 
-# what the value turns into when it is looked through, with the spine to apply to it
+# what the value turns into when it is looked through, with the spine to apply_value to it
 let force_step : Value -> N (Maybe (Value * List (Elim Value)))
     = @ v -> force_neutral (neutral_view v) ;
 ;

@@ -1,0 +1,732 @@
+module Main |=
+
+# The self-hosted Iota compiler driver.
+#
+# Runs the whole pipeline in order and links a native executable with the C runtime:
+#
+#     iota compiler/main.iota --run -- hello.iota
+#
+# The default paths (`prelude/mod.iota`, `prelude/lang.def`, `std/...`, `runtime/iota_rt.c`) are
+# relative to `--root` (the current directory by default), so run the driver from the repository
+# root, or pass `--root <dir>`.
+
+import src/modules.iota
+import src/parser/parser.iota
+import src/visibility.iota
+import src/lang.iota
+import src/ffi.iota
+import src/elab/state.iota
+import src/elab/elab.iota
+import src/erase.iota
+import src/spec.iota
+import src/optimize.iota
+import src/ir.iota
+import src/types.iota
+import src/backend/lower.iota
+import src/backend/lazy.iota
+import src/backend/refcount.iota
+import src/backend/check.iota
+import src/backend/codegen.iota
+import src/backend/mir.iota
+import std/str.iota
+import std/path.iota
+import std/process.iota
+
+# ---------------------------------------------------------------------------- options
+
+export Opts
+let Opts : Type
+    = Opts
+& Opts : (String * String * String * String * Bool * Bool * String * String * String * String
+          * List String * List String * List String * Bool) -> Opts
+;
+
+let o_input : Opts -> String = @ ? Opts:Opts (x * _) -> x ;;
+let o_output : Opts -> String = @ ? Opts:Opts (_ * (x * _)) -> x ;;
+let o_emit : Opts -> String = @ ? Opts:Opts (_ * (_ * (x * _))) -> x ;;
+let o_entry : Opts -> String = @ ? Opts:Opts (_ * (_ * (_ * (x * _)))) -> x ;;
+let o_run : Opts -> Bool = @ ? Opts:Opts (_ * (_ * (_ * (_ * (x * _))))) -> x ;;
+let o_keep_ll : Opts -> Bool = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (x * _)))))) -> x ;;
+let o_cc : Opts -> String = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (_ * (x * _))))))) -> x ;;
+let o_cc_opt : Opts -> String = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (_ * (_ * (x * _)))))))) -> x ;;
+let o_opt_mode : Opts -> String = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (x * _))))))))) -> x ;;
+let o_root : Opts -> String = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (x * _)))))))))) -> x ;;
+let o_lib_paths : Opts -> List String = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (x * _))))))))))) -> x ;;
+let o_link_args : Opts -> List String = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (x * _)))))))))))) -> x ;;
+let o_program_args : Opts -> List String = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (x * _))))))))))))) -> x ;;
+let o_help : Opts -> Bool = @ ? Opts:Opts (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * (_ * x))))))))))))) -> x ;;
+
+let apply_fn : [a : Type] -> [b : Type] -> (a -> b) -> a -> b
+    = @ f, x -> f x ;;
+
+let with_input : String -> Opts -> Opts
+    = @ ? v, Opts:Opts (_ * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (v * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_output : String -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (_ * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (v * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_emit : String -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (_ * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (v * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_entry : String -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (c * (_ * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (v * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_run : Bool -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (c * (d * (_ * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (v * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_keep_ll : Bool -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (c * (d * (e * (_ * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (v * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_cc : String -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (c * (d * (e * (f * (_ * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (f * (v * (h * (i * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_cc_opt : String -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (c * (d * (e * (f * (g * (_ * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (f * (g * (v * (i * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_opt_mode : String -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (_ * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (v * (j * (k * (l * (m * n))))))))))))) ;;
+
+let with_root : String -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (_ * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (v * (k * (l * (m * n))))))))))))) ;;
+
+let add_lib_path : String -> Opts -> Opts
+    = @ ? val, Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (j * (((append k [val])) * (l * (m * n))))))))))))) ;;
+
+let add_link_arg : String -> Opts -> Opts
+    = @ ? val, Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (((append l [val])) * (m * n))))))))))))) ;;
+
+let add_prog_arg : String -> Opts -> Opts
+    = @ ? val, Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * n))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (((append m [val])) * n))))))))))))) ;;
+
+let with_help : Bool -> Opts -> Opts
+    = @ ? v, Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * _))))))))))))) ->
+        Opts:Opts (a * (b * (c * (d * (e * (f * (g * (h * (i * (j * (k * (l * (m * v))))))))))))) ;;
+
+let default_opts : Opts
+    = Opts:Opts ("" * ("" * ("exe" * ("" * (Bool:False * (Bool:False * ("clang" * ("-O2" * ("standard" * ("." * ([] * ([] * ([] * Bool:False)))))))))))))
+;
+
+let usage : String
+    = Str:join "\n"
+        [ "usage: iota [options] <file.iota> [-- program-args...]"
+        , "  -o, --output <path>     output executable (default: build/<stem>)"
+        , "  -e, --emit <stage>      check | llvm | exe (default: exe)"
+        , "  -E, --entry <name>      entry point (default: lang manifest entry)"
+        , "  -m, --opt-mode <mode>   off | standard | aggressive (default: standard)"
+        , "      --root <dir>        directory with prelude/, std/, runtime/ (default: .)"
+        , "      --cc <program>      C compiler for .ll and linking (default: clang)"
+        , "  -O, --cc-opt <flag>     C compiler optimization flag (default: -O2)"
+        , "  -r, --run               run the executable after building it"
+        , "  -k, --keep-ll           keep the .ll and .ffi.c files"
+        , "  -L, --lib-path <dir>    library search directory (repeatable)"
+        , "      --link-arg <arg>    extra linker argument (repeatable)"
+        , "  -h, --help              show this help"
+        ] ;
+
+let take_next : List String -> String -> Either String (String * List String)
+    = @ ? [], flag -> Either:Left (concat "option `" (concat flag "` needs a value"))
+        ? List:Cons (v * rest), _ -> Either:Right (v * rest) ;
+;
+
+let parse_args_go : List String -> Bool -> Opts -> Either String Opts
+    = @ ? [], _, o -> Either:Right o
+        ? List:Cons (a * rest), Bool:True, o -> parse_args_go rest Bool:True (add_prog_arg a o)
+        ? List:Cons (a * rest), Bool:False, o ->
+            cond (eq a "--") (parse_args_go rest Bool:True o)
+          < cond (or (eq a "--run") (eq a "-r")) (parse_args_go rest Bool:False (with_run Bool:True o))
+          < cond (or (eq a "--keep-ll") (eq a "-k")) (parse_args_go rest Bool:False (with_keep_ll Bool:True o))
+          < cond (or (eq a "--help") (eq a "-h")) (parse_args_go rest Bool:False (with_help Bool:True o))
+          < cond (or (eq a "--emit") (eq a "-e")) (with_next rest a with_emit o)
+          < cond (or (eq a "--output") (eq a "-o")) (with_next rest a with_output o)
+          < cond (or (eq a "--entry") (eq a "-E")) (with_next rest a with_entry o)
+          < cond (eq a "--root") (with_next rest a with_root o)
+          < cond (eq a "--cc") (with_next rest a with_cc o)
+          < cond (or (eq a "--cc-opt") (eq a "-O")) (with_next rest a with_cc_opt o)
+          < cond (or (eq a "--opt-mode") (eq a "-m")) (with_next rest a with_opt_mode o)
+          < cond (or (eq a "--lib-path") (eq a "-L")) (with_next rest a add_lib_path o)
+          < cond (eq a "--link-arg") (with_next rest a add_link_arg o)
+          < cond (eq (o_input o) "")
+                (parse_args_go rest Bool:False (with_input a o))
+                (Either:Left (concat "unexpected argument `" (concat a "`")))
+    ;
+;
+
+let with_next : List String -> String -> (String -> Opts -> Opts) -> Opts -> Either String Opts
+    = @ rest, flag, set, o ->
+        apply_fn (@ ? Either:Left m -> Either:Left m
+              ? Either:Right (v * rest2) -> parse_args_go rest2 Bool:False (set v o) ;)
+           (take_next rest flag) ;
+;
+
+let parse_args : List String -> Either String Opts
+    = @ argv -> parse_args_go argv Bool:False default_opts ;
+;
+
+# ---------------------------------------------------------------------------- IO helpers
+
+let print_lines : List String -> IO Unit
+    = @ ? [] -> return unit
+        ? List:Cons (l * rest) -> eprintln l > then (print_lines rest) ;
+;
+
+let print_errors : List String -> IO Unit
+    = @errs -> print_lines (map (@m -> concat "error: " m ;) errs) ;
+;
+
+let fail_io : String -> IO Int
+    = @msg -> print_errors [msg] > then (return 1) ;
+;
+
+let read_text_res : String -> Either IOError String -> IO (Either String String)
+    = @ path, r ->
+        @ ? Either:Right s -> return (Either:Right s)
+          ? Either:Left e -> return (Either:Left
+                (concat "cannot read " (concat path (concat ": " (show e))))) ; r ;
+;
+
+let read_text : String -> IO (Either String String)
+    = @ path -> read_file path > bind (read_text_res path) ;
+;
+
+let write_text_res : String -> Either IOError Unit -> IO (Either String Unit)
+    = @ path, r ->
+        @ ? Either:Right _ -> return (Either:Right unit)
+          ? Either:Left e -> return (Either:Left
+                (concat "cannot write " (concat path (concat ": " (show e))))) ; r ;
+;
+
+let write_text : String -> String -> IO (Either String Unit)
+    = @ path, text -> write_file path text > bind (write_text_res path) ;
+;
+
+let ensure_dir : String -> IO (Either String Unit)
+    = @path ->
+        cond (or (Str:is_empty path) (or (eq path ".") (eq path "/")))
+            (return (Either:Right unit))
+            (run_cmd "mkdir" ["-p", path]) ;
+;
+
+let run_cmd_res : String -> Either IOError Process:Output -> IO (Either String Unit)
+    = @ prog, r ->
+        @ ? Either:Left e -> return (Either:Left
+                (concat "could not run `" (concat prog (concat "`: " (show e)))))
+          ? Either:Right out ->
+              cond (Process:success out)
+                  (return (Either:Right unit))
+                  (let err = Process:stderr out in
+                   let msg = cond (Str:is_empty err) (Process:stdout out) err in
+                   return (Either:Left
+                        (concat "`" (concat prog (concat "` failed: " msg))))) ; r ;
+;
+
+let run_cmd : String -> List String -> IO (Either String Unit)
+    = @ prog, args -> Process:run prog args > bind (run_cmd_res prog) ;
+;
+
+let cleanup_step : List String -> Either String Unit -> IO Unit
+    = @ rest, r -> cleanup rest ;
+;
+let cleanup : List String -> IO Unit
+    = @ ? [] -> return unit
+        ? List:Cons (p * rest) ->
+            run_cmd "rm" ["-f", p] > bind (cleanup_step rest) ;
+;
+
+# ---------------------------------------------------------------------------- pipeline
+
+# A `type Ctor` and a value constructor have the same name in the self-hosted modules, so the
+# constructor of `Foreign` is `Ffi:Foreign:Foreign`.
+let foreign_name : Ffi:Foreign -> String
+    = @ ? Ffi:Foreign:Foreign (n * _ * _ * _ * _ * _) -> n ;
+;
+
+let register_foreign_go : List Ffi:Foreign -> Int -> Lang:Lang -> Lang:Lang
+    = @ ? [], _, lang -> lang
+        ? List:Cons (d * rest), i, lang ->
+            register_foreign_go rest (add i 1) (Lang:add_foreign (foreign_name d) i lang) ;
+;
+
+let register_foreign : List Ffi:Foreign -> Lang:Lang -> Lang:Lang
+    = @decls, lang -> register_foreign_go decls 0 lang ;
+;
+
+export Prep
+let Prep : Type
+    = Prep
+& Prep : (Opts * Lang:Lang * String * Ast:Program * Either (List String) (List Ffi:Foreign)) -> Prep
+;
+
+let prep_opts : Prep -> Opts = @ ? Prep:Prep (x * _) -> x ;;
+let prep_lang : Prep -> Lang:Lang = @ ? Prep:Prep (_ * (x * _)) -> x ;;
+let prep_entry : Prep -> String = @ ? Prep:Prep (_ * (_ * (x * _))) -> x ;;
+let prep_program : Prep -> Ast:Program = @ ? Prep:Prep (_ * (_ * (_ * (x * _)))) -> x ;;
+let prep_foreign : Prep -> Either (List String) (List Ffi:Foreign) = @ ? Prep:Prep (_ * (_ * (_ * (_ * x)))) -> x ;;
+
+let show_diag : Visibility:Diagnostic -> String
+    = @d ->
+        let h = Visibility:help d in
+        cond (Str:is_empty h)
+            (Visibility:message d)
+            (concat (Visibility:message d) (concat "\n  help: " h)) ;
+;
+
+let parse_prelude_res : String -> Either Parser:ParseError Ast:Program -> Either String Ast:Program
+    = @ path, r ->
+        @ ? Either:Left (m * pos) -> Either:Left
+                (concat path (concat ": " (concat m (concat " @ " (show pos)))))
+          ? Either:Right p -> Either:Right p ; r ;
+;
+
+let parse_prelude : String -> String -> Either String Ast:Program
+    = @ path, text -> apply_fn (parse_prelude_res path) (Parser:parse text) ;
+;
+
+let read_prelude_res : String -> Either String String -> IO (Either String Ast:Program)
+    = @ path, r ->
+        @ ? Either:Left e -> return (Either:Left e)
+          ? Either:Right text -> return (parse_prelude path text) ; r ;
+;
+
+let read_prelude : String -> IO (Either String Ast:Program)
+    = @ path -> read_text path > bind (read_prelude_res path) ;
+;
+
+let read_lang_out : Either (List String) Lang:Lang -> Either String Lang:Lang
+    = @ r ->
+        @ ? Either:Left errs -> Either:Left (Str:join "\n" errs)
+          ? Either:Right lang -> Either:Right lang ; r ;
+;
+let read_lang_res : String -> Either String String -> IO (Either String Lang:Lang)
+    = @ path, r ->
+        @ ? Either:Left e -> return (Either:Left e)
+          ? Either:Right text -> return (apply_fn read_lang_out (Lang:read text path)) ; r ;
+;
+
+let read_lang : String -> IO (Either String Lang:Lang)
+    = @ path -> read_text path > bind (read_lang_res path) ;
+;
+
+let entry_of : Opts -> Lang:Lang -> String
+    = @ o, lang -> cond (eq (o_entry o) "") (Lang:item Lang:LangItem:Entry lang) (o_entry o) ;
+;
+
+let finish_prepare_res : Opts -> Ast:Program -> Lang:Lang -> Either (List String) (List (String * Ast:Program)) -> IO (Either String Prep)
+    = @ o, pre_prog, lang, r ->
+        @ ? Either:Left errs -> return (Either:Left (Str:join "\n" errs))
+          ? Either:Right files ->
+              let combined = Modules:combine pre_prog files in
+              let diags = Visibility:check combined in
+              cond (not (is_empty diags))
+                  (return (Either:Left (Str:join "\n" (map (@d -> show_diag d ;) diags))))
+                  (let entry = entry_of o lang in
+                   return (Either:Right
+                      (Prep:Prep (o * (lang * (entry * (combined * Ffi:collect combined))))))) ; r ;
+;
+
+let finish_prepare : Opts -> Ast:Program -> Lang:Lang -> IO (Either String Prep)
+    = @ o, pre_prog, lang ->
+        Modules:load (o_root o) (o_input o) > bind (finish_prepare_res o pre_prog lang) ;
+;
+
+let prepare_lang_res : Opts -> Ast:Program -> Either String Lang:Lang -> IO (Either String Prep)
+    = @ o, pre_prog, r ->
+        @ ? Either:Left e -> return (Either:Left e)
+          ? Either:Right lang -> finish_prepare o pre_prog lang ; r ;
+;
+let prepare_pre_res : Opts -> String -> Either String Ast:Program -> IO (Either String Prep)
+    = @ o, lang_path, r ->
+        @ ? Either:Left e -> return (Either:Left e)
+          ? Either:Right pre_prog ->
+              read_lang lang_path > bind (prepare_lang_res o pre_prog) ; r ;
+;
+
+let prepare : Opts -> IO (Either String Prep)
+    = @o ->
+        let root = o_root o in
+        let pre_path = Path:join (Path:join root "prelude") "mod.iota" in
+        let lang_path = Path:join (Path:join root "prelude") "lang.def" in
+        read_prelude pre_path > bind (prepare_pre_res o lang_path) ;
+;
+
+let elab_state : ElabState:EResult Unit -> ElabState:Elab
+    = @ ? ElabState:EResult:EOk (unit * e) -> e
+        ? ElabState:EResult:EErr (_ * e) -> e ;
+;
+
+let show_elab_error : ElabState:ElabError -> String
+    = @er ->
+        let h = ElabState:error_help er in
+        cond (Str:is_empty (maybe_val "" h))
+            (ElabState:error_msg er)
+            (concat (ElabState:error_msg er) (concat "\n  help: " (maybe_val "" h))) ;
+;
+
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let ty_named : String -> Types:Ty -> Bool
+    = @ ? n, Types:Ty:TyNamed s -> eq n s
+        ? _, _ -> Bool:False ;
+;
+
+let ty_unit : Types:Ty -> Bool
+    = @ ? Types:Ty:TyUnit -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let ty_int : Types:Ty -> Bool
+    = @ ? Types:Ty:TyInt -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let ty_char : Types:Ty -> Bool
+    = @ ? Types:Ty:TyChar -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_io_elem : Types:Ty -> Bool
+    = @ ? Types:Ty:TyUnit -> Bool:True
+        ? Types:Ty:TyInt -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_io_type : Lang:Lang -> Types:Ty -> Bool
+    = @ ? lang, Types:Ty:TyApp (h * a) ->
+                and (ty_named (Lang:item Lang:LangItem:IoType lang) h) (is_io_elem a)
+        ? _, _ -> Bool:False ;
+;
+
+let is_string_elem : Lang:Lang -> Types:Ty -> Bool
+    = @ ? _, Types:Ty:TyNamed s -> eq s "String"
+        ? lang, Types:Ty:TyApp (h * c) ->
+                and (ty_named (Lang:item Lang:LangItem:ListType lang) h) (ty_char c)
+        ? _, _ -> Bool:False ;
+;
+
+let is_string_list : Lang:Lang -> Types:Ty -> Bool
+    = @ ? lang, Types:Ty:TyApp (h * a) ->
+                and (ty_named (Lang:item Lang:LangItem:ListType lang) h)
+                    (is_string_elem lang a)
+        ? _, _ -> Bool:False ;
+;
+
+let arity_of : List (String * Types:Ty) -> Types:Ty -> Maybe (Types:Ty * Types:Ty)
+    = @ ? List:Cons ((_ * a) * []), r -> Maybe:Val (a * r)
+        ? [], Types:Ty:TyFn (a * r) -> Maybe:Val (a * r)
+        ? _, _ -> Maybe:Nil ;
+;
+
+let wrap_arity_result : Ir:IrProgram -> String -> Lang:Lang -> Ir:Function -> Maybe (Types:Ty * Types:Ty) -> (Ir:IrProgram * String)
+    = @ prog, entry, lang, fn, m ->
+        @ ? Maybe:Nil -> (prog * entry)
+          ? Maybe:Val (arg * res) ->
+              cond (and (is_io_type lang res) (is_string_list lang arg))
+                  (let fty = Types:Ty:TyFn (arg * res) in
+                   let with_args_ty = Types:Ty:TyFn (fty * res) in
+                   let body = Ir:Itm:ELet ("main" * (fty * (Ir:Itm:VAtom (Ir:Atom:AGlobal (entry * fty)) *
+                       (Ir:Itm:ELet ("r" * (res * (Ir:Itm:VApp (
+                          Ir:Atom:AGlobal ("Prelude:with_args" * with_args_ty) *
+                          Ir:Atom:AVar "main") *
+                          (Ir:Itm:EHalt (Ir:Atom:AVar "r"))))))))) in
+                   let wf = Ir:Function:Function ("Prelude:entry_with_args" *
+                       ([] * (res * (res * (body * Ir:function_span fn))))) in
+                   (Ir:with_program_functions
+                       (append (Ir:program_functions prog) [wf]) prog
+                    * "Prelude:entry_with_args"))
+                  (prog * entry) ; m ;
+;
+
+let wrap_entry_result : Ir:IrProgram -> String -> Lang:Lang -> Maybe Ir:Function -> (Ir:IrProgram * String)
+    = @ prog, entry, lang, m ->
+        @ ? Maybe:Nil -> (prog * entry)
+          ? Maybe:Val fn ->
+              let ar = arity_of (Ir:function_params fn) (Ir:function_ret fn) in
+              wrap_arity_result prog entry lang fn ar ; m ;
+;
+
+let wrap_entry_args : Ir:IrProgram -> String -> Lang:Lang -> (Ir:IrProgram * String)
+    = @ prog, entry, lang -> wrap_entry_result prog entry lang (find_func entry (Ir:program_functions prog)) ;
+;
+
+let find_func : String -> List Ir:Function -> Maybe Ir:Function
+    = @ ? _, [] -> Maybe:Nil
+        ? n, List:Cons (f * rest) ->
+            cond (eq n (Ir:function_name f)) (Maybe:Val f) (find_func n rest) ;
+;
+
+let opt_mode_of : String -> Optimize:OptimizeMode
+    = @s -> cond (eq s "off") Optimize:OptimizeMode:Off
+          < cond (eq s "aggressive") Optimize:OptimizeMode:Aggressive
+            Optimize:OptimizeMode:Standard ;
+;
+
+let check_mir : Mir:MProgram -> String -> Either String Unit
+    = @mir, stage ->
+        let errs = BackendCheck:check mir stage in
+        cond (is_empty errs)
+            (Either:Right unit)
+            (Either:Left (Str:join "\n" (map (@x -> concat "internal compiler error: inconsistent MIR: " x ;) errs))) ;
+;
+
+let cc_compile : Opts -> List String -> String -> String -> IO (Either String Unit)
+    = @o, flags, src, out ->
+        run_cmd (o_cc o) (append [o_cc_opt o] (append flags ["-c", src, "-o", out])) ;
+;
+
+let compile_shim : Opts -> Bool -> String -> String -> IO (Either String Unit)
+    = @o, has, cpath, opath ->
+        cond has (cc_compile o [] cpath opath) (return (Either:Right unit)) ;
+;
+
+let run_built_res : String -> Either IOError Int -> IO Int
+    = @ exe, r ->
+        @ ? Either:Left e -> fail_io (concat "could not run " (concat exe (concat ": " (show e))))
+          ? Either:Right code -> return code ; r ;
+;
+
+let run_built : Opts -> String -> IO Int
+    = @o, exe ->
+        cond (o_run o)
+            (Process:inherit (run_path exe) (o_program_args o) > bind (run_built_res exe))
+            (return 0) ;
+;
+
+let run_path : String -> String
+    = @p -> cond (Path:is_absolute p) p
+        (cond (gre (len (Path:components p)) 2) p (concat "./" p)) ;
+;
+
+let chain_step : [a : Type] -> [b : Type] -> (a -> IO (Either String b)) -> Either String a -> IO (Either String b)
+    = @ ? next, Either:Left e -> return (Either:Left e)
+        ? next, Either:Right x -> next x ;
+;
+
+let chain : [a : Type] -> [b : Type] -> IO (Either String a) -> (a -> IO (Either String b)) -> IO (Either String b)
+    = @ act, next -> act > bind (chain_step next) ;
+;
+
+let artifact_exe : Opts -> String
+    = @o -> cond (Str:is_empty (o_output o))
+                 (Path:join "build" (Path:stem (o_input o)))
+                 (o_output o) ;
+;
+
+let write_shim_file : Mir:MProgram -> String -> IO (Either String Unit)
+    = @mir, path ->
+        apply_fn (@ ? Maybe:Nil -> return (Either:Right unit)
+              ? Maybe:Val src -> write_text path src ;)
+           (Ffi:shim (Mir:mprogram_foreign mir)) ;
+;
+
+let emit_files : Opts -> Mir:MProgram -> IO (Either String Unit)
+    = @o, mir ->
+        let exe = artifact_exe o in
+        let ll = Path:with_extension "ll" exe in
+        let ffi_c = Path:with_extension "ffi.c" exe in
+        chain (ensure_dir (Path:dirname_keep exe)) (@u ->
+        chain (write_text ll (Codegen:emit mir)) (@u ->
+        chain (write_shim_file mir ffi_c) (@u ->
+        return (Either:Right unit) ;) ;) ;) ;
+;
+
+let link_built : Opts -> Mir:MProgram -> String -> IO (Either String Unit)
+    = @o, mir, exe ->
+        let ll = Path:with_extension "ll" exe in
+        let obj = Path:with_extension "o" exe in
+        let ffi_c = Path:with_extension "ffi.c" exe in
+        let ffi_o = Path:with_extension "ffi.o" exe in
+        let rt_o = Path:with_extension "rt.o" exe in
+        let rt_c = Path:join (Path:join (o_root o) "runtime") "iota_rt.c" in
+        let used = Mir:mprogram_foreign mir in
+        let has_shim = not (is_nil_maybe (Ffi:shim used)) in
+        chain (cc_compile o ["-Wno-override-module"] ll obj) (@u ->
+        chain (compile_shim o has_shim ffi_c ffi_o) (@u ->
+        chain (cc_compile o [] rt_c rt_o) (@u ->
+        let libs = Ffi:libraries used in
+        let flags = append
+            (map (@d -> concat "-L" d ;) (o_lib_paths o))
+            (append (map (@l -> concat "-l" l ;) libs)
+                    (append (o_link_args o) ["-lm"])) in
+        let inputs = append [obj]
+            (append (cond has_shim [ffi_o] []) [rt_o, "-o", exe]) in
+        chain (run_cmd (o_cc o) (append inputs flags)) (@u ->
+        return (Either:Right unit) ;) ;) ;) ;) ;
+;
+
+let emit_link_res : Opts -> String -> List String -> Either String Unit -> IO Int
+    = @ o, exe, files, r ->
+        @ ? Either:Left e -> cleanup files > then (fail_io e)
+          ? Either:Right _ -> cleanup files > then (run_built o exe) ; r ;
+;
+
+let emit_after_files : Opts -> Mir:MProgram -> String -> List String -> Either String Unit -> IO Int
+    = @ o, mir, exe, files, r ->
+        @ ? Either:Left e -> fail_io e
+          ? Either:Right _ ->
+              cond (eq (o_emit o) "llvm")
+                  (return 0)
+                  (bind (emit_link_res o exe files) (link_built o mir exe)) ; r ;
+;
+
+let emit_extra : Bool -> Bool -> String -> String -> List String
+    = @ keep, has_shim, ll, ffi_c ->
+        append (cond keep [] [ll]) (cond (and has_shim (not keep)) [ffi_c] []) ;
+;
+
+let emit_middle : Bool -> String -> String -> String -> List String
+    = @ has_shim, obj, ffi_o, rt_o ->
+        append [obj] (append (cond has_shim [ffi_o] []) [rt_o]) ;
+;
+
+let emit_native : Opts -> Mir:MProgram -> IO Int
+    = @o, mir ->
+        let exe = artifact_exe o in
+        let ll = Path:with_extension "ll" exe in
+        let obj = Path:with_extension "o" exe in
+        let ffi_c = Path:with_extension "ffi.c" exe in
+        let ffi_o = Path:with_extension "ffi.o" exe in
+        let rt_o = Path:with_extension "rt.o" exe in
+        let has_shim = not (is_nil_maybe (Ffi:shim (Mir:mprogram_foreign mir))) in
+        let keep = o_keep_ll o in
+        let files = append (emit_middle has_shim obj ffi_o rt_o)
+            (emit_extra keep has_shim ll ffi_c) in
+        bind (emit_after_files o mir exe files) (emit_files o mir) ;
+;
+
+let is_nil_maybe : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let run_mir_lazy_res : Opts -> Mir:MProgram -> Either String Unit -> IO Int
+    = @ o, mir1, r ->
+        @ ? Either:Left msg -> fail_io msg
+          ? Either:Right _ ->
+              let mir2 = Refcount:run mir1 in
+              emit_native o mir2 ; r ;
+;
+let run_mir_lower_res : Opts -> Mir:MProgram -> Either String Unit -> IO Int
+    = @ o, mir0, r ->
+        @ ? Either:Left msg -> fail_io msg
+          ? Either:Right _ ->
+              let mir1 = Lazy:run mir0 in
+              bind (run_mir_lazy_res o mir1)
+                  (return (check_mir mir1 "after strictness analysis")) ; r ;
+;
+let run_mir : Opts -> Mir:MProgram -> IO Int
+    = @ o, mir0 ->
+        bind (run_mir_lower_res o mir0) (return (check_mir mir0 "after lowering")) ;
+;
+
+let run_backend_lower_res : Opts -> ElabState:Elab -> Lang:Lang -> String -> Types:TypeInfo -> Ir:IrProgram -> List Ffi:Foreign -> Either (List String) Mir:MProgram -> IO Int
+    = @ o, e, lang, entry2, ti, prog2, decls, r ->
+        @ ? Either:Left errs -> print_errors errs > then (return 1)
+          ? Either:Right mir -> run_mir o mir ; r ;
+;
+let run_backend_spec_res : Opts -> ElabState:Elab -> Lang:Lang -> String -> Ir:IrProgram -> Types:TypeInfo -> List Ffi:Foreign -> Either (List String) Ir:IrProgram -> IO Int
+    = @ o, e, lang, entry2, generic, ti, decls, r ->
+        @ ? Either:Left errs -> print_errors errs > then (return 1)
+          ? Either:Right prog0 ->
+              let mode = opt_mode_of (o_opt_mode o) in
+              let prog1 = Optimize:optimize prog0 mode lang in
+              let prog2 = Optimize:prune_unreachable prog1 entry2 in
+              bind (run_backend_lower_res o e lang entry2 ti prog2 decls)
+                  (return (Lower:lower prog2 ti lang entry2 decls)) ; r ;
+;
+let run_backend_check_res : Opts -> ElabState:Elab -> Lang:Lang -> String -> Ir:IrProgram -> Types:TypeInfo -> List Ffi:Foreign -> Either String Unit -> IO Int
+    = @ o, e, lang, entry2, generic, ti, decls, r ->
+        @ ? Either:Left msg -> fail_io msg
+          ? Either:Right _ ->
+              bind (run_backend_spec_res o e lang entry2 generic ti decls)
+                  (return (Spec:specialize generic ti lang entry2)) ; r ;
+;
+let run_backend_erase_res : Prep -> ElabState:Elab -> String -> Lang:Lang -> List Ffi:Foreign -> Either (List String) Erase:Erased -> IO Int
+    = @ p, e, entry, lang, decls, r ->
+        @ ? Either:Left errs -> print_errors errs > then (return 1)
+          ? Either:Right (Erase:Erased:Erased (generic0 * ti)) ->
+              let wrapped = wrap_entry_args generic0 entry lang in
+              let generic = fst wrapped in
+              let entry2 = rst wrapped in
+              let o = prep_opts p in
+              bind (run_backend_check_res o e lang entry2 generic ti decls)
+                  (return (Optimize:check_entry generic entry2 lang)) ; r ;
+;
+let run_backend : Prep -> ElabState:Elab -> List Ffi:Foreign -> IO Int
+    = @p, e, decls ->
+        let lang = register_foreign decls (prep_lang p) in
+        let entry = prep_entry p in
+        bind (run_backend_erase_res p e entry lang decls)
+             (return (Erase:erase e lang entry ["with_args"] (0 * 0))) ;
+;
+
+let ret_prep_foreign : Prep -> IO (Either (List String) (List Ffi:Foreign))
+    = @ p -> return (prep_foreign p) ;
+;
+let compile_foreign_res : Prep -> ElabState:Elab -> Either (List String) (List Ffi:Foreign) -> IO Int
+    = @ p, e, r ->
+        @ ? Either:Left errs -> print_errors errs > then (return 1)
+          ? Either:Right decls ->
+              cond (eq (o_emit (prep_opts p)) "check")
+                  (return 0)
+                  (run_backend p e decls) ; r ;
+;
+let compile_prepared : Prep -> IO Int
+    = @p ->
+        let combined = prep_program p in
+        let res = ElabState:run_e (Elab:elab_program combined) ElabState:elab_new in
+        let e = elab_state res in
+        let errs = ElabState:elab_errors e in
+        cond (not (is_empty errs))
+            (print_lines (map (@er -> concat "error: " (show_elab_error er) ;) errs) > then (return 1))
+            (bind (compile_foreign_res p e) (ret_prep_foreign p)) ;
+;
+
+let compile_file_res : Either String Prep -> IO Int
+    = @ r ->
+        @ ? Either:Left msg -> fail_io msg
+          ? Either:Right p -> compile_prepared p ; r ;
+;
+let compile_file : Opts -> IO Int
+    = @o -> prep_guard o > bind compile_file_res ;
+;
+
+let prep_guard : Opts -> IO (Either String Prep)
+    = @o ->
+        cond (Str:is_empty (o_input o))
+            (return (Either:Left "no input file (try --help)"))
+            (cond (or (eq (o_emit o) "exe") (or (eq (o_emit o) "llvm") (eq (o_emit o) "check")))
+                (prepare o)
+                (return (Either:Left (concat "unknown --emit stage `" (concat (o_emit o) "` (expected check, llvm, or exe)"))))) ;
+;
+
+let run_opts : Opts -> IO Int
+    = @o ->
+        cond (o_help o) (putstrln usage > then (return 0)) (compile_file o) ;
+;
+
+let main_args_res : Either String Opts -> IO Int
+    = @ r ->
+        @ ? Either:Left msg -> fail_io msg
+          ? Either:Right o -> run_opts o ; r ;
+;
+let parse_args_io : List String -> IO (Either String Opts)
+    = @ argv -> return (parse_args argv) ;
+;
+let main : List String -> IO Int
+    = @ argv -> bind main_args_res (parse_args_io argv) ;
+;

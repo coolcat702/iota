@@ -296,11 +296,11 @@ let fr_next_frame : Frame -> Frame
     = @ ? Frame:FrameMk (t * p * k * n) -> Frame:FrameMk (t * p * k * add n 1) ;
 ;
 
-export Head
-let Head : Type
+export LowerHead
+let LowerHead : Type
     = HeadPap + HeadClosure
-& HeadPap : Pap -> Head
-& HeadClosure : Mir:MAtom -> Head
+& HeadPap : Pap -> LowerHead
+& HeadClosure : Mir:MAtom -> LowerHead
 ;
 
 export VR

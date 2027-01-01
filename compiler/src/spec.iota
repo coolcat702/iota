@@ -4,7 +4,7 @@ module Spec |=
 #
 # Differences from `spec.rs`:
 #   - Diagnostics are plain strings in `Either (List String) Ir:IrProgram`.
-#   - State is split into a small static `Env` and dynamic `St`; function/extern and
+#   - State is split into a small static `SpecEnv` and dynamic `SpecState`; function/extern and
 #     instance tables are association lists. This keeps elaboration small enough for
 #     the bootstrap compiler's evaluation-fuel limit.
 
@@ -21,14 +21,14 @@ let Job : Type
 & JobMk : (String * Types:Ty * String) -> Job
 ;
 
-let Env : Type
+let SpecEnv : Type
     = EnvMk
-& EnvMk : (List Ir:Function * List Ir:Extern * Types:TypeInfo) -> Env
+& EnvMk : (List Ir:Function * List Ir:Extern * Types:TypeInfo) -> SpecEnv
 ;
 
-let St : Type
+let SpecState : Type
     = StMk
-& StMk : (List ((String * String) * String) * List Job * List Ir:Function * List Ir:Extern * List String * Int) -> St
+& StMk : (List ((String * String) * String) * List Job * List Ir:Function * List Ir:Extern * List String * Int) -> SpecState
 ;
 
 let find_func : String -> List Ir:Function -> Maybe Ir:Function
@@ -73,26 +73,26 @@ let is_generic : List Ir:Function -> List Ir:Extern -> String -> Bool
                 Bool:False ;) es) ;
 ;
 
-let sp_concrete : Env -> Types:Ty -> HashMap Int Types:Ty -> Types:Ty
-    = @ ? Env:EnvMk (_ * _ * ti), t, tsub ->
+let sp_concrete : SpecEnv -> Types:Ty -> HashMap Int Types:Ty -> Types:Ty
+    = @ ? SpecEnv:EnvMk (_ * _ * ti), t, tsub ->
         Types:norm ti (Types:default_vars (Types:norm ti (Ir:subst_ty t tsub))) ;
 ;
 
-let sp_request : Env -> St -> String -> Types:Ty -> (St * String)
-    = @ ? Env:EnvMk (fs * es * ti), St:StMk (insts * q * outf * oute * errs * c), name, ty0 ->
+let sp_request : SpecEnv -> SpecState -> String -> Types:Ty -> (SpecState * String)
+    = @ ? SpecEnv:EnvMk (fs * es * ti), SpecState:StMk (insts * q * outf * oute * errs * c), name, ty0 ->
         let ty = erase_indices (Types:norm ti (Types:default_vars ty0)) in
         let generic = is_generic fs es name in
         let key = (name * cond generic (Ir:display_ty ty) "") in
-        sp_request_inst (St:StMk (insts * q * outf * oute * errs * c))
+        sp_request_inst (SpecState:StMk (insts * q * outf * oute * errs * c))
             name ty key generic (find_inst key insts) ;
 ;
 
-let sp_request_inst : St -> String -> Types:Ty -> (String * String) -> Bool -> Maybe String -> (St * String)
-    = @ ? St:StMk (insts * q * outf * oute * errs * c), name, ty, key, generic, Maybe:Val m ->
-            (St:StMk (insts * q * outf * oute * errs * c) * m)
-        ? St:StMk (insts * q * outf * oute * errs * c), name, ty, key, generic, Maybe:Nil ->
+let sp_request_inst : SpecState -> String -> Types:Ty -> (String * String) -> Bool -> Maybe String -> (SpecState * String)
+    = @ ? SpecState:StMk (insts * q * outf * oute * errs * c), name, ty, key, generic, Maybe:Val m ->
+            (SpecState:StMk (insts * q * outf * oute * errs * c) * m)
+        ? SpecState:StMk (insts * q * outf * oute * errs * c), name, ty, key, generic, Maybe:Nil ->
             cond (gre (len insts) MAX_INSTANCES)
-                (let st1 = St:StMk (insts * q * outf * oute *
+                (let st1 = SpecState:StMk (insts * q * outf * oute *
                             (List:Cons (concat "more than "
                                 (concat (show MAX_INSTANCES)
                                     " function instances were generated: a polymorphic function probably calls itself at ever larger types") * errs)) * c) in
@@ -101,10 +101,10 @@ let sp_request_inst : St -> String -> Types:Ty -> (String * String) -> Bool -> M
                  let mangled = cond generic (concat name (concat "$" (show c1))) name in
                  let insts1 = List:Cons ((key * mangled) * insts) in
                  let q1 = append q [Job:JobMk (name * ty * mangled)] in
-                 (St:StMk (insts1 * q1 * outf * oute * errs * c1) * mangled)) ;
+                 (SpecState:StMk (insts1 * q1 * outf * oute * errs * c1) * mangled)) ;
 ;
 
-let sp_atom : Env -> St -> HashMap Int Types:Ty -> Ir:Atom -> (St * Ir:Atom)
+let sp_atom : SpecEnv -> SpecState -> HashMap Int Types:Ty -> Ir:Atom -> (SpecState * Ir:Atom)
     = @ ? env, st, tsub, Ir:Atom:AVar n -> (st * Ir:Atom:AVar n)
         ? env, st, tsub, Ir:Atom:ALit l -> (st * Ir:Atom:ALit l)
         ? env, st, tsub, Ir:Atom:AUnit -> (st * Ir:Atom:AUnit)
@@ -114,7 +114,7 @@ let sp_atom : Env -> St -> HashMap Int Types:Ty -> Ir:Atom -> (St * Ir:Atom)
             (fst req * Ir:Atom:AGlobal (rst req * t2)) ;
 ;
 
-let sp_ctor_val : Env -> St -> HashMap Int Types:Ty -> String -> Maybe Ir:Atom -> (St * Ir:Itm)
+let sp_ctor_val : SpecEnv -> SpecState -> HashMap Int Types:Ty -> String -> Maybe Ir:Atom -> (SpecState * Ir:Itm)
     = @ ? env, st, tsub, tag, Maybe:Nil -> (st * Ir:Itm:VCtor (tag * Maybe:Nil))
         ? env, st, tsub, tag, Maybe:Val a ->
             let ra = sp_atom env st tsub a in
@@ -122,8 +122,8 @@ let sp_ctor_val : Env -> St -> HashMap Int Types:Ty -> String -> Maybe Ir:Atom -
 ;
 
 
-let env_ti : Env -> Types:TypeInfo
-    = @ ? Env:EnvMk (_ * _ * ti) -> ti ;
+let env_ti : SpecEnv -> Types:TypeInfo
+    = @ ? SpecEnv:EnvMk (_ * _ * ti) -> ti ;
 ;
 
 let ground_simple : Types:Ty -> Bool
@@ -218,8 +218,8 @@ let scrut_ty_of : Ir:Atom -> HashMap String Types:Ty -> Maybe Types:Ty
 ;
 
 let sp_map_arms
-    : (Env -> St -> HashMap String Types:Ty -> HashMap Int Types:Ty -> Ir:Itm -> (St * Ir:Itm))
-      -> Env -> St -> HashMap String Types:Ty -> HashMap Int Types:Ty -> List Ir:Itm -> (St * List Ir:Itm)
+    : (SpecEnv -> SpecState -> HashMap String Types:Ty -> HashMap Int Types:Ty -> Ir:Itm -> (SpecState * Ir:Itm))
+      -> SpecEnv -> SpecState -> HashMap String Types:Ty -> HashMap Int Types:Ty -> List Ir:Itm -> (SpecState * List Ir:Itm)
     = @ ? rec, env, st, vars, tsub, [] -> (st * [])
         ? rec, env, st, vars, tsub, List:Cons (Ir:Itm:Arm (pat * body) * rest) ->
             let p1 = rec env st vars tsub body in
@@ -231,7 +231,7 @@ let sp_map_arms
             (fst p2 * List:Cons (rst p1 * rst p2)) ;
 ;
 
-let sp_term : Env -> St -> HashMap String Types:Ty -> HashMap Int Types:Ty -> Ir:Itm -> (St * Ir:Itm)
+let sp_term : SpecEnv -> SpecState -> HashMap String Types:Ty -> HashMap Int Types:Ty -> Ir:Itm -> (SpecState * Ir:Itm)
     = @ ? env, st, vars, tsub, Ir:Itm:VAtom a ->
             let r = sp_atom env st tsub a in
             (fst r * Ir:Itm:VAtom (rst r))
@@ -279,9 +279,9 @@ let vars_of_params : List (String * Types:Ty) -> HashMap String Types:Ty
         ? List:Cons ((n * t) * rest) -> HashMap:insert n t (vars_of_params rest) ;
 ;
 
-let sp_process_func : Env -> St -> Ir:Function -> Job -> St
-    = @ ? Env:EnvMk (fs * es * ti), St:StMk (insts * q * outf * oute * errs * c), f, Job:JobMk (name * job_ty * mangled) ->
-        let env = Env:EnvMk (fs * es * ti) in
+let sp_process_func : SpecEnv -> SpecState -> Ir:Function -> Job -> SpecState
+    = @ ? SpecEnv:EnvMk (fs * es * ti), SpecState:StMk (insts * q * outf * oute * errs * c), f, Job:JobMk (name * job_ty * mangled) ->
+        let env = SpecEnv:EnvMk (fs * es * ti) in
         let generic = Types:norm ti (Ir:fn_chain (Ir:function_params f) (Ir:function_ret f)) in
         let tsub = Ir:match_ty generic job_ty HashMap:empty in
         let params = map (@ p ->
@@ -289,15 +289,15 @@ let sp_process_func : Env -> St -> Ir:Function -> Job -> St
             let t = rst p in
             (n * sp_concrete env t tsub) ;) (Ir:function_params f) in
         let ret = sp_concrete env (Ir:function_ret f) tsub in
-        let rb = sp_term env (St:StMk (insts * q * outf * oute * errs * c)) (vars_of_params params) tsub (Ir:function_body f) in
+        let rb = sp_term env (SpecState:StMk (insts * q * outf * oute * errs * c)) (vars_of_params params) tsub (Ir:function_body f) in
         let fn = Ir:Function:Function (mangled * params * ret *
             Ir:fn_chain params ret * rst rb * Ir:function_span f) in
         sp_st_add_func (fst rb) fn ;
 ;
 
-let sp_st_add_func : St -> Ir:Function -> St
-    = @ ? St:StMk (i * q * of * oe * er * c), fn ->
-            St:StMk (i * q * append of [fn] * oe * er * c) ;
+let sp_st_add_func : SpecState -> Ir:Function -> SpecState
+    = @ ? SpecState:StMk (i * q * of * oe * er * c), fn ->
+            SpecState:StMk (i * q * append of [fn] * oe * er * c) ;
 ;
 
 let extern_error : String -> Maybe Lang:Intrinsic -> List String -> List String
@@ -307,35 +307,35 @@ let extern_error : String -> Maybe Lang:Intrinsic -> List String -> List String
         ? _, Maybe:Val _, errs -> errs ;
 ;
 
-let sp_process_extern : Env -> St -> Ir:Extern -> Job -> St
-    = @ ? env, St:StMk (insts * q * outf * oute * errs * c), ex, Job:JobMk (name * job_ty * mangled) ->
+let sp_process_extern : SpecEnv -> SpecState -> Ir:Extern -> Job -> SpecState
+    = @ ? env, SpecState:StMk (insts * q * outf * oute * errs * c), ex, Job:JobMk (name * job_ty * mangled) ->
         let errs1 = extern_error name (Ir:extern_intrinsic ex) errs in
         let out = Ir:Extern:Extern (mangled * Ir:extern_arity ex * job_ty *
             Ir:extern_intrinsic ex * Ir:extern_span ex) in
-        St:StMk (insts * q * outf * append oute [out] * errs1 * c) ;
+        SpecState:StMk (insts * q * outf * append oute [out] * errs1 * c) ;
 ;
 
-let sp_dispatch : Env -> St -> Job -> Maybe Ir:Function -> Maybe Ir:Extern -> St
+let sp_dispatch : SpecEnv -> SpecState -> Job -> Maybe Ir:Function -> Maybe Ir:Extern -> SpecState
     = @ ? env, st, job, Maybe:Val fn, _ -> sp_process_func env st fn job
         ? env, st, job, Maybe:Nil, Maybe:Val ex -> sp_process_extern env st ex job
         ? _, st, _, Maybe:Nil, Maybe:Nil -> st ;
 ;
 
-let sp_process : Env -> St -> Job -> St
-    = @ ? Env:EnvMk (fs * es * ti), st, Job:JobMk (name * job_ty * mangled) ->
-        sp_dispatch (Env:EnvMk (fs * es * ti)) st (Job:JobMk (name * job_ty * mangled))
+let sp_process : SpecEnv -> SpecState -> Job -> SpecState
+    = @ ? SpecEnv:EnvMk (fs * es * ti), st, Job:JobMk (name * job_ty * mangled) ->
+        sp_dispatch (SpecEnv:EnvMk (fs * es * ti)) st (Job:JobMk (name * job_ty * mangled))
             (find_func name fs) (find_extern name es) ;
 ;
 
-let sp_run : Env -> St -> St
-    = @ ? env, St:StMk (i * [] * f * e * er * c) ->
-            St:StMk (i * [] * f * e * er * c)
-        ? env, St:StMk (i * List:Cons (job * rest) * f * e * er * c) ->
-            sp_run env (sp_process env (St:StMk (i * rest * f * e * er * c)) job) ;
+let sp_run : SpecEnv -> SpecState -> SpecState
+    = @ ? env, SpecState:StMk (i * [] * f * e * er * c) ->
+            SpecState:StMk (i * [] * f * e * er * c)
+        ? env, SpecState:StMk (i * List:Cons (job * rest) * f * e * er * c) ->
+            sp_run env (sp_process env (SpecState:StMk (i * rest * f * e * er * c)) job) ;
 ;
 
-let finish_spec : St -> Either (List String) Ir:IrProgram
-    = @ ? St:StMk (i * q * outf * oute * errs * c) ->
+let finish_spec : SpecState -> Either (List String) Ir:IrProgram
+    = @ ? SpecState:StMk (i * q * outf * oute * errs * c) ->
             let es = reverse errs in
             cond (is_empty es)
                 (Either:Right (Ir:IrProgram:IrProgram (outf * oute)))
@@ -343,7 +343,7 @@ let finish_spec : St -> Either (List String) Ir:IrProgram
 ;
 
 let specialize_entry
-    : Env -> St -> String -> Maybe Ir:Function -> Either (List String) Ir:IrProgram
+    : SpecEnv -> SpecState -> String -> Maybe Ir:Function -> Either (List String) Ir:IrProgram
     = @ ? env, st, entry, Maybe:Nil ->
             Either:Left [concat "entry point `" (concat entry "` not found")]
         ? env, st, entry, Maybe:Val f ->
@@ -354,7 +354,7 @@ let specialize_entry
 export specialize
 let specialize : Ir:IrProgram -> Types:TypeInfo -> Lang:Lang -> String -> Either (List String) Ir:IrProgram
     = @ prog, ti, lang, entry ->
-        let env = Env:EnvMk (Ir:program_functions prog * Ir:program_externs prog * ti) in
-        let st = St:StMk ([] * [] * [] * [] * [] * 0) in
+        let env = SpecEnv:EnvMk (Ir:program_functions prog * Ir:program_externs prog * ti) in
+        let st = SpecState:StMk ([] * [] * [] * [] * [] * 0) in
         specialize_entry env st entry (find_func entry (Ir:program_functions prog)) ;
 ;

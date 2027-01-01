@@ -237,7 +237,7 @@ let inst_k : Closure Value -> Value -> K Value
 ;
 
 let apply_k : Value -> Value -> K Value
-    = @ f, x -> Conv:lift_n (Nbe:apply f x) ;
+    = @ f, x -> Conv:lift_n (Nbe:apply_value f x) ;
 ;
 
 let fst_k : Value -> K Value

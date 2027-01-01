@@ -15,7 +15,7 @@ import ./types.iota
 import std/hashmap.iota
 import std/str.iota
 
-let Name : Type = String;
+let IrName : Type = String;
 
 # A trivial, side-effect-free, duplicable value.
 export Atom
@@ -27,7 +27,7 @@ let Atom : Type
 & AGlobal : (String * Types:Ty) -> Atom
 ;
 
-# The recursive part of the IR: values, expressions and case arms. `Value`, `Expr` and `Arm`
+# The recursive part of the IR: values, expressions and case arms. `IrValue`, `IrExpr` and `Arm`
 # are aliases of this one data type because Iota data types cannot refer to each other forward;
 # constructors live under `Itm` (`Itm:VAtom`, `Itm:ELet`, `Itm:Arm`, ...).
 export Itm
@@ -49,9 +49,9 @@ let Itm : Type
 & Arm : (CasePat * Itm) -> Itm
 ;
 
-let Value : Type = Itm;
+let IrValue : Type = Itm;
 
-let Expr : Type = Itm;
+let IrExpr : Type = Itm;
 
 let Arm : Type = Itm;
 

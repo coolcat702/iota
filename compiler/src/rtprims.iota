@@ -1,0 +1,94 @@
+module RtPrims |=
+
+# Runtime primitives: effectful operations implemented in C (`runtime/iota_rt.c`,
+# `src/rtprims.rs`). Each entry has a key (the intrinsic key in `prelude/lang.def`),
+# a C symbol, argument kinds and a result kind.
+#
+# Differences from `rtprims.rs`:
+#   - The table is keyed by the intrinsic key (a `String`), not indexed by `u8`.
+#   - Kinds and signatures are plain values instead of slices.
+
+export RtKind
+let RtKind : Type
+    = KInt + KFloat + KStr + KUnit
+& KInt : RtKind
+& KFloat : RtKind
+& KStr : RtKind
+& KUnit : RtKind
+;
+
+export RtPrim
+let RtPrim : Type
+    = RtPrim
+& RtPrim : (String * String * List RtKind * RtKind) -> RtPrim
+;
+
+let int_ : RtKind = RtKind:KInt;
+let float_ : RtKind = RtKind:KFloat;
+let str_ : RtKind = RtKind:KStr;
+let unit_ : RtKind = RtKind:KUnit;
+
+export rt_table
+let rt_table : List RtPrim
+    = [RtPrim:RtPrim ("fs_read" * "rt_fs_read" * [str_, int_] * str_),
+       RtPrim:RtPrim ("fs_write" * "rt_fs_write" * [str_, str_, int_] * str_),
+       RtPrim:RtPrim ("fs_kind" * "rt_fs_kind" * [str_] * int_),
+       RtPrim:RtPrim ("fs_stat" * "rt_fs_stat" * [str_] * str_),
+       RtPrim:RtPrim ("fs_remove" * "rt_fs_remove" * [str_] * str_),
+       RtPrim:RtPrim ("fs_mkdir" * "rt_fs_mkdir" * [str_] * str_),
+       RtPrim:RtPrim ("fs_list" * "rt_fs_list" * [str_] * str_),
+       RtPrim:RtPrim ("fs_rename" * "rt_fs_rename" * [str_, str_] * str_),
+       RtPrim:RtPrim ("fs_cwd" * "rt_fs_cwd" * [] * str_),
+       RtPrim:RtPrim ("fs_chdir" * "rt_fs_chdir" * [str_] * str_),
+       RtPrim:RtPrim ("fs_realpath" * "rt_fs_realpath" * [str_] * str_),
+       RtPrim:RtPrim ("sys_args" * "rt_sys_args" * [] * str_),
+       RtPrim:RtPrim ("sys_exit" * "rt_sys_exit" * [int_] * unit_),
+       RtPrim:RtPrim ("sys_getenv" * "rt_sys_getenv" * [str_] * str_),
+       RtPrim:RtPrim ("sys_environ" * "rt_sys_environ" * [] * str_),
+       RtPrim:RtPrim ("sys_pid" * "rt_sys_pid" * [] * int_),
+       RtPrim:RtPrim ("io_flush" * "rt_io_flush" * [] * unit_),
+       RtPrim:RtPrim ("io_eprint" * "rt_io_eprint" * [str_, int_] * unit_),
+       RtPrim:RtPrim ("io_stdin_all" * "rt_io_stdin_all" * [] * str_),
+       RtPrim:RtPrim ("io_getln_opt" * "rt_io_getln_opt" * [] * str_),
+       RtPrim:RtPrim ("time_unix" * "rt_time_unix" * [] * float_),
+       RtPrim:RtPrim ("time_mono" * "rt_time_mono" * [] * float_),
+       RtPrim:RtPrim ("time_offset" * "rt_time_offset" * [float_] * int_),
+       RtPrim:RtPrim ("time_sleep" * "rt_time_sleep" * [int_] * unit_),
+       RtPrim:RtPrim ("rng_seed" * "rt_rng_seed" * [] * int_),
+       RtPrim:RtPrim ("term_is_tty" * "rt_term_is_tty" * [int_] * int_),
+       RtPrim:RtPrim ("term_raw" * "rt_term_raw" * [int_] * int_),
+       RtPrim:RtPrim ("term_key" * "rt_term_key" * [int_] * int_),
+       RtPrim:RtPrim ("term_cols" * "rt_term_cols" * [] * int_),
+       RtPrim:RtPrim ("term_rows" * "rt_term_rows" * [] * int_),
+       RtPrim:RtPrim ("term_resized" * "rt_term_resized" * [] * int_),
+       RtPrim:RtPrim ("proc_run" * "rt_proc_run" * [str_, str_, int_] * str_)]
+;
+
+export rt_prim_key
+let rt_prim_key : RtPrim -> String
+    = @ ? RtPrim:RtPrim (k * _ * _ * _) -> k ;
+;
+export rt_prim_c
+let rt_prim_c : RtPrim -> String
+    = @ ? RtPrim:RtPrim (_ * c * _ * _) -> c ;
+;
+export rt_prim_args
+let rt_prim_args : RtPrim -> List RtKind
+    = @ ? RtPrim:RtPrim (_ * _ * a * _) -> a ;
+;
+export rt_prim_ret
+let rt_prim_ret : RtPrim -> RtKind
+    = @ ? RtPrim:RtPrim (_ * _ * _ * r) -> r ;
+;
+
+let find_go : String -> List RtPrim -> Maybe RtPrim
+    = @ ? _, [] -> Maybe:Nil
+        ? k, List:Cons (p * rest) ->
+            cond (eq k (rt_prim_key p)) (Maybe:Val p) (find_go k rest) ;
+;
+
+# The runtime primitive called `key`, if there is one.
+export rt_get
+let rt_get : String -> Maybe RtPrim
+    = @ k -> find_go k rt_table ;
+;

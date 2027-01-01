@@ -28,54 +28,54 @@ let ParseError : Type = String * Int;
 
 
 # the tokens that are left, the offset of the end of the text, the end of the last token read
-let St : Type = List Lexer:Spanned * Int * Int;
+let ParserSt : Type = List Lexer:Spanned * Int * Int;
 
 
 let P : (a : Type) -> Type
-    = @a -> St -> Either ParseError (a * St);
+    = @a -> ParserSt -> Either ParseError (a * ParserSt);
 ;
 
 # ---- the state ----
 
-let peek : St -> Maybe Lexer:Token
+let peek : ParserSt -> Maybe Lexer:Token
     = @ ? (List:Cons ((t * _) * _) * _) -> Maybe:Val t
         ? _                             -> Maybe:Nil
     ;
 ;
 
-let head_spanned : St -> Maybe Lexer:Spanned
+let head_spanned : ParserSt -> Maybe Lexer:Spanned
     = @ ? (List:Cons (t * _) * _) -> Maybe:Val t
         ? _                       -> Maybe:Nil
     ;
 ;
 
 # the offset of the next token, or of the end of the text
-let here : St -> Int
+let here : ParserSt -> Int
     = @ ? (List:Cons ((_ * (s * _)) * _) * _) -> s
         ? (_ * eof * _)                       -> eof
     ;
 ;
 
-let prev_end : St -> Int
+let prev_end : ParserSt -> Int
     = @? (_ * _ * p) -> p;
 ;
 
-let skip_n : Int -> St -> St
+let skip_n : Int -> ParserSt -> ParserSt
     = @ ? n, st $ (List:Cons ((_ * (_ * e)) * rest) * eof * _) ->
             cond (gr n 0) (skip_n (sub n 1) (rest * eof * e)) st
         ? _, st -> st
     ;
 ;
 
-let skip : St -> St
+let skip : ParserSt -> ParserSt
     = skip_n 1
 ;
 
-let peek_at : Int -> St -> Maybe Lexer:Token
+let peek_at : Int -> ParserSt -> Maybe Lexer:Token
     = @n, st -> peek (skip_n n st);
 ;
 
-let spanned_at : Int -> St -> Maybe Lexer:Spanned
+let spanned_at : Int -> ParserSt -> Maybe Lexer:Spanned
     = @n, st -> head_spanned (skip_n n st);
 ;
 
@@ -85,17 +85,17 @@ let tok_is : Lexer:Token -> Maybe Lexer:Token -> Bool
     ;
 ;
 
-let is_next : Lexer:Token -> St -> Bool
+let is_next : Lexer:Token -> ParserSt -> Bool
     = @tok, st -> tok_is tok (peek st);
 ;
 
-let nth_is : Int -> Lexer:Token -> St -> Bool
+let nth_is : Int -> Lexer:Token -> ParserSt -> Bool
     = @n, tok, st -> tok_is tok (peek_at n st);
 ;
 
 # ---- errors ----
 
-let err : [a : Type] -> String -> St -> Either ParseError a
+let err : [a : Type] -> String -> ParserSt -> Either ParseError a
     = @msg, st -> Either:Left (msg * here st);
 ;
 
@@ -105,7 +105,7 @@ let found_tok : Maybe Lexer:Token -> String
     ;
 ;
 
-let expected : String -> St -> String
+let expected : String -> ParserSt -> String
     = @what, st -> concat "expected " (concat what (concat ", found " (found_tok (peek st))));
 ;
 
@@ -120,7 +120,7 @@ let adv : [a : Type] -> a -> P a
     = @x, st -> Either:Right (x * skip st);
 ;
 
-let bind_result : [a : Type] -> [b : Type] -> (a -> P b) -> Either ParseError (a * St) -> Either ParseError (b * St)
+let bind_result : [a : Type] -> [b : Type] -> (a -> P b) -> Either ParseError (a * ParserSt) -> Either ParseError (b * ParserSt)
     = @ ? _, Either:Left e          -> Either:Left e
         ? f, Either:Right (x * st)  -> f x st
     ;
@@ -138,7 +138,7 @@ let mapp : [a : Type] -> [b : Type] -> (a -> b) -> P a -> P b
     = @f, p -> bindp (@x -> pure_p (f x);) p;
 ;
 
-let go : [a : Type] -> P a -> St -> Either ParseError (a * St)
+let go : [a : Type] -> P a -> ParserSt -> Either ParseError (a * ParserSt)
     = @p, st -> p st;
 ;
 
@@ -195,7 +195,7 @@ let dec : Int -> Int
 ;
 
 # `many test p` reads `p` for as long as `test` holds
-let many : [a : Type] -> (St -> Bool) -> P a -> P (List a)
+let many : [a : Type] -> (ParserSt -> Bool) -> P a -> P (List a)
     = @test, p, st ->
         cond (test st)
             (bind_result (@x -> mapp (cons x) (many test p);) (p st))
@@ -206,7 +206,7 @@ let many : [a : Type] -> (St -> Bool) -> P a -> P (List a)
 # ---- names ----
 
 # a colon with no space on either side of it, and no `[` after it (`Vec : [n : Nat] -> ...`)
-let colon_glued : St -> Bool
+let colon_glued : ParserSt -> Bool
     = @ ? (List:Cons ((Lexer:Token:Colon * (cs * ce)) * List:Cons ((nt * (ns * _)) * _)) * _ * prev) ->
             and (eq cs prev) (and (eq ns ce) (not (tok_is Lexer:Token:LBracket (Maybe:Val nt))))
         ? _ -> Bool:False
@@ -214,7 +214,7 @@ let colon_glued : St -> Bool
 ;
 
 # the same, for a type, where an identifier has to follow
-let type_colon_glued : St -> Bool
+let type_colon_glued : ParserSt -> Bool
     = @ ? (List:Cons ((Lexer:Token:Colon * (cs * ce)) * List:Cons ((Lexer:Token:Ident _ * (ns * _)) * _)) * _ * prev) ->
             and (eq cs prev) (eq ns ce)
         ? _ -> Bool:False
@@ -222,7 +222,7 @@ let type_colon_glued : St -> Bool
 ;
 
 # at the start of an atom: `:Ctor`, with no space between `:` and the name
-let prefix_ctor_ahead : St -> Bool
+let prefix_ctor_ahead : ParserSt -> Bool
     = @st -> cond (is_next Lexer:Token:Colon st) (prefix_glued (spanned_at 0 st) (spanned_at 1 st)) Bool:False;
 ;
 
@@ -254,7 +254,7 @@ let fits_i32_text : String -> Bool
     = Lexer:fits_i32 []
 ;
 
-let too_big : String -> St -> Either ParseError Unit
+let too_big : String -> ParserSt -> Either ParseError Unit
     = @text, st -> err (concat "integer literal " (concat text " does not fit in 32 bits")) st;
 ;
 
@@ -281,7 +281,7 @@ let char_pats : String -> List Ast:Pattern
 # ---- quantities and kinds ----
 
 # `0` or `1`, written exactly like that
-let is_quantity_literal : Int -> St -> Bool
+let is_quantity_literal : Int -> ParserSt -> Bool
     = @n, st -> quantity_tok (peek_at n st);
 ;
 
@@ -311,7 +311,7 @@ let is_one : Ast:Quantity -> Bool
 ;
 
 # does the kind (up to the `)` `]` `=` `;` that ends it) hold only `Type`, names and `->`?
-let plain_kind_ahead : St -> Bool
+let plain_kind_ahead : ParserSt -> Bool
     = @? (ts * _ * _) -> scan_plain 0 Bool:False ts;
 ;
 
@@ -331,11 +331,11 @@ let scan_plain : Int -> Bool -> List Lexer:Spanned -> Bool
 ;
 
 # is it `C` or `C, D, ...` and then the `)`? (classes, or a promoted data type)
-let class_list_ahead : St -> Bool
+let class_list_ahead : ParserSt -> Bool
     = @? (ts * _ * _) -> class_scan ts;
 ;
 
-let class_list_bracket_ahead : St -> Bool
+let class_list_bracket_ahead : ParserSt -> Bool
     = @? (ts * _ * _) -> class_scan_bracket ts;
 ;
 
@@ -438,11 +438,11 @@ let class_names_tail : String -> P (List String)
 ;
 
 # `[0 x : K] ->`
-let at_implicit_binder : St -> Bool
+let at_implicit_binder : ParserSt -> Bool
     = @st -> and (is_next Lexer:Token:LBracket st) (implicit_at (cond (is_quantity_literal 1 st) 2 1) st);
 ;
 
-let implicit_at : Int -> St -> Bool
+let implicit_at : Int -> ParserSt -> Bool
     = @o, st -> and (tok_is_ident (peek_at o st)) (nth_is (succ o) Lexer:Token:Colon st);
 ;
 
@@ -650,11 +650,11 @@ let type_prod_item : P Ast:Typ
 
 # `(x : A)` or `(0 x : A)`: a dependent binder, not a parenthesised type. (`(Nat:Succ n)` is a
 # qualified name, written without spaces around the colon.)
-let dep_binder_ahead : St -> Bool
+let dep_binder_ahead : ParserSt -> Bool
     = @st -> and (is_next Lexer:Token:LParen st) (dep_at (cond (is_quantity_literal 1 st) 2 1) st);
 ;
 
-let dep_at : Int -> St -> Bool
+let dep_at : Int -> ParserSt -> Bool
     = @o, st ->
         and (tok_is_ident (peek_at o st))
             (and (nth_is (succ o) Lexer:Token:Colon st)
@@ -710,7 +710,7 @@ let type_arg : P Ast:Typ
     = @st -> cond (named_arg_ahead st) (named_arg st) (type_atom st);
 ;
 
-let starts_type_atom : St -> Bool
+let starts_type_atom : ParserSt -> Bool
     = @st -> or (type_atom_start (peek st)) (prefix_ctor_ahead st);
 ;
 
@@ -904,7 +904,7 @@ let atom_start : Maybe Lexer:Token -> Bool
 ;
 
 # `*` also takes a `~` expression as an operand, so `a * ~ b` is `a * (~ b)`
-let starts_operand : Op -> St -> Bool
+let starts_operand : Op -> ParserSt -> Bool
     = @op, st -> or (or (atom_start (peek st)) (prefix_ctor_ahead st)) (and (is_pairing op) (is_next Lexer:Token:Tilde st));
 ;
 
@@ -1047,7 +1047,7 @@ let arg : P Ast:Expr
 ;
 
 # `[name = ...`: a named argument, not a list (a list never has a `=` at its top)
-let named_arg_ahead : St -> Bool
+let named_arg_ahead : ParserSt -> Bool
     = @st -> and (is_next Lexer:Token:LBracket st) (and (tok_is_ident (peek_at 1 st)) (nth_is 2 Lexer:Token:Eq st));
 ;
 
@@ -1242,7 +1242,7 @@ let let_in : P Ast:Expr
     = @st -> cond (let_simple st) (simple_let st) (pattern_let st);
 ;
 
-let let_simple : St -> Bool
+let let_simple : ParserSt -> Bool
     = @st ->
         and (let_name (peek_at 1 st))
             (or (nth_is 2 Lexer:Token:Eq st) (nth_is 2 Lexer:Token:Colon st))
@@ -1785,7 +1785,7 @@ let name_span : P (String * Lexer:Span)
     = @st -> bind_result (@n, st2 -> Either:Right ((n * (here st * prev_end st2)) * st2);) (ident st);
 ;
 
-let starts_param : St -> Bool
+let starts_param : ParserSt -> Bool
     = @st -> or (tok_is_ident (peek st)) (is_next Lexer:Token:LParen st);
 ;
 
@@ -2017,7 +2017,7 @@ let module_end : P Unit
     = @st -> cond (is_next Lexer:Token:Semi st) (eat Lexer:Token:Semi st) (Either:Right (unit * st));
 ;
 
-let has_item : St -> Bool
+let has_item : ParserSt -> Bool
     = @st -> and (is_some (peek st)) (not (is_next Lexer:Token:Semi st));
 ;
 
@@ -2112,7 +2112,7 @@ let program_rest : Ast:Item -> P Ast:Program
 
 
 
-let has_token : St -> Bool
+let has_token : ParserSt -> Bool
     = @st -> is_some (peek st);
 ;
 
@@ -2166,7 +2166,7 @@ let bind_either : [a : Type] -> [b : Type] -> (a -> Either ParseError b) -> Eith
     ;
 ;
 
-let finished : Either ParseError (Ast:Program * St) -> Either ParseError Ast:Program
+let finished : Either ParseError (Ast:Program * ParserSt) -> Either ParseError Ast:Program
     = @r -> bind_either (@ps -> checked (pfst ps) (check_exports (pfst ps));) r;
 ;
 

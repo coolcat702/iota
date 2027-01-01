@@ -17,7 +17,7 @@ import std/hashset.iota
 import std/sort.iota
 import std/str.iota
 
-let Sig : Type = HashMap String (List Bool);
+let LazySig : Type = HashMap String (List Bool);
 let Pre : Type = List (String * Mir:MTy * Mir:MTerm);
 
 let maybe_or : [a : Type] -> a -> Maybe a -> a
@@ -105,7 +105,7 @@ let no_dem : Maybe Dem = Maybe:Nil;
 let empty_strict : HashSet String = HashSet:empty;
 
 let analyze_acc
-    : Sig -> (Sig -> HashSet String -> Mir:MTerm -> (Dem * HashSet String))
+    : LazySig -> (LazySig -> HashSet String -> Mir:MTerm -> (Dem * HashSet String))
     -> (Maybe Dem * HashSet String) -> Mir:MTerm -> (Maybe Dem * HashSet String)
     = @ sig, rec, acc, arm ->
         let r = rec sig (rst acc) (arm_body arm) in
@@ -113,7 +113,7 @@ let analyze_acc
 ;
 
 # Shared by `value_demand` and `expr` in Rust.
-let analyze_term : Sig -> HashSet String -> Mir:MTerm -> (Dem * HashSet String)
+let analyze_term : LazySig -> HashSet String -> Mir:MTerm -> (Dem * HashSet String)
     = @ ? sig, st, Mir:MTerm:VAtom a -> (dem_one a * st)
         ? _, st, Mir:MTerm:VProj (a * _) -> (dem_one a * st)
         ? _, st, Mir:MTerm:VField (a * _ * _) -> (dem_one a * st)
@@ -161,7 +161,7 @@ let param_flags : Dem -> List (String * Mir:MTy) -> List Bool
                 (List:Cons (Bool:False * param_flags d rest)) ;
 ;
 
-let process_func : Sig -> Mir:MFunc -> (List Bool * HashSet String)
+let process_func : LazySig -> Mir:MFunc -> (List Bool * HashSet String)
     = @ sig, f ->
         let r : (Dem * HashSet String) = analyze_term sig empty_strict (Mir:mfunc_body f) in
         let d = fst r in
@@ -171,8 +171,8 @@ let process_func : Sig -> Mir:MFunc -> (List Bool * HashSet String)
 ;
 
 let analyze_funcs
-    : List Mir:MFunc -> Sig -> Sig -> HashMap String (HashSet String) -> Bool
-    -> (Sig * HashMap String (HashSet String) * Bool)
+    : List Mir:MFunc -> LazySig -> LazySig -> HashMap String (HashSet String) -> Bool
+    -> (LazySig * HashMap String (HashSet String) * Bool)
     = @ ? [], _, new, sl, ch -> (new * sl * ch)
         ? List:Cons (f * rest), sig, new, sl, ch ->
             let r = process_func sig f in
@@ -187,7 +187,7 @@ let analyze_funcs
                 ch2 ;
 ;
 
-let strictness_go : Mir:MProgram -> Sig -> (Sig * HashMap String (HashSet String))
+let strictness_go : Mir:MProgram -> LazySig -> (LazySig * HashMap String (HashSet String))
     = @ prog, sig ->
         let funcs = Mir:mprogram_funcs prog in
         let r = analyze_funcs funcs sig sig HashMap:empty Bool:False in
@@ -197,7 +197,7 @@ let strictness_go : Mir:MProgram -> Sig -> (Sig * HashMap String (HashSet String
         cond ch (strictness_go prog newSig) (newSig * sl) ;
 ;
 
-let init_sig : List Mir:MFunc -> Sig
+let init_sig : List Mir:MFunc -> LazySig
     = @ ? [] -> HashMap:empty
         ? List:Cons (f * rest) ->
             HashMap:insert (Mir:mfunc_name f)
@@ -205,7 +205,7 @@ let init_sig : List Mir:MFunc -> Sig
                 (init_sig rest) ;
 ;
 
-let strictness : Mir:MProgram -> (Sig * HashMap String (HashSet String))
+let strictness : Mir:MProgram -> (LazySig * HashMap String (HashSet String))
     = @ prog -> strictness_go prog (init_sig (Mir:mprogram_funcs prog)) ;
 ;
 
@@ -398,7 +398,7 @@ let is_prod_mty : Maybe Mir:MTy -> Bool
 ;
 
 let build_op
-    : List Mir:DataDef -> Sig -> Mir:MTerm -> Mir:MTy -> LzState -> Pre
+    : List Mir:DataDef -> LazySig -> Mir:MTerm -> Mir:MTy -> LzState -> Pre
     -> (Mir:MTerm * Bool * LzState * Pre)
     = @ ? datas, sig, Mir:MTerm:VCall (func * args), ty, st, pre ->
             let flags = maybe_or [] (HashMap:get func sig) in
@@ -617,7 +617,7 @@ let lz_direct
 
 let lz_let_strict
     : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
-    -> List Mir:DataDef -> Sig -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
+    -> List Mir:DataDef -> LazySig -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
     -> (Mir:MTerm * LzState)
     = @ rec, datas, sig, x, ty, v, rest, st ->
         let rb = build_op datas sig v ty st [] in
@@ -640,7 +640,7 @@ let lz_let_strict
 
 let lz_let_lazy
     : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
-    -> List Mir:DataDef -> Sig -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
+    -> List Mir:DataDef -> LazySig -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
     -> (Mir:MTerm * LzState)
     = @ rec, datas, sig, x, ty, v, rest, st ->
         let env_t = LzState:LzState (lz_tys st * HashMap:empty * lz_n st) in
@@ -675,7 +675,7 @@ let lz_let_lazy
 
 let lz_let_maybe
     : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
-    -> List Mir:DataDef -> Sig -> HashSet String
+    -> List Mir:DataDef -> LazySig -> HashSet String
     -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
     -> Maybe (Mir:MTerm * LzState) -> (Mir:MTerm * LzState)
     = @ ? rec, datas, sig, strict, x, ty, v, rest, st, Maybe:Val result -> result
@@ -689,7 +689,7 @@ let lz_let_maybe
 
 let lz_let
     : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
-    -> List Mir:DataDef -> Sig -> HashSet String
+    -> List Mir:DataDef -> LazySig -> HashSet String
     -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState -> (Mir:MTerm * LzState)
     = @ rec, datas, sig, strict, x, ty, v, rest, st ->
         lz_let_maybe rec datas sig strict x ty v rest st
@@ -705,7 +705,7 @@ let arm_pat_body : Mir:MTerm -> (Mir:MPat * Mir:MTerm)
 
 let lz_arms
     : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
-    -> List Mir:DataDef -> Sig -> HashSet String -> List Mir:MTerm -> LzState
+    -> List Mir:DataDef -> LazySig -> HashSet String -> List Mir:MTerm -> LzState
     -> (List Mir:MTerm * LzState)
     = @ ? _, _, _, _, [], base -> ([] * base)
         ? rec, datas, sig, strict, List:Cons (arm * rest), base ->
@@ -721,7 +721,7 @@ let lz_arms
 
 let match_lz_expr
     : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
-    -> List Mir:DataDef -> Sig -> HashSet String -> Mir:MTerm -> LzState
+    -> List Mir:DataDef -> LazySig -> HashSet String -> Mir:MTerm -> LzState
     -> (Mir:MTerm * LzState)
     = @ ? rec, datas, sig, strict, Mir:MTerm:ERet a, st ->
             let r = lz_val a st [] in
@@ -736,7 +736,7 @@ let match_lz_expr
 ;
 
 let lz_expr
-    : List Mir:DataDef -> Sig -> HashSet String -> Mir:MTerm -> LzState
+    : List Mir:DataDef -> LazySig -> HashSet String -> Mir:MTerm -> LzState
     -> (Mir:MTerm * LzState)
     = @ datas, sig, strict, e, st ->
         let rec = @ e2, st2 -> lz_expr datas sig strict e2 st2 ; in
@@ -762,7 +762,7 @@ let lz_params
 ;
 
 let lz_func
-    : List Mir:DataDef -> Sig -> HashMap String (HashSet String) -> Mir:MFunc -> Mir:MFunc
+    : List Mir:DataDef -> LazySig -> HashMap String (HashSet String) -> Mir:MFunc -> Mir:MFunc
     = @ datas, sig, strictLets, f ->
         let name = Mir:mfunc_name f in
         let strict = maybe_or HashSet:empty (HashMap:get name strictLets) in
@@ -777,7 +777,7 @@ let lz_func
 ;
 
 let lz_funcs
-    : List Mir:DataDef -> Sig -> HashMap String (HashSet String) -> List Mir:MFunc
+    : List Mir:DataDef -> LazySig -> HashMap String (HashSet String) -> List Mir:MFunc
     -> List Mir:MFunc
     = @ ? _, _, _, [] -> []
         ? datas, sig, sl, List:Cons (f * rest) ->
