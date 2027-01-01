@@ -17,9 +17,16 @@ pub enum LVar {
 pub struct Level {
 	pub c: u32,
 	pub vars: BTreeMap<LVar, u32>,
+	/// the largest offset in `vars`, cached so `leq_rigid` does not scan `vars`
+	pub maxk: u32,
 }
 
 impl Level {
+	pub fn from_parts(c: u32, vars: BTreeMap<LVar, u32>) -> Level {
+		let maxk = vars.values().copied().max().unwrap_or(0);
+		Level { c, vars, maxk }
+	}
+
 	pub fn zero() -> Level {
 		Level::default()
 	}
@@ -28,6 +35,7 @@ impl Level {
 		Level {
 			c,
 			vars: BTreeMap::new(),
+			maxk: 0,
 		}
 	}
 
@@ -35,6 +43,7 @@ impl Level {
 		Level {
 			c: 0,
 			vars: BTreeMap::from([(v, 0)]),
+			maxk: 0,
 		}
 	}
 
@@ -55,6 +64,11 @@ impl Level {
 				.iter()
 				.map(|(v, j)| (*v, j.saturating_add(k)))
 				.collect(),
+			maxk: if self.vars.is_empty() {
+				0
+			} else {
+				self.maxk.saturating_add(k)
+			},
 		}
 	}
 
@@ -71,6 +85,7 @@ impl Level {
 	/// `self = max(self, o)`, without copying `self`
 	pub fn max_assign(&mut self, o: &Level) {
 		self.c = self.c.max(o.c);
+		self.maxk = self.maxk.max(o.maxk);
 		for (v, k) in &o.vars {
 			let e = self.vars.entry(*v).or_insert(*k);
 			*e = (*e).max(*k);
@@ -109,7 +124,7 @@ impl Level {
 
 	/// `self <= o` for levels without inference variables (parameters are rigid)
 	pub fn leq_rigid(&self, o: &Level) -> bool {
-		if self.c > 0 && !(self.c <= o.c || o.vars.values().any(|k| *k >= self.c)) {
+		if self.c > 0 && !(self.c <= o.c || o.maxk >= self.c) {
 			return false;
 		}
 		self.vars
@@ -194,22 +209,7 @@ pub fn solve(cs: &[LevelConstraint]) -> Result<HashMap<u32, Level>, String> {
 					c.lhs, c.rhs, c.why
 				));
 			};
-			let mut need = Level::zero();
-			for comp in lhs.components() {
-				if comp.leq_rigid(&rhs) {
-					continue;
-				}
-				// m + k >= comp
-				let part = Level {
-					c: comp.c.saturating_sub(k),
-					vars: comp
-						.vars
-						.iter()
-						.map(|(v, j)| (*v, j.saturating_sub(k)))
-						.collect(),
-				};
-				need = need.max(&part);
-			}
+			let need = need_for(&lhs, &rhs, k);
 			let old = sol.get(&m).cloned().unwrap_or_default();
 			let new = old.max(&need);
 			if new != old {
@@ -232,15 +232,30 @@ impl Level {
 
 	/// `subst_solved`, leaving the variable `skip` alone even if it has a solution
 	pub fn subst_solved_except(&self, sol: &HashMap<u32, Level>, skip: Option<u32>) -> Level {
-		let mut out = Level::konst(self.c);
+		let mut c = self.c;
+		let mut vars: BTreeMap<LVar, u32> = BTreeMap::new();
 		for (v, k) in &self.vars {
-			let part = match v {
-				LVar::Meta(m) if Some(*m) != skip && sol.contains_key(m) => sol[m].add(*k),
-				_ => Level::var(*v).add(*k),
-			};
-			out.max_assign(&part);
+			if let LVar::Meta(m) = v {
+				if Some(*m) != skip {
+					if let Some(s) = sol.get(m) {
+						c = c.max(s.c.saturating_add(*k));
+						for (sv, sk) in &s.vars {
+							let nk = sk.saturating_add(*k);
+							let e = vars.entry(*sv).or_insert(nk);
+							if nk > *e {
+								*e = nk;
+							}
+						}
+						continue;
+					}
+				}
+			}
+			let e = vars.entry(*v).or_insert(*k);
+			if *k > *e {
+				*e = *k;
+			}
 		}
-		out
+		Level::from_parts(c, vars)
 	}
 
 	/// is there an inference variable with a solution to substitute
@@ -261,6 +276,54 @@ impl Level {
 				}
 			})
 			.collect()
+	}
+}
+
+impl Level {
+	/// one pass of `subst_solved(sol)` then `subst_metas(params)`, without building the
+	/// intermediate level (the intermediate can be very large)
+	pub fn apply_final(&self, sol: &HashMap<u32, Level>, params: &HashMap<u32, Level>) -> Level {
+		let mut c = self.c;
+		let mut vars: BTreeMap<LVar, u32> = BTreeMap::new();
+		let put = |out: &mut BTreeMap<LVar, u32>, v: LVar, k: u32| {
+			let e = out.entry(v).or_insert(k);
+			if k > *e {
+				*e = k;
+			}
+		};
+		for (v, k) in &self.vars {
+			match v {
+				LVar::Param(_) => put(&mut vars, *v, *k),
+				LVar::Meta(m) => {
+					if let Some(s) = sol.get(m) {
+						c = c.max(s.c.saturating_add(*k));
+						for (sv, sk) in &s.vars {
+							let nk = sk.saturating_add(*k);
+							match sv {
+								LVar::Param(_) => put(&mut vars, *sv, nk),
+								LVar::Meta(mm) => match params.get(mm) {
+									Some(p) => {
+										c = c.max(p.c.saturating_add(nk));
+										for (pv, pk) in &p.vars {
+											put(&mut vars, *pv, pk.saturating_add(nk));
+										}
+									}
+									None => c = c.max(nk),
+								},
+							}
+						}
+					} else if let Some(p) = params.get(m) {
+						c = c.max(p.c.saturating_add(*k));
+						for (pv, pk) in &p.vars {
+							put(&mut vars, *pv, pk.saturating_add(*k));
+						}
+					} else {
+						c = c.max(*k);
+					}
+				}
+			}
+		}
+		Level::from_parts(c, vars)
 	}
 }
 
@@ -298,9 +361,23 @@ pub fn solve_open_progress(
 	cs: &[LevelConstraint],
 	progress: &mut dyn FnMut(usize),
 ) -> Result<HashMap<u32, Level>, String> {
-	// variables that must be equal are one variable (see `merge_equal_metas`)
-	let (merged, cs) = merge_equal_metas(cs);
-	let mut sol = solve_open_merged(&cs, progress)?;
+	// Merge the variables that must be equal first: it collapses most large levels, so the
+	// duplicate and entailment filter afterwards hashes small levels instead of huge ones.
+	let (merged, merged_cs) = merge_equal_metas(cs);
+	let source: &[LevelConstraint] = if merged.is_empty() { cs } else { &merged_cs };
+	// Unifying large types adds the same level inequality many times. Drop the duplicates
+	// and the constraints already entailed before solving.
+	let mut seen: std::collections::HashSet<(Level, Level)> = Default::default();
+	let cs: Vec<LevelConstraint> = source
+		.iter()
+		.filter(|c| !c.lhs.leq_rigid(&c.rhs) && seen.insert((c.lhs.clone(), c.rhs.clone())))
+		.cloned()
+		.collect();
+	let mut sol = if cs.len() > 5000 {
+		solve_open_sweep(&cs, progress)?
+	} else {
+		solve_open_merged(&cs, progress)?
+	};
 	for (m, rep) in merged {
 		let l = sol.get(&rep).cloned().unwrap_or_else(|| Level::meta(rep));
 		sol.insert(m, l);
@@ -354,7 +431,7 @@ fn merge_equal_metas(cs: &[LevelConstraint]) -> (Vec<(u32, u32)>, Vec<LevelConst
 		}
 	}
 	if parent.is_empty() {
-		return (Vec::new(), cs.to_vec());
+		return (Vec::new(), Vec::new());
 	}
 	let members: Vec<u32> = parent.keys().copied().collect();
 	let mut merged: Vec<(u32, u32)> = members.iter().map(|&m| (m, find(&mut parent, m))).collect();
@@ -376,6 +453,181 @@ fn merge_equal_metas(cs: &[LevelConstraint]) -> (Vec<(u32, u32)>, Vec<LevelConst
 		})
 		.collect();
 	(merged, rest)
+}
+
+/// the smallest level `m + k` must reach to dominate every component of `lhs` that is not
+/// already covered by `rhs`: `max` over the uncovered components shifted down by `k`
+fn need_for(lhs: &Level, rhs: &Level, k: u32) -> Level {
+	let mut c = 0u32;
+	let mut vars: BTreeMap<LVar, u32> = BTreeMap::new();
+	if (lhs.c > 0 || lhs.vars.is_empty()) && !(lhs.c <= rhs.c || rhs.maxk >= lhs.c) {
+		c = lhs.c.saturating_sub(k);
+	}
+	for (v, j) in &lhs.vars {
+		if rhs.vars.get(v).is_some_and(|k2| *k2 >= *j) {
+			continue;
+		}
+		let w = j.saturating_sub(k);
+		if w > c {
+			c = w;
+		}
+		let e = vars.entry(*v).or_insert(w);
+		if w > *e {
+			*e = w;
+		}
+	}
+	Level::from_parts(c, vars)
+}
+
+/// A full-sweep least-solution solver for the common case of many constraints. The
+/// work-list solver is faster when there are few variables, but marking every constraint that
+/// mentions a changed variable is expensive when there are hundreds of thousands of them.
+/// Most constraints are plain (a single variable with an offset, or a constant); those are
+/// handled without building `Level` values or maps on every round.
+fn solve_open_sweep(
+	cs: &[LevelConstraint],
+	progress: &mut dyn FnMut(usize),
+) -> Result<HashMap<u32, Level>, String> {
+	#[derive(Clone)]
+	enum Side {
+		Const(u32),
+		Var(u32, u32),
+		Gen(Level),
+	}
+	fn side(l: &Level, sol: &HashMap<u32, Level>) -> Side {
+		if l.vars.is_empty() {
+			return Side::Const(l.c);
+		}
+		if l.c == 0 && l.vars.len() == 1 {
+			if let Some((LVar::Meta(m), k)) = l.vars.iter().next() {
+				if let Some(s) = sol.get(m) {
+					let sl = s.add(*k);
+					return side(&sl, &HashMap::new());
+				}
+				return Side::Var(*m, *k);
+			}
+		}
+		let r = l.subst_solved(sol);
+		if r.vars.is_empty() {
+			return Side::Const(r.c);
+		}
+		if r.c == 0 && r.vars.len() == 1 {
+			if let Some((LVar::Meta(m), k)) = r.vars.iter().next() {
+				return Side::Var(*m, *k);
+			}
+		}
+		Side::Gen(r)
+	}
+	fn diverges() -> String {
+		"universe levels do not converge: a level would have to be larger than itself".to_string()
+	}
+	let mut sol: HashMap<u32, Level> = HashMap::new();
+	for round in 0..10_000 {
+		progress(round);
+		let mut changed = false;
+		for c in cs {
+			// resolve both sides without allocating for the common plain cases
+			let lhs_side = side(&c.lhs, &sol);
+			let rhs_side = side(&c.rhs, &sol);
+			let sat = match (&lhs_side, &rhs_side) {
+				(Side::Const(a), Side::Const(b)) => a <= b,
+				(Side::Const(a), Side::Var(_, k)) => *a <= *k,
+				(Side::Var(a, j), Side::Var(b, k)) => a == b && j <= k,
+				_ => false,
+			};
+			if sat {
+				continue;
+			}
+			let target = c.rhs.vars.iter().find_map(|(v, k)| match v {
+				LVar::Meta(m) => Some((*m, *k)),
+				_ => None,
+			});
+			// the need a plain left side forces on the target
+			let plain_need = match &lhs_side {
+				Side::Const(a) => Some(Side::Const(a.saturating_sub(target.map_or(0, |(_, k)| k)))),
+				Side::Var(a, j) => Some(Side::Var(
+					*a,
+					j.saturating_sub(target.map_or(0, |(_, k)| k)),
+				)),
+				Side::Gen(_) => None,
+			};
+			let mut need_eff: Option<Level> = None;
+			if let Some((_, k)) = target {
+				let need = if let Some(p) = plain_need {
+					match p {
+						Side::Const(a) => Level::konst(a),
+						Side::Var(a, j) => Level::meta(a).add(j),
+						Side::Gen(l) => l,
+					}
+				} else {
+					let lhs = c.lhs.subst_solved(&sol);
+					let rhs = c.rhs.subst_solved(&sol);
+					let need = need_for(&lhs, &rhs, k);
+					need
+				};
+				need_eff = Some(need);
+			}
+			if let Some((m, k)) = target {
+				let need = need_eff.unwrap();
+				let old = sol.get(&m).cloned().unwrap_or_default();
+				let mut new = old.max(&need);
+				match new.vars.remove(&LVar::Meta(m)) {
+					Some(j) if j > 0 => return Err(diverges()),
+					_ => {}
+				}
+				if new.c > 1_000_000 || new.vars.values().any(|k| *k > 1_000_000) {
+					return Err(diverges());
+				}
+				let _ = k;
+				if new != old {
+					let one = HashMap::from([(m, new.clone())]);
+					for l in sol.values_mut() {
+						if l.vars.contains_key(&LVar::Meta(m)) {
+							*l = l.subst_solved(&one);
+						}
+					}
+					sol.insert(m, new);
+					changed = true;
+				}
+			} else {
+				let ms = match &lhs_side {
+					Side::Const(_) => Vec::new(),
+					Side::Var(a, _) => vec![*a],
+					Side::Gen(l) => l.metas(),
+				};
+				if ms.is_empty() {
+					let lhs = c.lhs.subst_solved(&sol);
+					let rhs = c.rhs.subst_solved(&sol);
+					if lhs.leq_rigid(&rhs) {
+						continue;
+					}
+					return Err(format!(
+						"universe level {} is not below {} ({})",
+						c.lhs, c.rhs, c.why
+					));
+				}
+				let zero = HashMap::from_iter(ms.iter().map(|m| (*m, Level::zero())));
+				for l in sol.values_mut() {
+					if l.vars
+						.keys()
+						.any(|v| matches!(v, LVar::Meta(m) if zero.contains_key(m)))
+					{
+						*l = l.subst_solved(&zero);
+					}
+				}
+				for m in ms {
+					if sol.get(&m) != Some(&Level::zero()) {
+						sol.insert(m, Level::zero());
+						changed = true;
+					}
+				}
+			}
+		}
+		if !changed {
+			return Ok(sol);
+		}
+	}
+	Err(diverges())
 }
 
 fn solve_open_merged(
@@ -422,21 +674,7 @@ fn solve_open_merged(
 			let mut touched: Vec<u32> = Vec::new();
 			match target {
 				Some((m, k)) => {
-					let mut need = Level::zero();
-					for comp in lhs.components() {
-						if comp.leq_rigid(&rhs) {
-							continue;
-						}
-						let part = Level {
-							c: comp.c.saturating_sub(k),
-							vars: comp
-								.vars
-								.iter()
-								.map(|(v, j)| (*v, j.saturating_sub(k)))
-								.collect(),
-						};
-						need = need.max(&part);
-					}
+					let need = need_for(&lhs, &rhs, k);
 					let old = sol.get(&m).cloned().unwrap_or_default();
 					let mut new = old.max(&need);
 					// `m >= m + j` has no solution for `j > 0`; `m >= m` says nothing
@@ -471,7 +709,10 @@ fn solve_open_merged(
 					}
 					let zero = HashMap::from_iter(ms.iter().map(|m| (*m, Level::zero())));
 					for (o, l) in sol.iter_mut() {
-						if l.vars.keys().any(|v| matches!(v, LVar::Meta(m) if zero.contains_key(m))) {
+						if l.vars
+							.keys()
+							.any(|v| matches!(v, LVar::Meta(m) if zero.contains_key(m)))
+						{
 							*l = l.subst_solved(&zero);
 							touched.push(*o);
 						}

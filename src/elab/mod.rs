@@ -250,6 +250,9 @@ pub struct Elab {
 	pub ctor_fields: HashMap<(Name, usize), bool>,
 	/// `-e` / `--elaborate-debug`: progress output (see `trace.rs`); `None` costs nothing
 	pub trace: Option<trace::Trace>,
+	/// do not format the two values in a failure (for a speculative unification whose
+	/// error is discarded)
+	pub quiet_unify: bool,
 }
 
 impl Elab {
@@ -283,6 +286,7 @@ impl Elab {
 			all_created: Vec::new(),
 			ctor_fields: HashMap::new(),
 			trace: None,
+			quiet_unify: false,
 		};
 		e.install_builtins();
 		e
@@ -459,6 +463,27 @@ impl Elab {
 		(t.clone(), Rc::new(Value::Neutral(Head::Meta(*id), sp)))
 	}
 
+	/// A mark for dropping the term metavariables created since it (see `truncate_metas`).
+	pub fn metas_mark(&self) -> usize {
+		self.k.metas.len()
+	}
+
+	/// Drop the term metavariables created since `mark` and their side tables. Call this
+	/// only between items or after a failed attempt, when no stored term mentions them.
+	pub fn truncate_metas(&mut self, mark: usize) {
+		if self.k.metas.len() <= mark {
+			return;
+		}
+		self.k.metas.truncate(mark);
+		self.meta_spans.truncate(mark);
+		if self.type_metas.iter().any(|&m| m >= mark) {
+			self.type_metas.retain(|&m| m < mark);
+		}
+		if !self.meta_decl.is_empty() {
+			self.meta_decl.retain(|&m, _| m < mark);
+		}
+	}
+
 	/// A fresh metavariable applied to the `depth` variables in scope.
 	pub fn fresh_meta_at(&mut self, depth: usize) -> T {
 		let id = self.k.metas.len();
@@ -501,7 +526,7 @@ impl Elab {
 			let m = self.trail.pop().unwrap();
 			self.k.metas[m].sol = None;
 		}
-		self.k.constraints.truncate(mark.1);
+		self.k.truncate_constraints(mark.1);
 		self.postponed.truncate(mark.2);
 	}
 

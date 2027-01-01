@@ -605,7 +605,7 @@ impl Elab {
 				let (sig_inner, _) = self.infer_sort(&cxm, S::T(&b.typ))?;
 				let impl_ty_t = pi_chain(&own, sig_inner.clone());
 				let impl_ty_v = self.k.eval(&cx.env, &impl_ty_t)?;
-				if self.unify(cx.depth(), &expected, &impl_ty_v).is_err() {
+				if !self.unify_probe(cx.depth(), &expected, &impl_ty_v) {
 					let (se, sa) = (self.show_in(&cx, &expected), self.show_in(&cx, &impl_ty_v));
 					return Err(ElabError::new(format!(
 						"method `{}` has type `{sa}`, but class `{}` requires `{se}`",
@@ -623,6 +623,7 @@ impl Elab {
 						}
 						let akey = format!("{inst_key}:{}", m.name);
 						let saved = std::mem::take(&mut self.k.constraints);
+						let saved_seen = std::mem::take(&mut self.k.constraint_seen);
 						// an extern method is an axiom: its levels default to 0
 						self.mono_levels = true;
 						let r = self.finish_def(
@@ -635,6 +636,7 @@ impl Elab {
 						);
 						self.mono_levels = false;
 						self.k.constraints = saved;
+						self.k.constraint_seen = saved_seen;
 						r?;
 						if self.k.globals[akey.as_str()].nlevels != 0 {
 							return eerr(b.name.span, "an extern method must be level-monomorphic");
@@ -715,7 +717,7 @@ impl Elab {
 	}
 
 	fn unify_all_ok(&mut self, d: usize, xs: &[V], ys: &[V]) -> bool {
-		xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.unify(d, x, y).is_ok())
+		xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.unify_probe(d, x, y))
 	}
 
 	/// Solve every goal that can be solved now. With `final_`, a goal that is still open is an

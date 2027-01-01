@@ -110,6 +110,8 @@ pub struct Kernel {
 	/// when set, `add_def`/`add_data` leave level constraints for the caller to solve
 	pub open_levels: bool,
 	pub constraints: Vec<LevelConstraint>,
+	/// the constraints in `constraints`, for O(1) duplicate detection in `level_leq`
+	pub constraint_seen: std::collections::HashSet<(Level, Level)>,
 	/// definitions being unfolded right now (see `unfold_raw`)
 	pub active: Vec<(Name, Vec<V>)>,
 	pub hints: Vec<Hint>,

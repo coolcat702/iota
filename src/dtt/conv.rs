@@ -40,9 +40,6 @@ pub enum Unif {
 	Stuck(String),
 }
 
-/// how many of the latest level constraints `level_leq` compares a new one with, to drop repeats
-const RECENT_CONSTRAINTS: usize = 16;
-
 impl Kernel {
 	pub fn level_leq(&mut self, a: &Level, b: &Level, why: &str) -> Res<()> {
 		if !a.has_meta() && !b.has_meta() {
@@ -52,17 +49,9 @@ impl Kernel {
 			return err(format!("universe level {a} is not below {b} ({why})"));
 		}
 		// A constraint that holds with the variables left as they are holds for every solution,
-		// and the solver would skip it; a repeat of a recent one adds nothing either. Both are
-		// common (every constructor application of a long literal makes several), and are a
-		// fuck ton of work for the solver.
-		if a.leq_rigid(b)
-			|| self
-				.constraints
-				.iter()
-				.rev()
-				.take(RECENT_CONSTRAINTS)
-				.any(|c| c.lhs == *a && c.rhs == *b)
-		{
+		// and a repeat of one already recorded adds nothing. Both are common (every constructor
+		// application of a long literal makes several), and are a fuck ton of work for the solver.
+		if a.leq_rigid(b) || !self.constraint_seen.insert((a.clone(), b.clone())) {
 			return Ok(());
 		}
 		self.constraints.push(LevelConstraint {
@@ -71,6 +60,19 @@ impl Kernel {
 			why: why.to_string(),
 		});
 		Ok(())
+	}
+
+	/// drop the constraints and their duplicate-detection entries from `mark` on
+	pub fn truncate_constraints(&mut self, mark: usize) {
+		for c in self.constraints.drain(mark..) {
+			self.constraint_seen.remove(&(c.lhs, c.rhs));
+		}
+	}
+
+	/// take every constraint, clearing the duplicate-detection entries too
+	pub fn take_constraints(&mut self) -> Vec<LevelConstraint> {
+		self.constraint_seen.clear();
+		std::mem::take(&mut self.constraints)
 	}
 
 	pub fn level_eq(&mut self, a: &Level, b: &Level) -> Res<()> {
@@ -89,7 +91,7 @@ impl Kernel {
 		match self.conv_plain(lvl, a, b) {
 			Ok(()) => Ok(()),
 			Err(e) => {
-				self.constraints.truncate(mark);
+				self.truncate_constraints(mark);
 				if self.hints.is_empty() {
 					return Err(e);
 				}
@@ -98,7 +100,7 @@ impl Kernel {
 				match self.conv_plain(lvl, &ra, &rb) {
 					Ok(()) => Ok(()),
 					Err(_) => {
-						self.constraints.truncate(mark);
+						self.truncate_constraints(mark);
 						Err(e)
 					}
 				}
@@ -111,7 +113,7 @@ impl Kernel {
 		match self.conv_plain(lvl, a, b) {
 			Ok(()) => true,
 			Err(_) => {
-				self.constraints.truncate(mark);
+				self.truncate_constraints(mark);
 				false
 			}
 		}
@@ -119,6 +121,9 @@ impl Kernel {
 
 	/// `a` is usable where `b` is expected: conversion, with `Type l <= Type l'` when `l <= l'`
 	pub fn subtype(&mut self, lvl: usize, a: &V, b: &V) -> Res<()> {
+		if Rc::ptr_eq(a, b) {
+			return Ok(());
+		}
 		let a = self.force(a)?;
 		let b = self.force(b)?;
 		match (&*a, &*b) {
@@ -140,6 +145,9 @@ impl Kernel {
 
 	fn conv_plain(&mut self, lvl: usize, a: &V, b: &V) -> Res<()> {
 		self.tick()?;
+		if Rc::ptr_eq(a, b) {
+			return Ok(());
+		}
 		let a = self.force(a)?;
 		let b = self.force(b)?;
 		if Rc::ptr_eq(&a, &b) {
@@ -223,7 +231,7 @@ impl Kernel {
 					match self.conv_heads_and_spines(lvl, h1, s1, h2, s2) {
 						Ok(()) => return Ok(()),
 						Err(e) => {
-							self.constraints.truncate(mark);
+							self.truncate_constraints(mark);
 							// a stuck case with unequal parts is a real mismatch
 							if !matches!(h1, Head::Global(..)) {
 								return Err(e);

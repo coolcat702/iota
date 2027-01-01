@@ -365,15 +365,40 @@ impl Kernel {
 		Ok(Some(r?))
 	}
 
+	/// does `outer` hold `inner` itself as a part (the same shared value somewhere inside)?
+	/// An accumulator that is rebuilt as `Cons (x, acc)` contains the previous accumulator.
+	fn contains(outer: &V, inner: &V, depth: usize) -> bool {
+		if Rc::ptr_eq(outer, inner) {
+			return true;
+		}
+		if depth == 0 {
+			return false;
+		}
+		match &**outer {
+			Value::Pair(x, y) => Self::contains(x, inner, depth - 1) || Self::contains(y, inner, depth - 1),
+			Value::Con(_, _, _, xs) | Value::Data(_, _, xs) => {
+				xs.iter().any(|x| Self::contains(x, inner, depth - 1))
+			}
+			Value::Neutral(_, sp) => sp.iter().any(|e| match e {
+				Elim::App(x) => Self::contains(x, inner, depth - 1),
+				_ => false,
+			}),
+			_ => false,
+		}
+	}
+
 	/// Two argument values that a recursive call cannot tell apart: the very same value, both
-	/// stuck, or pairs / constructor applications of the same shape whose parts are the same
-	/// (a record passed along and rebuilt from stuck fields, such as a product-typed state).
+	/// stuck, a value rebuilt around the previous one (an accumulator passed along as
+	/// `Cons (x, acc)`), or pairs / constructor applications of the same shape whose parts
+	/// are the same (a record passed along and rebuilt from stuck fields, such as a
+	/// product-typed state).
 	fn same_shape(p: &V, a: &V, depth: usize) -> bool {
 		if Rc::ptr_eq(p, a) {
 			return true;
 		}
 		match (&**p, &**a) {
 			(Value::Neutral(..), Value::Neutral(..)) => true,
+			_ if Self::contains(a, p, 32) => true,
 			(Value::Pair(p1, p2), Value::Pair(a1, a2)) if depth > 0 => {
 				Self::same_shape(p1, a1, depth - 1) && Self::same_shape(p2, a2, depth - 1)
 			}

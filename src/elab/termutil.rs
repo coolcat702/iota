@@ -176,9 +176,53 @@ pub fn map_levels(t: &T, fc: Arity, f: &mut dyn FnMut(&Level) -> Level) -> T {
 /// every universe level mentioned in the term
 pub fn levels_of(t: &T, fc: Arity) -> Vec<Level> {
 	let mut out = Vec::new();
-	map_levels(t, fc, &mut |l| {
-		out.push(l.clone());
-		l.clone()
-	});
+	for_each_level(t, &mut |l| out.push(l.clone()));
+	let _ = fc;
 	out
+}
+
+/// call `f` on every universe level in the term, without rebuilding the term
+pub fn for_each_level(t: &T, f: &mut dyn FnMut(&Level)) {
+	match &**t {
+		Term::Type(l) => f(l),
+		Term::Global(_, lv) | Term::Data(_, lv) | Term::Con(_, _, lv) => {
+			for l in lv {
+				f(l);
+			}
+		}
+		Term::Var(_) | Term::Lit(_) | Term::Prim(_) | Term::Meta(_) | Term::Stuck(_) => {}
+		Term::Pi(_, _, a, b) | Term::Sigma(_, _, a, b) | Term::App(a, b) | Term::Pair(a, b) => {
+			for_each_level(a, f);
+			for_each_level(b, f);
+		}
+		Term::Lam(_, _, b) | Term::Fst(b) | Term::Snd(b) => for_each_level(b, f),
+		Term::Let(_, a, v, b) => {
+			for_each_level(a, f);
+			for_each_level(v, f);
+			for_each_level(b, f);
+		}
+		Term::Using(e, hs) => {
+			for_each_level(e, f);
+			for q in hs {
+				for_each_level(q, f);
+			}
+		}
+		Term::Case {
+			scrut,
+			motive,
+			branches,
+			..
+		} => {
+			for_each_level(scrut, f);
+			for_each_level(motive, f);
+			for b in branches {
+				for_each_level(&b.body, f);
+			}
+		}
+		Term::Split { branches, .. } => {
+			for b in branches {
+				for_each_level(&b.body, f);
+			}
+		}
+	}
 }

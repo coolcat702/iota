@@ -51,12 +51,28 @@ impl Elab {
 	}
 
 	fn mismatch(&mut self, d: usize, a: &V, b: &V) -> ElabError {
+		if self.quiet_unify {
+			return ElabError::new("cannot unify");
+		}
 		let (sa, sb) = (self.k.show(d, a, &[]), self.k.show(d, b, &[]));
 		ElabError::new(format!("cannot unify `{sa}` with `{sb}`"))
 	}
 
+	/// Like `unify`, but for a speculative check whose error is discarded: a failure does
+	/// not format the two values (which can be huge).
+	pub fn unify_probe(&mut self, d: usize, a: &V, b: &V) -> bool {
+		let saved = self.quiet_unify;
+		self.quiet_unify = true;
+		let r = self.unify(d, a, b);
+		self.quiet_unify = saved;
+		r.is_ok()
+	}
+
 	pub fn unify(&mut self, d: usize, a: &V, b: &V) -> ER<()> {
 		self.k.tick()?;
+		if Rc::ptr_eq(a, b) {
+			return Ok(());
+		}
 		let a = self.k.force(a)?;
 		let b = self.k.force(b)?;
 		if Rc::ptr_eq(&a, &b) {
@@ -684,7 +700,7 @@ impl Elab {
 		for (i, is_param) in mask.iter().enumerate() {
 			if !*is_param {
 				if let Some(a) = args.get(i) {
-					if self.unify(depth, a, &lit_nat(BigUint::from(k))).is_err() {
+					if !self.unify_probe(depth, a, &lit_nat(BigUint::from(k))) {
 						return Ok(false);
 					}
 				}
@@ -787,7 +803,7 @@ impl Elab {
 				// the candidate must also leave the class goals satisfiable: an argument type
 				// that the types alone allow but no instance does (`Add (a -> b)`) is no fit
 				let held = self.tie_index(m, &data, p.depth, k)?
-					&& self.unify(p.depth, &p.a, &p.b).is_ok()
+					&& self.unify_probe(p.depth, &p.a, &p.b)
 					&& self.solve_goals(false).is_ok();
 				if held {
 					if self.postponed.is_empty() {

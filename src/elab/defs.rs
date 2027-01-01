@@ -16,7 +16,7 @@
 //!   instances are order-independent.
 
 use super::expr::S;
-use super::termutil::{Arity, levels_of, map_children, map_levels, shift, subst};
+use super::termutil::{Arity, map_children, map_levels, shift, subst};
 use super::trace;
 use super::{Binder, ER, Elab, ElabError, GEntry, eerr};
 use crate::dtt::GlobalDef;
@@ -785,6 +785,7 @@ impl Elab {
 		let mut extra: Vec<(String, Name)> = init;
 		let cmark = self.created.len();
 		let lmark = self.local_defs.len();
+		let meta_mark = self.metas_mark();
 		for attempt in 0..8 {
 			self.tnote(|| {
 				format!(
@@ -807,6 +808,7 @@ impl Elab {
 					self.generalize.insert(key.clone(), n);
 					self.discard_created(cmark);
 					self.reset_transient();
+					self.truncate_metas(meta_mark);
 				}
 				Err(e) if !e.needs.is_empty() => {
 					self.tlog(|| {
@@ -828,9 +830,12 @@ impl Elab {
 						return Err(e);
 					}
 					self.reset_transient();
+					self.truncate_metas(meta_mark);
 				}
 				Err(e) => {
 					self.discard_created(cmark);
+					self.reset_transient();
+					self.truncate_metas(meta_mark);
 					return Err(e);
 				}
 				Ok(()) => {
@@ -840,6 +845,8 @@ impl Elab {
 			}
 		}
 		self.discard_created(cmark);
+		self.reset_transient();
+		self.truncate_metas(meta_mark);
 		self.generalize.remove(&key);
 		eerr(span, "too many inferred constraints")
 	}
@@ -1257,7 +1264,7 @@ impl Elab {
 		self.k.globals.remove(&kname);
 		pre.map_err(|e| at(ElabError::new(format!("{e}"))))?;
 
-		let cs = std::mem::take(&mut self.k.constraints);
+		let cs = self.k.take_constraints();
 		let sol = self.solve_levels(&cs).map_err(|m| at(ElabError::new(m)))?;
 
 		let ar = self.arity_table();
@@ -1269,7 +1276,15 @@ impl Elab {
 		};
 		let np = params.len();
 		let ident: Vec<Level> = (0..np as u32).map(Level::param).collect();
-		let mut fin = |l: &Level| l.subst_solved(&sol).subst_metas(&params);
+		let mut lcache: HashMap<Level, Level> = HashMap::new();
+		let mut fin = |l: &Level| -> Level {
+			if let Some(r) = lcache.get(l) {
+				return r.clone();
+			}
+			let r = l.apply_final(&sol, &params);
+			lcache.insert(l.clone(), r.clone());
+			r
+		};
 		let sig_f = map_levels(&sig, &fc, &mut fin);
 		let body_f = body
 			.as_ref()
@@ -1277,8 +1292,8 @@ impl Elab {
 
 		self.k.open_levels = false;
 		let r = match body_f {
-			Some(b) => self.k.add_def_with(key, np as u32, sig_f, b, dict),
-			None => self.k.add_axiom(key, np as u32, sig_f, false),
+			Some(b) => self.k.add_def_final(key, np as u32, sig_f, b, dict),
+			None => self.k.add_axiom_final(key, np as u32, sig_f, false),
 		};
 		r.map_err(|e| {
 			at(ElabError::new(format!(
@@ -1300,14 +1315,18 @@ impl Elab {
 	) -> HashMap<u32, Level> {
 		let mut free: Vec<u32> = Vec::new();
 		for t in terms {
-			for l in levels_of(t, fc) {
-				for m in l.subst_solved(sol).metas() {
-					if !free.contains(&m) {
+			crate::elab::termutil::for_each_level(t, &mut |l| {
+				for m in l.metas() {
+					// a metavariable with a solution is replaced by that solution; only the
+					// signature's own open variables become parameters (other open variables
+					// in the solution are body variables and take their least value, 0)
+					if !sol.contains_key(&m) && !free.contains(&m) {
 						free.push(m);
 					}
 				}
-			}
+			});
 		}
+		let _ = fc;
 		free.iter()
 			.enumerate()
 			.map(|(i, m)| (*m, Level::param(i as u32)))
@@ -1751,7 +1770,7 @@ impl Elab {
 		self.k.datas.remove(kname);
 		pre.map_err(|e| ElabError::new(format!("{e}")).at(span))?;
 
-		let cs = std::mem::take(&mut self.k.constraints);
+		let cs = self.k.take_constraints();
 		let sol = self
 			.solve_levels(&cs)
 			.map_err(|msg| ElabError::new(msg).at(span))?;
@@ -1766,7 +1785,15 @@ impl Elab {
 		);
 		let np = params.len();
 		let ident: Vec<Level> = (0..np as u32).map(Level::param).collect();
-		let mut fin = |l: &Level| l.subst_solved(&sol).subst_metas(&params);
+		let mut lcache: HashMap<Level, Level> = HashMap::new();
+		let mut fin = |l: &Level| -> Level {
+			if let Some(r) = lcache.get(l) {
+				return r.clone();
+			}
+			let r = l.apply_final(&sol, &params);
+			lcache.insert(l.clone(), r.clone());
+			r
+		};
 		let sig_f = map_levels(&sig, &fc, &mut fin);
 		let ctors_f: Vec<(Name, T)> = zctors
 			.iter()
@@ -1802,6 +1829,7 @@ impl Elab {
 		self.trail.clear();
 		self.postponed.clear();
 		self.k.constraints.clear();
+		self.k.constraint_seen.clear();
 		self.k.open_levels = false;
 		self.k.refinements.clear();
 		self.k.hints.clear();
@@ -1856,7 +1884,12 @@ impl Elab {
 	}
 
 	fn elab_item(&mut self, item: &Spanned<TopLevel>) -> ER<()> {
+		// no constraint or refinement from an earlier item may leak into this one
+		self.reset_transient();
+		// a fresh fuel budget per item, so a large item cannot starve the ones after it
+		self.k.refuel();
 		let span = item.span;
+		let meta_mark = self.metas_mark();
 		let label = if self.trace.is_some() {
 			self.item_label(item)
 		} else {
@@ -1909,6 +1942,7 @@ impl Elab {
 			let c = std::mem::take(&mut self.created);
 			self.all_created.extend(c);
 		}
+		self.truncate_metas(meta_mark);
 		r
 	}
 
@@ -2000,6 +2034,7 @@ impl Elab {
 		let lmark = self.local_defs.len();
 		let saved = self.module.clone();
 		self.mono_levels = false;
+		let meta_mark = self.metas_mark();
 		let mut keys: Vec<String> = Vec::new();
 		let mut extras: Vec<Vec<(String, Name)>> = extras0;
 		let mut r: ER<()> = Ok(());
@@ -2060,6 +2095,7 @@ impl Elab {
 			}
 			self.discard_created(before);
 			self.reset_transient();
+			self.truncate_metas(meta_mark);
 		}
 		self.mono_levels = false;
 		self.module = saved;
@@ -2068,12 +2104,31 @@ impl Elab {
 			self.reset_transient();
 			self.local_defs.truncate(lmark);
 		}
+		self.truncate_metas(meta_mark);
 		r.map(|()| extras)
+	}
+
+	/// is the name `name` (looked up in `module`) defined in the kernel now?
+	fn dep_available(&mut self, module: &str, name: &str) -> bool {
+		let saved = std::mem::replace(&mut self.module, module.to_string());
+		let r = match self.lookup(name) {
+			Some(GEntry::Def { kname, .. }) => self.k.globals.contains_key(&kname),
+			Some(GEntry::Ctor { data, .. }) => self.k.datas.contains_key(&data),
+			Some(_) => true,
+			None => false,
+		};
+		self.module = saved;
+		r
 	}
 
 	/// Find the cycles among the pending bindings and elaborate each as a group. True when
 	/// at least one group was elaborated.
-	fn try_groups(&mut self, pending: &[(String, &Spanned<TopLevel>)]) -> bool {
+	fn try_groups(
+		&mut self,
+		pending: &[(String, &Spanned<TopLevel>)],
+		waiting: &mut HashMap<usize, (String, String, String, Option<Span>)>,
+		pending_names: &mut std::collections::HashSet<(String, String)>,
+	) -> bool {
 		let binds: Vec<(usize, &String, &Binding, Span)> = pending
 			.iter()
 			.enumerate()
@@ -2083,11 +2138,19 @@ impl Elab {
 			})
 			.collect();
 		let n = binds.len();
-		let edges: Vec<Vec<usize>> = binds
+		let refs_of: Vec<Vec<String>> = binds
 			.iter()
-			.map(|(_, m, b, _)| {
+			.map(|(_, _, b, _)| {
 				let mut refs = Vec::new();
 				binding_refs(b, &mut refs);
+				refs
+			})
+			.collect();
+		let edges: Vec<Vec<usize>> = binds
+			.iter()
+			.enumerate()
+			.map(|(i, (_, m, _, _))| {
+				let refs = &refs_of[i];
 				(0..n)
 					.filter(|j| {
 						binds[*j].1 == *m
@@ -2168,6 +2231,54 @@ impl Elab {
 				continue;
 			}
 			comp.sort();
+			// a name supplied by a member of the group itself
+			let is_member = |dep: &str| {
+				comp.iter().any(|&i| {
+					let m = &pending[binds[i].0].0;
+					let n = &binds[i].2.name.item;
+					dep == n || dep == format!("{m}:{n}")
+				})
+			};
+			let comp_names: std::collections::HashSet<(String, String)> = comp
+				.iter()
+				.map(|&i| (binds[i].1.clone(), binds[i].2.name.item.clone()))
+				.collect();
+			// do not run the group again while a member's missing dependency is undefined:
+			// the same unbound name would fail it again after all the work of its members
+			let mut wait = false;
+			for &i in &comp {
+				let key = binds[i].0;
+				let item_key = pending[key].1 as *const Spanned<TopLevel> as usize;
+				if let Some((m, dep, _, _)) = waiting.get(&item_key) {
+					if !is_member(dep) && !self.dep_available(m, dep) {
+						wait = true;
+						break;
+					}
+				}
+			}
+			// Also wait while a member mentions a binding of the same module that is still
+			// pending outside this group: the group would fail on it after all its work.
+			if !wait {
+				'wait: for &i in &comp {
+					let module = binds[i].1;
+					for r in &refs_of[i] {
+						let (rm, rn) = match r.rsplit_once(':') {
+							Some((m, n)) => (m.to_string(), n.to_string()),
+							None => (module.clone(), r.clone()),
+						};
+						if rm == *module
+							&& pending_names.contains(&(rm.clone(), rn.clone()))
+							&& !comp_names.contains(&(rm, rn))
+						{
+							wait = true;
+							break 'wait;
+						}
+					}
+				}
+			}
+			if wait {
+				continue;
+			}
 			let members: Vec<GroupMember> = comp
 				.iter()
 				.map(|&i| (binds[i].1.clone(), binds[i].2, binds[i].3, None))
@@ -2210,15 +2321,33 @@ impl Elab {
 			match gr {
 				Ok(()) => {
 					// the singletons that were waiting for it get their turn first
+					for name in &comp_names {
+						pending_names.remove(name);
+					}
 					any = true;
 					break;
 				}
-				Err(e) => failed.push(e),
+				Err(e) => {
+					if let Some(dep) = missing_name(&e) {
+						// a name that is one of the group's own members is supplied by the
+						// group itself: waiting for it would skip the group forever
+						if !is_member(&dep) {
+							for &i in &comp {
+								let key = pending[binds[i].0].1 as *const Spanned<TopLevel> as usize;
+								waiting.insert(
+									key,
+									(pending[binds[i].0].0.clone(), dep.clone(), e.msg.clone(), e.span),
+								);
+							}
+						}
+					}
+					failed.push(e);
+				}
 			}
 		}
-		if !any {
-			self.errors.extend(failed);
-		}
+		// A group that fails only because a dependency is not defined yet is tried again
+		// later, so do not record its failure as a final error here.
+		let _ = failed;
 		any
 	}
 
@@ -2256,6 +2385,17 @@ impl Elab {
 		let (mut pending, aliases) = collected;
 		self.import_aliases.extend(aliases);
 		self.tlog(|| format!("elaborating {} items", pending.len()));
+		// keyed by the item's address (the AST outlives elaboration)
+		let mut waiting: HashMap<usize, (String, String, String, Option<Span>)> = HashMap::new();
+		// names of the pending bindings, so an item that mentions one is not tried
+		// (and does not fail) until that name is defined
+		let mut pending_names: std::collections::HashSet<(String, String)> = pending
+			.iter()
+			.filter_map(|(m, it)| match &it.item {
+				TopLevel::Binding(b) => Some((m.clone(), b.name.item.clone())),
+				_ => None,
+			})
+			.collect();
 		let mut pass = 0usize;
 		loop {
 			pass += 1;
@@ -2265,17 +2405,71 @@ impl Elab {
 			self.tlog(|| format!("pass {pass}: {pass_total} item(s) pending"));
 			let mut next = Vec::new();
 			let mut errs = Vec::new();
+			let mut deferred: Vec<(String, &Spanned<TopLevel>)> = Vec::new();
 			let mut progress = false;
 			for (module, item) in pending {
 				self.module = module.clone();
+				let item_key = item as *const Spanned<TopLevel> as usize;
+				if let Some((m, dep, msg, span)) = waiting.get(&item_key) {
+					let resolved = self.dep_available(m, dep);
+					self.module = module.clone();
+					if !resolved {
+						let e = match *span {
+							Some(s) => ElabError::new(msg.clone()).at(s),
+							None => ElabError::new(msg.clone()),
+						};
+						errs.push(e);
+						next.push((module, item));
+						continue;
+					}
+				}
+				// a binding that mentions a name still pending in its module cannot
+				// elaborate yet: skip it instead of doing the work only to fail
+				if let TopLevel::Binding(b) = &item.item {
+					if b.value.is_some() {
+						let mut refs = Vec::new();
+						binding_refs(b, &mut refs);
+						let self_name = b.name.item.as_str();
+						let mut skip = false;
+						for r in &refs {
+							let (rm, rn) = match r.rsplit_once(':') {
+								Some((m, n)) => (m.to_string(), n.to_string()),
+								None => (module.clone(), r.clone()),
+							};
+							if rm == module
+								&& rn != self_name
+								&& pending_names.contains(&(rm, rn))
+							{
+								skip = true;
+								break;
+							}
+						}
+						if skip {
+							next.push((module, item));
+							deferred.push((next.last().unwrap().0.clone(), item));
+							continue;
+						}
+					}
+				}
 				match self.elab_item(item) {
 					Ok(()) => {
+						waiting.remove(&item_key);
+						if let TopLevel::Binding(b) = &item.item {
+							pending_names.remove(&(module.clone(), b.name.item.clone()));
+						}
 						progress = true;
 						pass_ok += 1;
 					}
 					Err(e) => {
+						if let Some(dep) = missing_name(&e) {
+							waiting.insert(item_key, (module.clone(), dep, e.msg.clone(), e.span));
+						} else {
+							waiting.remove(&item_key);
+						}
 						errs.push(e);
 						next.push((module, item));
+						// a failed attempt must not leave constraints or refinements behind
+						self.reset_transient();
 					}
 				}
 			}
@@ -2304,8 +2498,13 @@ impl Elab {
 			// Do this even when the pass made progress: waiting for a zero-progress
 			// pass can retry the same stuck cycles hundreds of times and keep every
 			// failed attempt's metavariables alive until memory runs out.
-			if !next.is_empty() && self.try_groups(&next) {
-				pending = next
+			// Elaborate every cycle that is now resolvable before retrying the rest of
+			// the pending items: one pass over all items costs many seconds, so waiting
+			// one pass per group makes a chain of groups very slow.
+			let mut did_group = false;
+			while !next.is_empty() && self.try_groups(&next, &mut waiting, &mut pending_names) {
+				did_group = true;
+				next = next
 					.into_iter()
 					.filter(|(m, it)| match &it.item {
 						TopLevel::Binding(b) => !self.globals.contains_key(&{
@@ -2317,13 +2516,51 @@ impl Elab {
 						_ => true,
 					})
 					.collect();
-				if pending.is_empty() {
-					self.check_totality_of_created();
-					return;
-				}
+			}
+			if next.is_empty() {
+				self.check_totality_of_created();
+				return;
+			}
+			if did_group {
+				pending = next;
 				continue;
 			}
 			if !progress {
+				// Nothing could be elaborated and no cycle could be run: elaborate the
+				// deferred items for real, to report their errors (and let one that is
+				// self-contained after all still succeed).
+				let mut any = false;
+				for (module, item) in deferred {
+					self.module = module.clone();
+					match self.elab_item(item) {
+						Ok(()) => {
+							if let TopLevel::Binding(b) = &item.item {
+								pending_names.remove(&(module.clone(), b.name.item.clone()));
+							}
+							any = true;
+						}
+						Err(e) => {
+							errs.push(e);
+							self.reset_transient();
+						}
+					}
+				}
+				if any {
+					next = next
+						.into_iter()
+						.filter(|(m, it)| match &it.item {
+							TopLevel::Binding(b) => !self.globals.contains_key(&{
+								let saved = std::mem::replace(&mut self.module, m.clone());
+								let k = self.def_key(&b.name.item);
+								self.module = saved;
+								k
+							}),
+							_ => true,
+						})
+						.collect();
+					pending = next;
+					continue;
+				}
 				self.errors.extend(errs);
 				self.check_totality_of_created();
 				return;
@@ -2331,6 +2568,20 @@ impl Elab {
 			pending = next;
 		}
 	}
+}
+
+/// the name a failure is waiting for, if it is only an undefined dependency
+fn missing_name(e: &ElabError) -> Option<String> {
+	let msg = e.msg.lines().next()?;
+	if let Some(rest) = msg.strip_prefix("unbound name `") {
+		return rest.strip_suffix('`').map(str::to_string);
+	}
+	if let Some(rest) = msg.strip_suffix("` is not defined yet") {
+		if let Some(i) = rest.find('`') {
+			return Some(rest[i + 1..].to_string());
+		}
+	}
+	None
 }
 
 /// apply a closed term to arguments, beta-reducing as far as it has lambdas

@@ -214,6 +214,7 @@ impl Kernel {
 			depth: 0,
 			open_levels: false,
 			constraints: Vec::new(),
+			constraint_seen: Default::default(),
 			active: Vec::new(),
 			hints: Vec::new(),
 		};
@@ -429,6 +430,55 @@ impl Kernel {
 			}
 		}
 		self.globals.get_mut(&nm).unwrap().body = Some(body);
+		Ok(())
+	}
+
+	/// Add an already checked definition: the caller (the elaborator) has already run the
+	/// kernel's sort check and body check with the levels open and solved them, so this only
+	/// records the final definition. Do not call this for unchecked terms.
+	pub fn add_def_final(
+		&mut self,
+		name: &str,
+		nlevels: u32,
+		ty: T,
+		body: T,
+		dict: bool,
+	) -> Res<()> {
+		let nm: Name = name.into();
+		let mut arity = 0;
+		let mut b = &body;
+		while let Term::Lam(_, _, inner) = &**b {
+			arity += 1;
+			b = inner;
+		}
+		self.globals.insert(
+			nm,
+			GlobalDef {
+				nlevels,
+				ty,
+				body: Some(body),
+				arity,
+				opaque: dict,
+				dict,
+			},
+		);
+		Ok(())
+	}
+
+	/// Add an already checked axiom (see `add_def_final`).
+	pub fn add_axiom_final(&mut self, name: &str, nlevels: u32, ty: T, opaque: bool) -> Res<()> {
+		let name: Name = name.into();
+		self.globals.insert(
+			name,
+			GlobalDef {
+				nlevels,
+				ty,
+				body: None,
+				arity: 0,
+				opaque,
+				dict: false,
+			},
+		);
 		Ok(())
 	}
 

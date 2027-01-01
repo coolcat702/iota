@@ -71,7 +71,7 @@ fn in_ctx(kernel: &mut Kernel, ctx: &Ctx, what: &str, e: KernelError) -> KernelE
 
 impl Kernel {
 	pub fn solve_levels(&mut self) -> Res<HashMap<u32, Level>> {
-		let cs = std::mem::take(&mut self.constraints);
+		let cs = self.take_constraints();
 		solve(&cs).map_err(KernelError)
 	}
 

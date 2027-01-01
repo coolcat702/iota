@@ -854,7 +854,7 @@ impl Elab {
 					}
 				}
 			}
-			if ok && self.unify(cx.depth(), &ty, exp).is_err() {
+			if ok && !self.unify_probe(cx.depth(), &ty, exp) {
 				self.rollback(mark);
 			}
 		}
