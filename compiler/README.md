@@ -41,6 +41,20 @@ This directory is the Iota compiler written in Iota.
 | `tests/util/intmap_test.iota`     | its tests                                                            |
 | `src/elab/termutil.iota`          | module `TermUtil`: shifting, substitution, levels (`elab/termutil.rs`)|
 | `tests/elab/termutil_test.iota`   | its tests                                                            |
+| `src/types.iota`                  | module `Types`: erased types and `TypeInfo` (`types.rs`)             |
+| `src/ir.iota`                     | module `Ir`: typed ANF IR, `Term`, type helpers (`ir.rs`)            |
+| `src/arith.iota`                  | module `Arith`: type-level arithmetic (`arith.rs`)                   |
+| `src/spec.iota`                   | module `Spec`: monomorphization (`spec.rs`)                          |
+| `src/optimize.iota`               | module `Optimize`: optimization and lambda lifting (`optimize.rs` + `lift_spec.rs`) |
+| `src/erase.iota`                  | module `Erase`: elaborator output to IR (`erase.rs`)                 |
+| `src/ffi.iota`                    | module `Ffi`: FFI data types only (`ffi.rs`, data types)             |
+| `src/backend/mir.iota`            | module `Mir`: monomorphic IR (`backend/mir.rs`)                      |
+| `src/backend/lower_base.iota`     | module `LowerBase`: lowering state, types and canonicalization (`backend/lower.rs`, part 1) |
+| `src/backend/lower.iota`          | module `Lower`: IR to MIR (`backend/lower.rs`, part 2; does not elaborate yet) |
+| `src/backend/lazy.iota`           | module `Lazy`: lazy evaluation and strictness (`backend/lazy.rs`)    |
+| `src/backend/pack.iota`           | module `Pack`: packed constructor fields (`backend/pack.rs`)         |
+| `src/backend/refcount.iota`       | module `Refcount`: reference counting and reuse (`backend/refcount.rs`) |
+| `src/backend/check.iota`          | module `Check`: MIR consistency checker (`backend/check.rs`)         |
 
 ## Roadmap
 
@@ -199,8 +213,35 @@ Roughly in dependency order.
      ordinary Iota function taking the child and its binder depth; `levels_of` is a direct
      traversal in the same order as `map_levels` instead of a mutable collector, and branches
      carry `(ctor * body)` pairs.
-6. **Middle end**: `ir`, `erase`, `spec`, `lift_spec`, `optimize`, then `backend/` up to MIR and
-   reference counting.
+6. **Middle end** (port in `compiler/src/`): `types.iota`, `ir.iota`; `arith.iota`; `spec.iota`;
+   `optimize.iota` (includes `lift_spec.rs`); `erase.iota`; `ffi.iota`; and `backend/`
+   `mir.iota`, `lower_base.iota`, `lower.iota`, `lazy.iota`, `pack.iota`, `refcount.iota`,
+   `check.iota`.
+   - *Checked so far:* all of the files parse with `target/release/iota <file> --emit mir`.
+     `types`, `ir`, `arith`, `spec`, `optimize`, `ffi`, `mir`, `lower_base`, `lower`, `lazy`,
+     `pack`, `refcount`, `check` and `erase.iota` also elaborate (then stop at the expected
+     missing `Main:main` for library modules). `erase.iota` elaborates cleanly under the Rust
+     bootstrap compiler after the elaborator fixes (per-item fuel reset, recursive-unfold
+     guard for accumulator recursion, dependency waits between passes, and faster
+     universe-level solving and generalization). Its code has been audited against
+     `src/erase.rs`.
+   - *Known gaps:* `erase.iota` ports the state, walker, expression and arm lowering, constructor
+     and primitive lowering, GADT branch pruning, dictionary specialization, and `TypeInfo`
+     construction. `lower.iota`
+     ports MIR lowering and elaborates, but no runtime MIR test has been run yet.
+     `optimize.iota` ports float folding (including exponents), arity raising, beta/inlining,
+     lifting, HOF specialization, partial-evaluation filtering, tail-style inlining and a
+     one-step case-of-case pass; case-of-case duplicates small outer arms instead of creating
+     join-point bindings. `spec.iota` prunes GADT arms. `lift_spec.rs` is merged into
+     `optimize.iota` because the two Rust modules import each other and Iota has no cyclic
+     imports. Diagnostics are plain strings/lists instead of `Diagnostic`. `ffi.iota` ports the
+     data types, `collect`, `libraries`, `wrapper_name` and the C shim generation; a sample shim
+     passes `clang -fsyntax-only`, but not every ABI case has been compiled against C.
+   - *Bootstrap fixes needed for these files:* item-local transient resets and group retries in
+     `src/elab/defs.rs`; global duplicate detection for universe-level constraints and a
+     full-sweep solver for very large constraint sets in `src/dtt/level.rs`, `conv.rs`,
+     `data.rs`, `mod.rs`, `check.rs` and `src/elab/classes.rs`, `mod.rs`. The 23 level unit
+     tests pass.
 7. **Codegen**: the Rust back end drives LLVM through `inkwell`, which Iota cannot call.
    `--emit llvm` already writes textual LLVM IR, so the self-hosted back end can print `.ll`
    text and run `clang` through `std/process.iota`, together with `runtime/iota_rt.c`.

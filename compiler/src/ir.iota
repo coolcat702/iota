@@ -1,0 +1,271 @@
+module Ir |=
+
+# Typed ANF IR: the output of erasure, and what specialization, optimization and the backend
+# work on (`src/ir.rs`).
+#
+# Differences from `ir.rs`:
+#   - Types and constructors are qualified (`Ir:Itm:ELet`, `Types:Ty:TyInt`, ...).
+#   - The multi-line pretty printer (`Display for Function/IrProgram`) is not ported yet;
+#     `display_ty`, `display_atom` and `display_literal` are here for diagnostics and tests.
+
+import ./lang.iota
+import ./parser/ast.iota
+import ./parser/lexer.iota
+import ./types.iota
+import std/hashmap.iota
+import std/str.iota
+
+let Name : Type = String;
+
+# A trivial, side-effect-free, duplicable value.
+export Atom
+let Atom : Type
+    = AVar + ALit + AUnit + AGlobal
+& AVar : String -> Atom
+& ALit : Ast:Literal -> Atom
+& AUnit : Atom
+& AGlobal : (String * Types:Ty) -> Atom
+;
+
+# The recursive part of the IR: values, expressions and case arms. `Value`, `Expr` and `Arm`
+# are aliases of this one data type because Iota data types cannot refer to each other forward;
+# constructors live under `Itm` (`Itm:VAtom`, `Itm:ELet`, `Itm:Arm`, ...).
+export Itm
+let Itm : Type
+    = VAtom + VLam + VApp + VPair + VCtor + VProj + VUnwrap + VStr + VFail
+    + ELet + ECase + EHalt + Arm
+& VAtom : Atom -> Itm
+& VLam : (String * Types:Ty * Itm) -> Itm
+& VApp : (Atom * Atom) -> Itm
+& VPair : (Atom * Atom) -> Itm
+& VCtor : (String * Maybe Atom) -> Itm
+& VProj : (Atom * Side) -> Itm
+& VUnwrap : Atom -> Itm
+& VStr : String -> Itm
+& VFail : String -> Itm
+& ELet : (String * Types:Ty * Itm * Itm) -> Itm
+& ECase : (Atom * List Itm) -> Itm
+& EHalt : Atom -> Itm
+& Arm : (CasePat * Itm) -> Itm
+;
+
+let Value : Type = Itm;
+
+let Expr : Type = Itm;
+
+let Arm : Type = Itm;
+
+export Side
+let Side : Type
+    = Fst + Rst
+& Fst : Side
+& Rst : Side
+;
+
+export CasePat
+let CasePat : Type
+    = Wild + PLit + PCtor
+& Wild : CasePat
+& PLit : Ast:Literal -> CasePat
+& PCtor : String -> CasePat
+;
+
+export Function
+let Function : Type
+    = Function
+& Function : (String * List (String * Types:Ty) * Types:Ty * Types:Ty * Itm * Lexer:Span) -> Function
+;
+
+# A binding whose value is `_` in source, implemented by the backend/runtime.
+export Extern
+let Extern : Type
+    = Extern
+& Extern : (String * Int * Types:Ty * Maybe Lang:Intrinsic * Lexer:Span) -> Extern
+;
+
+export IrProgram
+let IrProgram : Type
+    = IrProgram
+& IrProgram : (List Function * List Extern) -> IrProgram
+;
+
+# ---- accessors and updates ----
+
+export atom_name
+let atom_name : Atom -> Maybe String
+    = @ ? Atom:AVar n -> Maybe:Val n
+        ? _ -> Maybe:Nil ;
+;
+
+export function_name
+let function_name : Function -> String
+    = @ ? Function:Function (n * _ * _ * _ * _ * _) -> n ;
+;
+
+export function_params
+let function_params : Function -> List (String * Types:Ty)
+    = @ ? Function:Function (_ * p * _ * _ * _ * _) -> p ;
+;
+
+export function_ret
+let function_ret : Function -> Types:Ty
+    = @ ? Function:Function (_ * _ * r * _ * _ * _) -> r ;
+;
+
+export function_ty
+let function_ty : Function -> Types:Ty
+    = @ ? Function:Function (_ * _ * _ * t * _ * _) -> t ;
+;
+
+export function_body
+let function_body : Function -> Itm
+    = @ ? Function:Function (_ * _ * _ * _ * b * _) -> b ;
+;
+
+export function_span
+let function_span : Function -> Lexer:Span
+    = @ ? Function:Function (_ * _ * _ * _ * _ * s) -> s ;
+;
+
+export with_function_body
+let with_function_body : Itm -> Function -> Function
+    = @ ? b, Function:Function (n * p * r * t * _ * s) -> Function:Function (n * p * r * t * b * s) ;
+;
+
+export extern_name
+let extern_name : Extern -> String
+    = @ ? Extern:Extern (n * _ * _ * _ * _) -> n ;
+;
+
+export extern_arity
+let extern_arity : Extern -> Int
+    = @ ? Extern:Extern (_ * a * _ * _ * _) -> a ;
+;
+
+export extern_ty
+let extern_ty : Extern -> Types:Ty
+    = @ ? Extern:Extern (_ * _ * t * _ * _) -> t ;
+;
+
+export extern_intrinsic
+let extern_intrinsic : Extern -> Maybe Lang:Intrinsic
+    = @ ? Extern:Extern (_ * _ * _ * i * _) -> i ;
+;
+
+export extern_span
+let extern_span : Extern -> Lexer:Span
+    = @ ? Extern:Extern (_ * _ * _ * _ * s) -> s ;
+;
+
+export program_functions
+let program_functions : IrProgram -> List Function
+    = @ ? IrProgram:IrProgram (fs * _) -> fs ;
+;
+
+export program_externs
+let program_externs : IrProgram -> List Extern
+    = @ ? IrProgram:IrProgram (_ * es) -> es ;
+;
+
+export with_program_functions
+let with_program_functions : List Function -> IrProgram -> IrProgram
+    = @ ? fs, IrProgram:IrProgram (_ * es) -> IrProgram:IrProgram (fs * es) ;
+;
+
+export with_program_externs
+let with_program_externs : List Extern -> IrProgram -> IrProgram
+    = @ ? es, IrProgram:IrProgram (fs * _) -> IrProgram:IrProgram (fs * es) ;
+;
+
+# Number of curried arguments implied by a type: `Int -> Int -> Int` is 2.
+export count_arrows
+let count_arrows : Types:Ty -> Int
+    = @ ? Types:Ty:TyFn (_ * ret) -> add 1 (count_arrows ret)
+        ? _ -> 0 ;
+;
+
+let peel_go : Types:Ty -> Int -> List Types:Ty -> (List Types:Ty * Types:Ty)
+    = @ ? t, 0, acc -> (reverse acc * t)
+        ? Types:Ty:TyFn (a * b), n, acc -> peel_go b (sub n 1) (List:Cons (a * acc))
+        ? t, _, acc -> (reverse acc * t) ;
+;
+
+# Split off up to `n` leading arrows: (parameter types, remaining type).
+export peel_fn
+let peel_fn : Types:Ty -> Int -> (List Types:Ty * Types:Ty)
+    = @ t, n -> peel_go t n [] ;
+;
+
+export display_ty
+let display_ty : Types:Ty -> String
+    = @ ? Types:Ty:TyUnit -> "Unit"
+        ? Types:Ty:TyInt -> "Int"
+        ? Types:Ty:TyFloat -> "Float"
+        ? Types:Ty:TyChar -> "Char"
+        ? Types:Ty:TyVar n -> concat "t" (show n)
+        ? Types:Ty:TyNamed n -> n
+        ? Types:Ty:TyLit n -> show n
+        ? Types:Ty:TyApp (f * a) ->
+            concat "(" (concat (display_ty f) (concat " " (concat (display_ty a) ")")))
+        ? Types:Ty:TyFn (a * b) ->
+            concat "(" (concat (display_ty a) (concat " -> " (concat (display_ty b) ")")))
+        ? Types:Ty:TyProduct (a * b) ->
+            concat "(" (concat (display_ty a) (concat " * " (concat (display_ty b) ")")))
+        ? Types:Ty:TySum (a * b) ->
+            concat "(" (concat (display_ty a) (concat " + " (concat (display_ty b) ")"))) ;
+;
+
+let maybe_or : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+# Replace type variables according to `m`.
+export subst_ty
+let subst_ty : Types:Ty -> HashMap Int Types:Ty -> Types:Ty
+    = @ ? Types:Ty:TyVar v, m -> maybe_or (Types:Ty:TyVar v) (HashMap:get v m)
+        ? Types:Ty:TyFn (a * b), m -> Types:Ty:TyFn (subst_ty a m * subst_ty b m)
+        ? Types:Ty:TyProduct (a * b), m -> Types:Ty:TyProduct (subst_ty a m * subst_ty b m)
+        ? Types:Ty:TySum (a * b), m -> Types:Ty:TySum (subst_ty a m * subst_ty b m)
+        ? Types:Ty:TyApp (a * b), m -> Types:Ty:TyApp (subst_ty a m * subst_ty b m)
+        ? other, _ -> other ;
+;
+
+# One-directional structural match: wherever `generic` has a type variable,
+# record what sits in the same position in `concrete` (first occurrence wins).
+export match_ty
+let match_ty : Types:Ty -> Types:Ty -> HashMap Int Types:Ty -> HashMap Int Types:Ty
+    = @ ? Types:Ty:TyVar id, concrete, out ->
+            cond (HashMap:member id out) out (HashMap:insert id concrete out)
+        ? Types:Ty:TyFn (a1 * b1), Types:Ty:TyFn (a2 * b2), out ->
+            match_ty b1 b2 (match_ty a1 a2 out)
+        ? Types:Ty:TyProduct (a1 * b1), Types:Ty:TyProduct (a2 * b2), out ->
+            match_ty b1 b2 (match_ty a1 a2 out)
+        ? Types:Ty:TySum (a1 * b1), Types:Ty:TySum (a2 * b2), out ->
+            match_ty b1 b2 (match_ty a1 a2 out)
+        ? Types:Ty:TyApp (a1 * b1), Types:Ty:TyApp (a2 * b2), out ->
+            match_ty b1 b2 (match_ty a1 a2 out)
+        ? _, _, out -> out ;
+;
+
+export display_literal
+let display_literal : Ast:Literal -> String
+    = @ ? Ast:Literal:LInt n -> show n
+        ? Ast:Literal:LFloat s -> s
+        ? Ast:Literal:LChar c -> show c
+        ? Ast:Literal:LCtor q -> Str:join ":" q ;
+;
+
+export display_atom
+let display_atom : Atom -> String
+    = @ ? Atom:AVar n -> n
+        ? Atom:ALit l -> display_literal l
+        ? Atom:AUnit -> "()"
+        ? Atom:AGlobal (n * _) -> concat "@" n ;
+;
+
+export fn_chain
+let fn_chain : List (String * Types:Ty) -> Types:Ty -> Types:Ty
+    = @ params, ret ->
+        foldl (@ t, p -> Types:Ty:TyFn (rst p * t) ;) ret (reverse params) ;
+;

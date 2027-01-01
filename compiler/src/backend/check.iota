@@ -1,0 +1,309 @@
+module Check |=
+
+# Check MIR consistency (`src/backend/check.rs`).
+#
+# Differences from `check.rs`:
+#   - Diagnostics use a small printer for `MTy` instead of Rust `{:?}`.
+#   - The environment is threaded persistently; case arms start from the same environment
+#     and `Take` binders are local to the rest of the expression.
+
+import ./mir.iota
+import std/hashmap.iota
+
+let CheckState : Type
+    = CheckState
+& CheckState : (HashMap String Mir:MFunc * String * List String) -> CheckState
+;
+
+let cs_sigs : CheckState -> HashMap String Mir:MFunc
+    = @ ? CheckState:CheckState (s * _ * _) -> s ;
+;
+
+let cs_who : CheckState -> String
+    = @ ? CheckState:CheckState (_ * w * _) -> w ;
+;
+
+let cs_errs : CheckState -> List String
+    = @ ? CheckState:CheckState (_ * _ * e) -> e ;
+;
+
+let cs_add_err : String -> CheckState -> CheckState
+    = @ ? msg, CheckState:CheckState (s * w * e) ->
+        CheckState:CheckState (s * w * List:Cons (msg * e)) ;
+;
+
+let strip : Mir:MTy -> Mir:MTy
+    = @ ? Mir:MTy:MSusp x -> strip x
+        ? Mir:MTy:MFn (a * b) -> Mir:MTy:MFn (strip a * strip b)
+        ? Mir:MTy:MProd (a * b) -> Mir:MTy:MProd (strip a * strip b)
+        ? o -> o ;
+;
+
+let ty_eq : Mir:MTy -> Mir:MTy -> Bool
+    = @ ? Mir:MTy:MUnit, Mir:MTy:MUnit -> Bool:True
+        ? Mir:MTy:MInt, Mir:MTy:MInt -> Bool:True
+        ? Mir:MTy:MFloat, Mir:MTy:MFloat -> Bool:True
+        ? Mir:MTy:MChar, Mir:MTy:MChar -> Bool:True
+        ? Mir:MTy:MToken, Mir:MTy:MToken -> Bool:True
+        ? Mir:MTy:MFn (a1 * b1), Mir:MTy:MFn (a2 * b2) ->
+            and (ty_eq a1 a2) (ty_eq b1 b2)
+        ? Mir:MTy:MProd (a1 * b1), Mir:MTy:MProd (a2 * b2) ->
+            and (ty_eq a1 a2) (ty_eq b1 b2)
+        ? Mir:MTy:MData i, Mir:MTy:MData j -> eq i j
+        ? Mir:MTy:MSusp a, Mir:MTy:MSusp b -> ty_eq a b
+        ? _, _ -> Bool:False ;
+;
+
+let same : Mir:MTy -> Mir:MTy -> Bool
+    = @ a, b -> ty_eq (strip a) (strip b) ;
+;
+
+let show_mty : Mir:MTy -> String
+    = @ ? Mir:MTy:MUnit -> "Unit"
+        ? Mir:MTy:MInt -> "Int"
+        ? Mir:MTy:MFloat -> "Float"
+        ? Mir:MTy:MChar -> "Char"
+        ? Mir:MTy:MToken -> "Token"
+        ? Mir:MTy:MFn (a * b) ->
+            concat "Fn(" (concat (show_mty a) (concat ", " (concat (show_mty b) ")")))
+        ? Mir:MTy:MProd (a * b) ->
+            concat "Prod(" (concat (show_mty a) (concat ", " (concat (show_mty b) ")")))
+        ? Mir:MTy:MData i -> concat "Data(" (concat (show i) ")")
+        ? Mir:MTy:MSusp t -> concat "Susp(" (concat (show_mty t) ")") ;
+;
+
+let var_ty : CheckState -> String -> Maybe Mir:MTy -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, n, Maybe:Nil ->
+            let msg = concat (cs_who cs)
+                (concat ": unbound variable `" (concat n "`")) in
+            (Maybe:Nil * cs_add_err msg cs)
+        ? cs, _, Maybe:Val t -> (Maybe:Val t * cs) ;
+;
+
+let atom_ty : CheckState -> HashMap String Mir:MTy -> Mir:MAtom -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, env, Mir:MAtom:AVar n -> var_ty cs n (HashMap:get n env)
+        ? cs, _, Mir:MAtom:AUnit -> (Maybe:Val Mir:MTy:MUnit * cs)
+        ? cs, _, Mir:MAtom:AInt _ -> (Maybe:Val Mir:MTy:MInt * cs)
+        ? cs, _, Mir:MAtom:AFloat _ -> (Maybe:Val Mir:MTy:MFloat * cs)
+        ? cs, _, Mir:MAtom:AChar _ -> (Maybe:Val Mir:MTy:MChar * cs) ;
+;
+
+let show_maybe_mty : Maybe Mir:MTy -> String
+    = @ ? Maybe:Nil -> "?"
+        ? Maybe:Val t -> show_mty t ;
+;
+
+let ty_eq_opt : Mir:MTy -> Maybe Mir:MTy -> Bool
+    = @ ? _, Maybe:Nil -> Bool:False
+        ? pt, Maybe:Val at -> same at pt ;
+;
+
+let call_args
+    : CheckState -> HashMap String Mir:MTy -> String -> List Mir:MAtom
+      -> List (String * Mir:MTy) -> Int -> CheckState
+    = @ ? cs, _, _, [], _, _ -> cs
+        ? cs, _, _, _, [], _ -> cs
+        ? cs, env, func, List:Cons (a * rest), List:Cons ((_ * pt) * prest), i ->
+            let ar = atom_ty cs env a in
+            let cs1 = rst ar in
+            let cs2 = cond (ty_eq_opt pt (fst ar))
+                cs1
+                (let ats = show_maybe_mty (fst ar) in
+                 let pts = show_mty pt in
+                 let msg = concat (cs_who cs1)
+                    (concat ": argument " (concat (show i)
+                        (concat " of `" (concat func
+                            (concat "` has type " (concat ats
+                                (concat ", expected " pts))))))) in
+                 cs_add_err msg cs1) in
+            call_args cs2 env func rest prest (add i 1) ;
+;
+
+let vcall_result
+    : CheckState -> HashMap String Mir:MTy -> String -> List Mir:MAtom -> Maybe Mir:MFunc
+      -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, env, func, args, Maybe:Nil -> (Maybe:Nil * cs)
+        ? cs, env, func, args, Maybe:Val f ->
+            let params = Mir:mfunc_params f in
+            cond (neq (len params) (len args))
+                (let msg = concat (cs_who cs)
+                    (concat ": call of `" (concat func
+                        (concat "` with " (concat (show (len args))
+                            (concat " arguments, expected "
+                                (concat (show (len params)) "")))))) in
+                 (Maybe:Nil * cs_add_err msg cs))
+                (let cs1 = call_args cs env func args params 0 in
+                 (Maybe:Val (Mir:mfunc_ret f) * cs1)) ;
+;
+
+let apply_fn
+    : CheckState -> Mir:MTy -> Maybe Mir:MTy -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, Mir:MTy:MFn (a * r), Maybe:Nil -> (Maybe:Val r * cs)
+        ? cs, Mir:MTy:MFn (a * r), Maybe:Val xt ->
+            cond (same a xt)
+                (Maybe:Val r * cs)
+                (let msg = concat (cs_who cs)
+                    (concat ": applying a " (concat (show_mty a)
+                        (concat " closure to a " (concat (show_mty xt) "")))) in
+                 (Maybe:Val r * cs_add_err msg cs))
+        ? cs, other, _ ->
+            let msg = concat (cs_who cs)
+                (concat ": applying a non-function of type " (show_mty other)) in
+            (Maybe:Nil * cs_add_err msg cs) ;
+;
+
+let apply_from_fr
+    : CheckState -> HashMap String Mir:MTy -> Maybe Mir:MTy -> Mir:MAtom
+      -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, _, Maybe:Nil, _ -> (Maybe:Nil * cs)
+        ? cs, env, Maybe:Val ft, x ->
+            let xr = atom_ty cs env x in
+            apply_fn (rst xr) ft (fst xr) ;
+;
+
+let force_result : CheckState -> Maybe Mir:MTy -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, Maybe:Nil -> (Maybe:Nil * cs)
+        ? cs, Maybe:Val Mir:MTy:MSusp inner -> (Maybe:Val inner * cs)
+        ? cs, Maybe:Val other ->
+            let msg = concat (cs_who cs)
+                (concat ": forcing a non-suspension of type " (show_mty other)) in
+            (Maybe:Nil * cs_add_err msg cs) ;
+;
+
+let wrap_result : CheckState -> Maybe Mir:MTy -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, Maybe:Nil -> (Maybe:Nil * cs)
+        ? cs, Maybe:Val t -> (Maybe:Val (Mir:MTy:MSusp t) * cs) ;
+;
+
+let finish_fn : (String * Mir:MTy) -> Maybe Mir:MTy -> CheckState
+      -> (Maybe Mir:MTy * CheckState)
+    = @ ? _, Maybe:Nil, cs -> (Maybe:Nil * cs)
+        ? param, Maybe:Val r, cs ->
+            (Maybe:Val (Mir:MTy:MFn (rst param * r)) * cs) ;
+;
+
+let finish_delay : Maybe Mir:MTy -> CheckState -> (Maybe Mir:MTy * CheckState)
+    = @ ? Maybe:Nil, cs -> (Maybe:Nil * cs)
+        ? Maybe:Val r, cs -> (Maybe:Val (Mir:MTy:MSusp r) * cs) ;
+;
+
+let env_of_free : List (String * Mir:MTy) -> HashMap String Mir:MTy
+    = @ free ->
+        foldl (@ m, p -> HashMap:insert (fst p) (rst p) m ;) HashMap:empty free ;
+;
+
+let value_ty
+    : (CheckState -> HashMap String Mir:MTy -> Mir:MTerm -> (Maybe Mir:MTy * CheckState))
+      -> CheckState -> HashMap String Mir:MTy -> Mir:MTy -> Mir:MTerm
+      -> (Maybe Mir:MTy * CheckState)
+    = @ ? rec, cs, env, binder, Mir:MTerm:VAtom a -> atom_ty cs env a
+        ? rec, cs, env, _, Mir:MTerm:VLambda (param * body * free) ->
+            let inner = HashMap:insert (fst param) (rst param) (env_of_free free) in
+            let rr = rec cs inner body in
+            finish_fn param (fst rr) (rst rr)
+        ? rec, cs, _, _, Mir:MTerm:VDelay (body * free) ->
+            let rr = rec cs (env_of_free free) body in
+            finish_delay (fst rr) (rst rr)
+        ? _, cs, env, _, Mir:MTerm:VCall (func * args) ->
+            vcall_result cs env func args (HashMap:get func (cs_sigs cs))
+        ? _, cs, env, _, Mir:MTerm:VApply (f * x) ->
+            let fr = atom_ty cs env f in
+            apply_from_fr (rst fr) env (fst fr) x
+        ? _, cs, env, _, Mir:MTerm:VForce a ->
+            let ar = atom_ty cs env a in
+            force_result (rst ar) (fst ar)
+        ? _, cs, env, _, Mir:MTerm:VWrap a ->
+            let ar = atom_ty cs env a in
+            wrap_result (rst ar) (fst ar)
+        ? _, cs, _, binder, Mir:MTerm:VMakePap (_ * _) -> (Maybe:Val binder * cs)
+        ? _, cs, _, _, _ -> (Maybe:Nil * cs) ;
+;
+
+let case_res : CheckState -> Maybe Mir:MTy -> Maybe Mir:MTy -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, Maybe:Val r, Maybe:Val t2 ->
+            cond (same r t2)
+                (Maybe:Val r * cs)
+                (let msg = concat (cs_who cs)
+                    (concat ": case arms return different types: "
+                        (concat (show_mty r) (concat " and " (show_mty t2)))) in
+                 (Maybe:Val r * cs_add_err msg cs))
+        ? cs, r, Maybe:Nil -> (r * cs)
+        ? cs, _, Maybe:Val t2 -> (Maybe:Val t2 * cs) ;
+;
+
+let case_arms
+    : (CheckState -> HashMap String Mir:MTy -> Mir:MTerm -> (Maybe Mir:MTy * CheckState))
+      -> CheckState -> HashMap String Mir:MTy -> Maybe Mir:MTy -> List Mir:MTerm
+      -> (Maybe Mir:MTy * CheckState)
+    = @ ? rec, cs, env, res, [] -> (res * cs)
+        ? rec, cs, env, res, List:Cons (Mir:MTerm:MArm (_ * body) * rest) ->
+            let br = rec cs env body in
+            let cr = case_res (rst br) res (fst br) in
+            case_arms rec (rst cr) env (fst cr) rest
+        ? rec, cs, env, res, List:Cons (_ * rest) ->
+            case_arms rec cs env res rest ;
+;
+
+let let_check : CheckState -> String -> Mir:MTy -> Maybe Mir:MTy -> CheckState
+    = @ ? cs, _, _, Maybe:Nil -> cs
+        ? cs, x, t, Maybe:Val v ->
+            cond (same v t)
+                cs
+                (let msg = concat (cs_who cs)
+                    (concat ": `" (concat x (concat "` is declared "
+                        (concat (show_mty t) (concat " but its value has type "
+                            (concat (show_mty v) "")))))) in
+                 cs_add_err msg cs) ;
+;
+
+let expr_ty : CheckState -> HashMap String Mir:MTy -> Mir:MTerm -> (Maybe Mir:MTy * CheckState)
+    = @ ? cs, env, Mir:MTerm:ELet (x * t * v * rest) ->
+            let vr = value_ty expr_ty cs env t v in
+            let cs1 = let_check (rst vr) x t (fst vr) in
+            let env1 = HashMap:insert x t env in
+            expr_ty cs1 env1 rest
+        ? cs, env, Mir:MTerm:ECase (a * arms) ->
+            let ar = atom_ty cs env a in
+            case_arms expr_ty (rst ar) env Maybe:Nil arms
+        ? cs, env, Mir:MTerm:ERet a -> atom_ty cs env a
+        ? cs, env, Mir:MTerm:EDup (_ * r) -> expr_ty cs env r
+        ? cs, env, Mir:MTerm:EDrop (_ * r) -> expr_ty cs env r
+        ? cs, env, Mir:MTerm:EDropReuse (_ * _ * r) -> expr_ty cs env r
+        ? cs, env, Mir:MTerm:ETake (binds * _ * _ * _ * rest) ->
+            let env1 = foldl (@ m, b ->
+                HashMap:insert (fst b) (fst (rst b)) m ;) env binds in
+            expr_ty cs env1 rest
+        ? cs, _, _ -> (Maybe:Nil * cs) ;
+;
+
+let check_body_result : String -> Mir:MTy -> CheckState -> Maybe Mir:MTy -> CheckState
+    = @ ? who, ret, cs, Maybe:Nil -> cs
+        ? who, ret, cs, Maybe:Val t ->
+            cond (same t ret)
+                cs
+                (let msg = concat who
+                    (concat ": body returns " (concat (show_mty t)
+                        (concat " but the function is declared to return "
+                            (concat (show_mty ret) "")))) in
+                 cs_add_err msg cs) ;
+;
+
+let check_func : HashMap String Mir:MFunc -> String -> CheckState -> Mir:MFunc -> CheckState
+    = @ sigs, stage, cs, f ->
+        let env = foldl (@ m, p -> HashMap:insert (fst p) (rst p) m ;)
+            HashMap:empty (Mir:mfunc_params f) in
+        let who = concat (Mir:mfunc_name f) (concat " [" (concat stage "]")) in
+        let cs0 = CheckState:CheckState (sigs * who * cs_errs cs) in
+        let br = expr_ty cs0 env (Mir:mfunc_body f) in
+        check_body_result who (Mir:mfunc_ret f) (rst br) (fst br) ;
+;
+
+export check
+let check : Mir:MProgram -> String -> List String
+    = @ p, stage ->
+        let sigs = foldl (@ m, f -> HashMap:insert (Mir:mfunc_name f) f m ;)
+            HashMap:empty (Mir:mprogram_funcs p) in
+        let cs0 = CheckState:CheckState (sigs * "" * []) in
+        let cs1 = foldl (@ cs, f -> check_func sigs stage cs f ;) cs0 (Mir:mprogram_funcs p) in
+        reverse (cs_errs cs1) ;
+;

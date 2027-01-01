@@ -1,0 +1,1362 @@
+module LowerBase |=
+
+# Lower specialized IR to MIR (`src/backend/lower.rs`).
+#
+# Differences from `lower.rs`:
+#   - Diagnostics are `Either (List String) ...` messages instead of `Diagnostic`.
+#   - `Frame` and the lowering state `Low` are passed explicitly (persistent maps and lists),
+#     since Iota has no mutable references.
+#   - Intrinsics come from the lang manifest as `Lang:Intrinsic:Prim key` / `Foreign i`;
+#     dispatch on the key text instead of the Rust `Intrinsic` enum variants.
+#   - The pair of recursive functions `canon`/`intern_*` and `expr`/`value` are split with
+#     explicit recursion callbacks because Iota has no forward or mutual references.
+
+import ../ffi.iota
+import ../ir.iota
+import ../lang.iota
+import ../parser/ast.iota
+import ../parser/lexer.iota
+import ../types.iota
+import ./mir.iota
+import std/hashmap.iota
+import std/hashset.iota
+import std/str.iota
+
+# ---- generic helpers ----
+
+export and_then
+let and_then
+    : [a : Type] -> [b : Type] -> (a -> Either String b) -> Either String a -> Either String b
+    = @ ? f, Either:Right x -> f x
+        ? _, Either:Left e -> Either:Left e ;
+;
+
+export map_right
+let map_right
+    : [a : Type] -> [b : Type] -> (a -> b) -> Either String a -> Either String b
+    = @ ? f, Either:Right x -> Either:Right (f x)
+        ? _, Either:Left e -> Either:Left e ;
+;
+
+export insert_str_int
+let insert_str_int : String -> Int -> HashMap String Int -> HashMap String Int
+    = @ k, v, m -> HashMap:insert k v m ;
+;
+
+export float_of_string
+let float_of_string : String -> Float
+    = @ s -> let m : Maybe Float = parse s in maybe_val 0.0 m ;
+;
+
+export intrinsic_index
+let intrinsic_index : Lang:Intrinsic -> Int
+    = @ ? Lang:Intrinsic:Foreign k -> k
+        ? _ -> 0 ;
+;
+
+export look
+let look : [a : Type] -> String -> List (String * a) -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? k, List:Cons ((n * v) * rest) ->
+            cond (eq k n) (Maybe:Val v) (look k rest) ;
+;
+
+export look_pair
+let look_pair : (String * String) -> List ((String * String) * String) -> Maybe String
+    = @ ? _, [] -> Maybe:Nil
+        ? k, List:Cons ((n * v) * rest) ->
+            cond (eq k n) (Maybe:Val v) (look_pair k rest) ;
+;
+
+export map_find
+let map_find : [a : Type] -> (a -> Bool) -> List a -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? f, List:Cons (x * rest) ->
+            cond (f x) (Maybe:Val x) (map_find f rest) ;
+;
+
+export zip_ty_args
+let zip_ty_args : List Types:Ty -> List Types:Ty -> HashMap Int Types:Ty -> HashMap Int Types:Ty
+    = @ ? [], _, m -> m
+        ? _, [], m -> m
+        ? List:Cons (ra * rrest), List:Cons (a * arest), m ->
+            let m2 = ((let ml0 = @ ? Types:Ty:TyVar v -> HashMap:insert v a m
+                         ? _ -> m ; in ml0) ra) in
+            zip_ty_args rrest arest m2 ;
+;
+
+export list_drop
+let list_drop : [a : Type] -> Int -> List a -> List a
+    = @ ? n, xs -> cond (lse n 0) xs (drop1 n xs) ;
+;
+
+export drop1
+let drop1 : [a : Type] -> Int -> List a -> List a
+    = @ ? 0, xs -> xs
+        ? _, [] -> []
+        ? n, List:Cons (_ * rest) -> drop1 (sub n 1) rest ;
+;
+
+export list_tail
+let list_tail : [a : Type] -> List a -> List a
+    = @ ? [] -> []
+        ? List:Cons (_ * rest) -> rest ;
+;
+
+export bool_list
+let bool_list : Int -> Bool -> List Bool
+    = @ n, b ->
+        cond (lse n 0) [] (List:Cons (b * bool_list (sub n 1) b)) ;
+;
+
+export str_eq
+let str_eq : String -> String -> Bool = eq;
+
+export maybe_map_or
+let maybe_map_or : [a : Type] -> [b : Type] -> b -> (a -> b) -> Maybe a -> b
+    = @ ? d, _, Maybe:Nil -> d
+        ? _, f, Maybe:Val x -> f x ;
+;
+
+export maybe_val
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+export list_at
+let list_at : [a : Type] -> List a -> Int -> Maybe a
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (x * _), 0 -> Maybe:Val x
+        ? List:Cons (_ * xs), i -> list_at xs (sub i 1) ;
+;
+
+export head_default
+let head_default : [a : Type] -> List a -> a -> a
+    = @ ? [], d -> d
+        ? List:Cons (x * _), _ -> x ;
+;
+
+export data_replace_at
+let data_replace_at : List Mir:DataDef -> Int -> Mir:DataDef -> List Mir:DataDef
+    = @ ? [], _, _ -> []
+        ? List:Cons (_ * rest), 0, d -> List:Cons (d * rest)
+        ? List:Cons (x * rest), i, d -> List:Cons (x * data_replace_at rest (sub i 1) d) ;
+;
+
+export set_foreign_at
+let set_foreign_at : List (Maybe Ffi:Foreign) -> Int -> Maybe Ffi:Foreign -> List (Maybe Ffi:Foreign)
+    = @ ? [], _, _ -> []
+        ? List:Cons (_ * rest), 0, v -> List:Cons (v * rest)
+        ? List:Cons (x * rest), i, v -> List:Cons (x * set_foreign_at rest (sub i 1) v) ;
+;
+
+# ---- lowering state ----
+
+export Low
+let Low : Type
+    = Low
+& Low : (Types:TypeInfo * Lang:Lang * List Ir:Function * List Ir:Extern * List Mir:DataDef
+    * HashMap String Int * List Ffi:Foreign * List (Maybe Ffi:Foreign)
+    * List (Int * String) * Maybe Int * List Mir:MFunc * List String) -> Low
+;
+
+export l_ti
+let l_ti : Low -> Types:TypeInfo = @ ? Low:Low (t * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> t ; ;
+export l_lang
+let l_lang : Low -> Lang:Lang = @ ? Low:Low (_ * t * _ * _ * _ * _ * _ * _ * _ * _ * _) -> t ; ;
+export l_funcs
+let l_funcs : Low -> List Ir:Function = @ ? Low:Low (_ * _ * t * _ * _ * _ * _ * _ * _ * _ * _) -> t ; ;
+export l_externs
+let l_externs : Low -> List Ir:Extern = @ ? Low:Low (_ * _ * _ * t * _ * _ * _ * _ * _ * _ * _) -> t ; ;
+export l_datas
+let l_datas : Low -> List Mir:DataDef = @ ? Low:Low (_ * _ * _ * _ * t * _ * _ * _ * _ * _ * _) -> t ; ;
+export l_data_ix
+let l_data_ix : Low -> HashMap String Int = @ ? Low:Low (_ * _ * _ * _ * _ * t * _ * _ * _ * _ * _) -> t ; ;
+export l_decls
+let l_decls : Low -> List Ffi:Foreign = @ ? Low:Low (_ * _ * _ * _ * _ * _ * t * _ * _ * _ * _) -> t ; ;
+export l_foreign
+let l_foreign : Low -> List (Maybe Ffi:Foreign) = @ ? Low:Low (_ * _ * _ * _ * _ * _ * _ * t * _ * _ * _) -> t ; ;
+export l_callbacks
+let l_callbacks : Low -> List (Int * String) = @ ? Low:Low (_ * _ * _ * _ * _ * _ * _ * _ * t * _ * _) -> t ; ;
+export l_va_begin
+let l_va_begin : Low -> Maybe Int = @ ? Low:Low (_ * _ * _ * _ * _ * _ * _ * _ * _ * t * _ * _) -> t ; ;
+export l_out
+let l_out : Low -> List Mir:MFunc = @ ? Low:Low (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * t * _) -> t ; ;
+export l_errors
+let l_errors : Low -> List String = @ ? Low:Low (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * t) -> t ; ;
+export with_l_datas
+let with_l_datas : List Mir:DataDef -> Low -> Low
+    = @ ? ds, Low:Low (t * la * fu * ex * _ * ix * de * fo * cb * vb * out * er) ->
+        Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * out * er) ;
+;
+export with_l_data_ix
+let with_l_data_ix : HashMap String Int -> Low -> Low
+    = @ ? ix, Low:Low (t * la * fu * ex * ds * _ * de * fo * cb * vb * out * er) ->
+        Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * out * er) ;
+;
+export with_l_foreign
+let with_l_foreign : List (Maybe Ffi:Foreign) -> Low -> Low
+    = @ ? fo, Low:Low (t * la * fu * ex * ds * ix * de * _ * cb * vb * out * er) ->
+        Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * out * er) ;
+;
+export with_l_callbacks
+let with_l_callbacks : List (Int * String) -> Low -> Low
+    = @ ? cb, Low:Low (t * la * fu * ex * ds * ix * de * fo * _ * vb * out * er) ->
+        Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * out * er) ;
+;
+export with_l_va_begin
+let with_l_va_begin : Maybe Int -> Low -> Low
+    = @ ? vb, Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * _ * out * er) ->
+        Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * out * er) ;
+;
+export with_l_out
+let with_l_out : List Mir:MFunc -> Low -> Low
+    = @ ? out, Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * _ * er) ->
+        Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * out * er) ;
+;
+export with_l_errors
+let with_l_errors : List String -> Low -> Low
+    = @ ? er, Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * out * _) ->
+        Low:Low (t * la * fu * ex * ds * ix * de * fo * cb * vb * out * er) ;
+;
+
+export add_out
+let add_out : Low -> Mir:MFunc -> Low
+    = @ l, fn -> with_l_out (append (l_out l) [fn]) l ;
+;
+export add_foreign_slot
+let add_foreign_slot : Low -> Ffi:Foreign -> (Low * Int)
+    = @ l, d ->
+        let i = len (l_foreign l) in
+        let l1 = with_l_foreign (append (l_foreign l) [Maybe:Val d]) l in
+        (l1 * i) ;
+;
+
+export add_lower_error
+let add_lower_error : Low -> String -> Low
+    = @ l, e -> with_l_errors (List:Cons (e * l_errors l)) l ;
+;
+
+# ---- lowering frame ----
+
+export Pap
+let Pap : Type
+    = PapMk
+& PapMk : (String * List Types:Ty * Types:Ty * List Mir:MAtom) -> Pap
+;
+export pap_func
+let pap_func : Pap -> String = @ ? Pap:PapMk (f * _ * _ * _) -> f ; ;
+export pap_ptys
+let pap_ptys : Pap -> List Types:Ty = @ ? Pap:PapMk (_ * p * _ * _) -> p ; ;
+export pap_ret
+let pap_ret : Pap -> Types:Ty = @ ? Pap:PapMk (_ * _ * r * _) -> r ; ;
+export pap_args
+let pap_args : Pap -> List Mir:MAtom = @ ? Pap:PapMk (_ * _ * _ * a) -> a ; ;
+export with_pap_args
+let with_pap_args : List Mir:MAtom -> Pap -> Pap
+    = @ ? a, Pap:PapMk (f * p * r * _) -> Pap:PapMk (f * p * r * a) ;
+;
+
+export chain_tys
+let chain_tys : List Types:Ty -> Types:Ty -> Types:Ty
+    = @ ? [], ret -> ret
+        ? List:Cons (t * rest), ret -> Types:Ty:TyFn (t * chain_tys rest ret) ;
+;
+export pap_remaining_fn_ty
+let pap_remaining_fn_ty : Pap -> Types:Ty
+    = @ p -> chain_tys (list_drop (len (pap_args p)) (pap_ptys p)) (pap_ret p) ;
+;
+
+export Frame
+let Frame : Type
+    = FrameMk
+& FrameMk : (HashMap String Mir:MTy * HashMap String Pap * HashMap String String * Int) -> Frame
+;
+export fr_tys
+let fr_tys : Frame -> HashMap String Mir:MTy = @ ? Frame:FrameMk (t * _ * _ * _) -> t ; ;
+export fr_pap
+let fr_pap : Frame -> HashMap String Pap = @ ? Frame:FrameMk (_ * p * _ * _) -> p ; ;
+export fr_known
+let fr_known : Frame -> HashMap String String = @ ? Frame:FrameMk (_ * _ * k * _) -> k ; ;
+export fr_next
+let fr_next : Frame -> Int = @ ? Frame:FrameMk (_ * _ * _ * n) -> n ; ;
+export fr_set_ty
+let fr_set_ty : Frame -> String -> Mir:MTy -> Frame
+    = @ ? Frame:FrameMk (t * p * k * n), x, ty ->
+        Frame:FrameMk (HashMap:insert x ty t * p * k * n) ;
+;
+export fr_set_pap
+let fr_set_pap : Frame -> String -> Pap -> Frame
+    = @ ? Frame:FrameMk (t * p * k * n), x, pap ->
+        Frame:FrameMk (t * HashMap:insert x pap p * k * n) ;
+;
+export fr_next_frame
+let fr_next_frame : Frame -> Frame
+    = @ ? Frame:FrameMk (t * p * k * n) -> Frame:FrameMk (t * p * k * add n 1) ;
+;
+
+export Head
+let Head : Type
+    = HeadPap + HeadClosure
+& HeadPap : Pap -> Head
+& HeadClosure : Mir:MAtom -> Head
+;
+
+export VR
+let VR : Type
+    = VRPap + VRValue
+& VRPap : Pap -> VR
+& VRValue : Mir:MTerm -> VR
+;
+
+export push_pre
+let push_pre
+    : Frame -> List (String * Mir:MTy * Mir:MTerm) -> String -> Mir:MTy -> Mir:MTerm
+      -> (Frame * List (String * Mir:MTy * Mir:MTerm)) * Mir:MAtom
+    = @ fr, pre, base, ty, v ->
+        let n = concat "%" (concat base (show (add (fr_next fr) 1))) in
+        let fr1 = fr_next_frame fr in
+        let pre1 = append pre [(n * ty * v)] in
+        ((fr1 * pre1) * Mir:MAtom:AVar n) ;
+;
+
+export wrap_pre
+let wrap_pre : List (String * Mir:MTy * Mir:MTerm) -> Mir:MTerm -> Mir:MTerm
+    = @ pre, body ->
+        foldl (@ acc, item ->
+            let n = fst item in
+            let ty = fst (rst item) in
+            let v = rst (rst item) in
+            Mir:MTerm:ELet (n * ty * v * acc) ;) body (reverse pre) ;
+;
+
+# ---- type canonicalization ----
+
+export data_ctor_payload
+let data_ctor_payload
+    : (Low -> Types:Ty -> Either String (Low * Mir:MTy))
+      -> Low -> String -> String -> Types:Ty -> List Types:Ty
+      -> Either String (Low * Mir:CtorDef)
+    = @ rec, l, tname, cname, cty, args ->
+        let pr = ((let ml4 = @ ? Types:Ty:TyFn (p * r) -> (Maybe:Val p * r)
+                      ? r -> (Maybe:Nil * r) ; in ml4) cty) in
+        let pay = fst pr in
+        let res = rst pr in
+        let m = zip_ty_args (rst (Types:spine res)) args HashMap:empty in
+        ((let ml5 = @ ? Maybe:Nil -> Either:Right (l * Mir:CtorDef:CtorDef (cname * Maybe:Nil * []))
+            ? Maybe:Val p ->
+                and_then (@ rp ->
+                    Either:Right (fst rp * Mir:CtorDef:CtorDef (cname * Maybe:Val (rst rp) * [])) ;
+                ) (rec l (Ir:subst_ty p m)) ; in ml5) pay) ;
+;
+
+export data_ctors_loop
+let data_ctors_loop
+    : (Low -> Types:Ty -> Either String (Low * Mir:MTy))
+      -> Low -> String -> String -> List String -> List Types:Ty -> List Mir:CtorDef
+      -> Either String (Low * List Mir:CtorDef)
+    = @ ? rec, l, tname, full, [], args, acc ->
+            Either:Right (l * reverse acc)
+        ? rec, l, tname, full, List:Cons (cname * rest), args, acc ->
+            let key = concat tname (concat ":" cname) in
+            ((let ml6 = @ ? Maybe:Nil ->
+                    Either:Left (concat "constructor `" (concat full
+                        (concat "." (concat cname "` has no type"))))
+                ? Maybe:Val cty ->
+                    and_then (@ rp ->
+                        data_ctors_loop rec (fst rp) tname full rest args
+                            (List:Cons (rst rp * acc)) ;
+                    ) (data_ctor_payload rec l tname cname cty args) ; in ml6)
+                (HashMap:get key (Types:ti_ctor_ty (l_ti l)))) ;
+;
+
+export canon_intern_data
+let canon_intern_data
+    : (Low -> Types:Ty -> Either String (Low * Mir:MTy))
+      -> Low -> String -> List Types:Ty -> Either String (Low * Mir:MTy)
+    = @ rec, l, name, args ->
+        let nom : Types:Ty = foldl (@ t, a -> Types:Ty:TyApp (t * a) ;) (Types:Ty:TyNamed name) args in
+        let key : String = Ir:display_ty nom in
+        (let ml7 = @ ? Maybe:Val id -> Either:Right (l * Mir:MTy:MData id)
+            ? Maybe:Nil ->
+                let arity : Int = maybe_val 0 (HashMap:get name (Types:ti_type_arity (l_ti l))) in
+                let bad = concat "type `" (concat name
+                    (concat "` expects " (concat (show arity)
+                        (concat " argument(s), got " (show (len args)))))) in
+                cond (neq arity (len args))
+                    (Either:Left bad)
+                    (let id : Int = len (l_datas l) in
+                     let ix0 : HashMap String Int = l_data_ix l in
+                     let l1 = with_l_data_ix (insert_str_int key id ix0) l in
+                     let l2 = with_l_datas (append (l_datas l1) [Mir:DataDef:DataDef (key * [])]) l1 in
+                     let cnames : List String = maybe_val [] (HashMap:get name (Types:ti_type_ctors (l_ti l))) in
+                     and_then (@ rc ->
+                         let ctors = rst rc in
+                         let ds = data_replace_at (l_datas (fst rc)) id
+                             (Mir:DataDef:DataDef (key * ctors)) in
+                         Either:Right (with_l_datas ds (fst rc) * Mir:MTy:MData id) ;
+                      ) (data_ctors_loop rec l2 name (concat name ":") cnames args [])) ; in ml7) (HashMap:get key (l_data_ix l)) ;
+;
+
+export intern_sum_ctors
+let intern_sum_ctors
+    : (Low -> Types:Ty -> Either String (Low * Mir:MTy))
+      -> Low -> String -> Types:Ty -> Types:Ty -> Types:Ty
+      -> Either String (Low * List Mir:CtorDef)
+    = @ rec, l, name, whole, a, b ->
+        and_then (@ ra ->
+            let l1 = fst ra in
+            let la = rst ra in
+            and_then (@ rb ->
+                let l2 = fst rb in
+                let lb = rst rb in
+                Either:Right (l2 * [
+                    Mir:CtorDef:CtorDef (Lang:item Lang:LangItem:SumLeft (l_lang l2) * Maybe:Val la * []),
+                    Mir:CtorDef:CtorDef (Lang:item Lang:LangItem:SumRight (l_lang l2) * Maybe:Val lb * [])
+                ]) ;
+            ) (rec l1 b) ;
+        ) (rec l a) ;
+;
+
+export canon_intern_sum
+let canon_intern_sum
+    : (Low -> Types:Ty -> Either String (Low * Mir:MTy))
+      -> Low -> Types:Ty -> Types:Ty -> Types:Ty -> Either String (Low * Mir:MTy)
+    = @ rec, l, whole, a, b ->
+        let key = Ir:display_ty whole in
+        ((let ml10 = @ ? Maybe:Val id -> Either:Right (l * Mir:MTy:MData id)
+            ? Maybe:Nil ->
+                let id : Int = len (l_datas l) in
+                let ix0 : HashMap String Int = l_data_ix l in
+                let l1 = with_l_data_ix (insert_str_int key id ix0) l in
+                let l2 = with_l_datas (append (l_datas l1) [Mir:DataDef:DataDef (key * [])]) l1 in
+                and_then (@ rc ->
+                    let l3 = with_l_datas
+                        (data_replace_at (l_datas (fst rc)) id
+                            (Mir:DataDef:DataDef (key * rst rc))) (fst rc) in
+                    Either:Right (l3 * Mir:MTy:MData id) ;
+                ) (intern_sum_ctors rec l2 key whole a b) ; in ml10)
+            (HashMap:get key (l_data_ix l))) ;
+;
+
+export canon
+let canon
+    : Low -> Types:Ty -> Either String (Low * Mir:MTy)
+    = @ l, t0 ->
+        let ti = l_ti l in
+        let t = Types:norm ti t0 in
+        match_norm l t ;
+;
+
+export match_norm
+let match_norm : Low -> Types:Ty -> Either String (Low * Mir:MTy)
+    = @ ? l, Types:Ty:TyUnit -> Either:Right (l * Mir:MTy:MUnit)
+        ? l, Types:Ty:TyVar _ -> Either:Right (l * Mir:MTy:MUnit)
+        ? l, Types:Ty:TyLit _ -> Either:Right (l * Mir:MTy:MUnit)
+        ? l, Types:Ty:TyInt -> Either:Right (l * Mir:MTy:MInt)
+        ? l, Types:Ty:TyFloat -> Either:Right (l * Mir:MTy:MFloat)
+        ? l, Types:Ty:TyChar -> Either:Right (l * Mir:MTy:MChar)
+        ? l, Types:Ty:TyFn (a * b) ->
+            and_then (@ ra ->
+                let l1 = fst ra in
+                let ma = rst ra in
+                and_then (@ rb ->
+                    Either:Right (fst rb * Mir:MTy:MFn (ma * rst rb)) ;
+                ) (canon l1 b) ;
+            ) (canon l a)
+        ? l, Types:Ty:TyProduct (a * b) ->
+            and_then (@ ra ->
+                let l1 = fst ra in
+                let ma = rst ra in
+                and_then (@ rb ->
+                    Either:Right (fst rb * Mir:MTy:MProd (ma * rst rb)) ;
+                ) (canon l1 b) ;
+            ) (canon l a)
+        ? l, Types:Ty:TySum (a * b) -> canon_intern_sum (@ l2, x -> canon l2 x ;) l (Types:Ty:TySum (a * b)) a b
+        ? l, Types:Ty:TyNamed n -> canon_named l (Types:Ty:TyNamed n) (spine_of l (Types:Ty:TyNamed n))
+        ? l, Types:Ty:TyApp (f * a) -> canon_named l (Types:Ty:TyApp (f * a)) (spine_of l (Types:Ty:TyApp (f * a)))
+    ;
+;
+
+export spine_of
+let spine_of : Low -> Types:Ty -> (Types:Ty * List Types:Ty)
+    = @ l, t -> Types:spine (Types:norm (l_ti l) t);
+;
+
+export canon_named
+let canon_named
+    : Low -> Types:Ty -> (Types:Ty * List Types:Ty) -> Either String (Low * Mir:MTy)
+    = @ ? l, whole, (Types:Ty:TyNamed n * args) ->
+        cond (and (eq n "SNat") (eq (len args) 1))
+            (Either:Right (l * Mir:MTy:MInt))
+            (cond (and (eq n (Lang:item Lang:LangItem:IoType (l_lang l))) (eq (len args) 1))
+                (and_then (@ ra ->
+                    Either:Right (fst ra * Mir:MTy:MFn (Mir:MTy:MUnit * rst ra)) ;
+                ) (canon l (head_default args Types:Ty:TyUnit)))
+                (cond (HashMap:member n (Types:ti_type_ctors (l_ti l)))
+                    (let args2 = map (@ a ->
+                        cond (or (Types:is_index_ty a) (((let ml3 = @ ? Types:Ty:TyVar _ -> Bool:True ? _ -> Bool:False ; in ml3) a)))
+                            Types:Ty:TyUnit
+                            (Types:erase_index_args a) ;) args in
+                     canon_intern_data (@ l2, x -> canon l2 x ;) l n args2)
+                    (Either:Left (concat "type `" (concat (Ir:display_ty whole)
+                        "` has no runtime representation")))))
+        ? l, whole, _ -> Either:Left (concat "unsupported higher-kinded type " (Ir:display_ty whole)) ;
+;
+
+# ---- FFI C-type tag resolution and flattening ----
+
+export int_cty
+let int_cty : Ffi:CTy = Ffi:CTy:CInt (32 * Bool:True) ;
+export uint_cty
+let uint_cty : Ffi:CTy = Ffi:CTy:CInt (32 * Bool:False) ;
+export cty_address_ctor
+let cty_address_ctor : Ffi:CTy -> String
+    = @ ? Ffi:CTy:CPtr _ -> Ffi:ptr_ctor
+        ? Ffi:CTy:CFun _ -> Ffi:fun_ctor
+        ? _ -> Ffi:ptr_ctor ;
+;
+export dummy_dd
+let dummy_dd : Mir:DataDef = Mir:DataDef:DataDef ("" * []) ;
+export dummy_ctor
+let dummy_ctor : Mir:CtorDef = Mir:CtorDef:CtorDef ("" * Maybe:Nil * []) ;
+export empty_ctys
+let empty_ctys : List Ffi:CTy = [] ;
+export tags_for
+let tags_for : List String -> List Mir:CtorDef -> Either String (List Int)
+    = @ ? [], _ -> Either:Right []
+        ? List:Cons (n * rest), ctors ->
+            ((let ml11 = @ ? Maybe:Nil -> Either:Left "a foreign enum does not match its type"
+                ? Maybe:Val i ->
+                    map_right (@ xs -> List:Cons (i * xs) ;) (tags_for rest ctors) ; in ml11)
+                (Mir:data_tag_of (Mir:DataDef:DataDef ("" * ctors)) n)) ;
+;
+
+export Task
+let Task : Type
+    = TLeaf + TStruct
+& TLeaf : (Ffi:CTy * Mir:MTy) -> Task
+& TStruct : Int -> Task
+;
+
+export split_fields
+let split_fields : List Ffi:CTy -> Mir:MTy -> Maybe (List (Ffi:CTy * Mir:MTy))
+    = @ ? [], _ -> Maybe:Val []
+        ? List:Cons (f * fs), t ->
+            cond (is_empty fs)
+                (Maybe:Val [(f * t)])
+                (let ms = @ ? Mir:MTy:MProd (x * y) ->
+                        let mr = @ ? Maybe:Nil -> Maybe:Nil
+                                    ? Maybe:Val rest -> Maybe:Val (List:Cons ((f * x) * rest)) ; in
+                        mr (split_fields fs y)
+                    ? _ -> Maybe:Nil ; in ms t) ;
+;
+
+export take_tasks
+let take_tasks : Int -> List Ffi:CTy -> Maybe (List Ffi:CTy * List Ffi:CTy)
+    = @ n, acc ->
+        cond (ls (len acc) n)
+            Maybe:Nil
+            (Maybe:Val (take n acc * drop n acc)) ;
+;
+
+export resolve_tags_go
+let resolve_tags_go
+    : Low -> List Task -> List Ffi:CTy -> Either String (Low * List Ffi:CTy)
+    = @ ? l, [], acc -> Either:Right (l * reverse acc)
+        ? l, List:Cons (Task:TLeaf (Ffi:CTy:CEnum (ctors * tags * isb) * Mir:MTy:MData id) * rest), acc ->
+            let dd = head_default (list_drop id (l_datas l)) dummy_dd in
+            and_then (@ tg ->
+                resolve_tags_go l rest (List:Cons (Ffi:CTy:CEnum (ctors * tg * isb) * acc)) ;
+            ) (tags_for ctors (Mir:data_ctors dd))
+        ? _, List:Cons (Task:TLeaf (Ffi:CTy:CEnum _ * _) * _), _ ->
+            Either:Left "a foreign enum does not match its type"
+        ? l, List:Cons (Task:TLeaf (Ffi:CTy:CStruct fields * t) * rest), acc ->
+            ((let ml = @ ? Maybe:Nil ->
+                    Either:Left "a foreign struct does not match its type"
+                ? Maybe:Val pairs ->
+                    let pushed = append (map (@ p -> Task:TLeaf p ;) pairs)
+                        (List:Cons (Task:TStruct (len fields) * rest)) in
+                    resolve_tags_go l pushed acc ; in ml) (split_fields fields t))
+        ? l, List:Cons (Task:TLeaf (other * _) * rest), acc ->
+            resolve_tags_go l rest (List:Cons (other * acc))
+        ? l, List:Cons (Task:TStruct n * rest), acc ->
+            ((let ml = @ ? Maybe:Val x ->
+                    cond (eq (len (fst x)) n)
+                        (resolve_tags_go l rest (List:Cons (Ffi:CTy:CStruct (reverse (fst x)) * rst x)))
+                        (Either:Left "a foreign struct does not match its type")
+                ? Maybe:Nil -> Either:Left "a foreign struct does not match its type" ; in ml)
+                (take_tasks n acc)) ;
+;
+
+export resolve_tags
+let resolve_tags : Low -> Ffi:CTy -> Mir:MTy -> Either String (Low * Ffi:CTy)
+    = @ l, c, t ->
+        and_then (@ r ->
+            let xs = rst r in
+            Either:Right (fst r * head_default xs Ffi:CTy:CUnit) ;
+        ) (resolve_tags_go l [Task:TLeaf (c * t)] []) ;
+;
+
+export resolve_fields
+let resolve_fields : Low -> List Ffi:CTy -> Mir:MTy -> Either String (Low * List Ffi:CTy)
+    = @ l, fields, t ->
+        and_then (@ rf ->
+            let c = rst rf in
+            let m = @ ? Ffi:CTy:CStruct fs -> Either:Right (fst rf * fs)
+                      ? _ -> Either:Left "a foreign struct does not match its type" ; in
+            m c ;
+        ) (resolve_tags l (Ffi:CTy:CStruct fields) t) ;
+;
+
+export flatten_fields
+let flatten_fields
+    : (Low -> Ffi:CTy -> Mir:MAtom -> Mir:MTy
+        -> List (String * Mir:MTy * Mir:MTerm) -> List Mir:MAtom
+        -> Either String (Low * List (String * Mir:MTy * Mir:MTerm) * List Mir:MAtom))
+      -> Low -> List Ffi:CTy -> Mir:MAtom -> Mir:MTy
+        -> List (String * Mir:MTy * Mir:MTerm) -> List Mir:MAtom
+        -> Either String (Low * List (String * Mir:MTy * Mir:MTerm) * List Mir:MAtom)
+    = @ ? rec, l, [], _, _, pre, args -> Either:Right (l * pre * args)
+        ? rec, l, List:Cons (c * rest), v, t, pre, args ->
+            cond (eq (len rest) 0)
+                (rec l c v t pre args)
+                (((let ml14 = @ ? Mir:MTy:MProd (x * y) ->
+                        let fstn = concat "p" (show (len pre)) in
+                        let pre1 = append pre [(fstn * x * Mir:MTerm:VProj (v * Ir:Side:Fst))] in
+                        let rstn = concat "p" (show (len pre1)) in
+                        let pre2 = append pre1 [(rstn * y * Mir:MTerm:VProj (v * Ir:Side:Rst))] in
+                        and_then (@ rf ->
+                            flatten_fields rec (fst rf) rest (Mir:MAtom:AVar rstn) y
+                                (fst (rst rf)) (rst (rst rf)) ;
+                        ) (rec l c (Mir:MAtom:AVar fstn) x pre2 args)
+                    ? _ -> Either:Left "a foreign struct does not match its type" ; in ml14) t)) ;
+;
+
+export flatten
+let flatten
+    : Low -> Ffi:CTy -> Mir:MAtom -> Mir:MTy
+      -> List (String * Mir:MTy * Mir:MTerm) -> List Mir:MAtom
+      -> Either String (Low * List (String * Mir:MTy * Mir:MTerm) * List Mir:MAtom)
+    = @ l, c0, v0, t0, pre0, args0 ->
+        and_then (@ rc ->
+            let l1 = fst rc in
+            let c = rst rc in
+            flatten_after_tags l1 c v0 t0 pre0 args0 ;
+        ) (resolve_tags l c0 t0) ;
+;
+
+export flatten_after_tags
+let flatten_after_tags
+    : Low -> Ffi:CTy -> Mir:MAtom -> Mir:MTy
+      -> List (String * Mir:MTy * Mir:MTerm) -> List Mir:MAtom
+      -> Either String (Low * List (String * Mir:MTy * Mir:MTerm) * List Mir:MAtom)
+    = @ l, c, v, t, pre, args ->
+        ((let ml15 = @ ? Ffi:CTy:CPtr _, Mir:MTy:MData id ->
+                flatten_unwrap l c v t pre args id
+            ? Ffi:CTy:CFun _, Mir:MTy:MData id ->
+                flatten_unwrap l c v t pre args id
+            ? Ffi:CTy:CPtr _, _ ->
+                Either:Left "a foreign pointer does not match its type"
+            ? Ffi:CTy:CFun _, _ ->
+                Either:Left "a foreign pointer does not match its type"
+            ? Ffi:CTy:CStruct fields, _ ->
+                flatten_fields (@ l2, c2, v2, t2, p2, a2 -> flatten l2 c2 v2 t2 p2 a2 ;) l fields v t pre args
+            ? Ffi:CTy:CInt64 _, _ ->
+                flatten_fields (@ l2, c2, v2, t2, p2, a2 -> flatten l2 c2 v2 t2 p2 a2 ;)
+                    l [int_cty, uint_cty] v t pre args
+            ? _, _ -> Either:Right (l * pre * append args [v]) ; in ml15)
+            c t) ;
+;
+
+export flatten_unwrap
+let flatten_unwrap
+    : Low -> Ffi:CTy -> Mir:MAtom -> Mir:MTy
+      -> List (String * Mir:MTy * Mir:MTerm) -> List Mir:MAtom -> Int
+      -> Either String (Low * List (String * Mir:MTy * Mir:MTerm) * List Mir:MAtom)
+    = @ l, c, v, t, pre, args, id ->
+        let dd = head_default (list_drop id (l_datas l)) dummy_dd in
+        let first = head_default (Mir:data_ctors dd) dummy_ctor in
+        ((let ml16 = @ ? Maybe:Nil -> Either:Left "a foreign pointer does not match its type"
+            ? Maybe:Val payload ->
+                let pn = concat "p" (show (len pre)) in
+                let pre1 = append pre [(pn * payload * Mir:MTerm:VUnwrap (v * cty_address_ctor c))] in
+                flatten_fields (@ l2, c2, v2, t2, p2, a2 -> flatten l2 c2 v2 t2 p2 a2 ;)
+                    l [int_cty, uint_cty] (Mir:MAtom:AVar pn) payload pre1 args ; in ml16)
+            (Mir:ctor_payload first)) ;
+;
+
+# ---- callback trampolines and rebuild ----
+
+export rebuild_ptr
+let rebuild_ptr
+    : Low -> Ffi:CTy -> Mir:MTy -> List (String * Mir:MTy)
+      -> List (String * Mir:MTy * Mir:MTerm) -> Int
+      -> Either String (Low * Mir:MAtom * List (String * Mir:MTy) * List (String * Mir:MTy * Mir:MTerm))
+    = @ l, c, t, leaves, pre, id ->
+        let dd = head_default (list_drop id (l_datas l)) dummy_dd in
+        let ctor = head_default (Mir:data_ctors dd) dummy_ctor in
+        ((let ml17 = @ ? Maybe:Nil -> Either:Left "a callback argument does not match its type"
+            ? Maybe:Val payload ->
+                let leafty = @ ty2, ls2 ->
+                    let n = concat "s" (show (len ls2)) in
+                    (List:Cons ((n * ty2) * ls2) * Mir:MAtom:AVar n) ; in
+                ((let ml18 = @ ? Mir:MTy:MProd (x * y) ->
+                        let rh = leafty x leaves in
+                        let rl = leafty y (fst rh) in
+                        let pairn = concat "v" (show (len pre)) in
+                        let pre1 = append pre [(pairn * payload * Mir:MTerm:VPair (rst rh * rst rl))] in
+                        let n = concat "v" (show (len pre1)) in
+                        Either:Right (l * Mir:MAtom:AVar n * fst rl *
+                            append pre1 [(n * t * Mir:MTerm:VCtor (cty_address_ctor c * Maybe:Val (Mir:MAtom:AVar pairn)))])
+                    ? _ -> Either:Left "a callback argument does not match its type" ; in ml18) payload) ; in ml17)
+            (Mir:ctor_payload ctor)) ;
+;
+
+export first_cty
+let first_cty : List Ffi:CTy -> Ffi:CTy
+    = @ ? List:Cons (x * _) -> x
+        ? [] -> Ffi:CTy:CUnit ;
+;
+
+# Correct struct rebuild.
+export rebuild_struct
+let rebuild_struct
+    : Low -> Ffi:CTy -> Mir:MTy -> Mir:MTy -> Mir:MTy -> List Ffi:CTy
+      -> List (String * Mir:MTy) -> List (String * Mir:MTy * Mir:MTerm)
+      -> Low * Mir:MAtom * List (String * Mir:MTy) * List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (Low * Mir:MAtom * List (String * Mir:MTy) * List (String * Mir:MTy * Mir:MTerm))
+    = @ l, c, t, x, y, fields, leaves, pre, rfirst ->
+        let l1 = fst rfirst in
+        let first = fst (rst rfirst) in
+        let leaves1 = fst (rst (rst rfirst)) in
+        let pre1 = rst (rst (rst rfirst)) in
+        let rc = cond (eq (len fields) 2)
+            (head_default (list_tail fields) Ffi:CTy:CUnit)
+            (Ffi:CTy:CStruct (list_tail fields)) in
+        and_then (@ rr ->
+            let l2 = fst rr in
+            let rest = fst (rst rr) in
+            let leaves2 = fst (rst (rst rr)) in
+            let pre0 = rst (rst (rst rr)) in
+            let n = concat "v" (show (len pre0)) in
+            let pre2 = append pre0 [(n * t * Mir:MTerm:VPair (first * rest))] in
+            Either:Right (l2 * Mir:MAtom:AVar n * leaves2 * pre2) ;
+        ) (rebuild l rc y leaves1 pre1) ;
+;
+
+export rebuild
+let rebuild
+    : Low -> Ffi:CTy -> Mir:MTy -> List (String * Mir:MTy)
+      -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (Low * Mir:MAtom * List (String * Mir:MTy) * List (String * Mir:MTy * Mir:MTerm))
+    = @ l, c, t, leaves, pre ->
+        let leaf = @ leaves2, ty2 ->
+            let n = concat "s" (show (len leaves2)) in
+            (List:Cons ((n * ty2) * leaves2) * Mir:MAtom:AVar n) ; in
+        ((let ml19 = @ ? Ffi:CTy:CInt64 _, Mir:MTy:MProd (x * y) ->
+                let rh = leaf leaves x in
+                let rl = leaf (fst rh) y in
+                let n = concat "v" (show (len pre)) in
+                Either:Right (l * Mir:MAtom:AVar n * fst rl *
+                    append pre [(n * t * Mir:MTerm:VPair (rst rh * rst rl))])
+            ? Ffi:CTy:CPtr _, Mir:MTy:MData id -> rebuild_ptr l c t leaves pre id
+            ? Ffi:CTy:CFun _, Mir:MTy:MData id -> rebuild_ptr l c t leaves pre id
+            ? Ffi:CTy:CStruct fields, Mir:MTy:MProd (x * y) ->
+                and_then (@ rfirst ->
+                    rebuild_struct l c t x y fields leaves pre rfirst ;
+                ) (rebuild l (head_default fields Ffi:CTy:CUnit) x leaves pre)
+            ? _, _ -> Either:Left "a callback argument does not match its type" ; in ml19) c t) ;
+;
+
+# ---- intrinsics, callbacks, variadics, externs ----
+
+export is_pure_key
+let is_pure_key : String -> Bool
+    = @ k ->
+        elem k ["iadd", "isub", "nsub", "imul", "idiv", "imod",
+            "ieq", "ineq", "igr", "igre", "ils", "ilse",
+            "fadd", "fsub", "fmul", "fdiv", "feq", "fneq", "fgr", "fgre", "fls", "flse",
+            "iand", "ior", "ixor", "ishl", "ishr", "isar", "ord", "chr", "itof", "ftoi",
+            "show_int", "show_float", "float_repr"] ;
+;
+
+export attributes_ret
+let attributes_ret : Mir:MTy -> Mir:MTy
+    = @ ? Mir:MTy:MFn (_ * b) -> b
+        ? _ -> Mir:MTy:MUnit ;
+;
+
+export ret_let
+let ret_let : String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm
+    = @ r, t, v -> Mir:MTerm:ELet (r * t * v * Mir:MTerm:ERet (Mir:MAtom:AVar r)) ;
+;
+
+export make_action
+let make_action : Mir:MTy -> List (String * Mir:MTy) -> Mir:MTerm -> Mir:MTerm
+    = @ ret, free, body ->
+        Mir:MTerm:ELet ("f" * ret *
+            Mir:MTerm:VLambda (("w" * Mir:MTy:MUnit) * body * free) *
+            Mir:MTerm:ERet (Mir:MAtom:AVar "f")) ;
+;
+
+export arg_atom
+let arg_atom : Int -> Mir:MAtom
+    = @ i -> Mir:MAtom:AVar (concat "a" (show i));
+;
+
+export range_go
+let range_go : Int -> Int -> List Int -> List Int
+    = @ ? i, n, acc -> cond (lse n i) (reverse acc) (range_go (add i 1) n (List:Cons (i * acc)));
+;
+
+export range_list
+let range_list : Int -> List Int
+    = @ n -> range_go 0 n [];
+;
+
+export atoms_go
+let atoms_go : Int -> Int -> List Mir:MAtom -> List Mir:MAtom
+    = @ ? i, n, acc ->
+        cond (lse n i)
+            (reverse acc)
+            (atoms_go (add i 1) n (List:Cons (Mir:MAtom:AVar (concat "a" (show i)) * acc))) ;
+;
+
+export atoms_0_to
+let atoms_0_to : Int -> List Mir:MAtom
+    = @ n -> atoms_go 0 n [] ;
+;
+
+export params_go
+let params_go : Int -> List Mir:MTy -> List (String * Mir:MTy)
+    = @ ? _, [] -> []
+        ? i, List:Cons (t * rest) ->
+            List:Cons ((concat "a" (show i) * t) * params_go (add i 1) rest) ;
+;
+
+export params_with_types
+let params_with_types : Int -> List Mir:MTy -> List (String * Mir:MTy)
+    = @ i, ts -> params_go i ts;
+;
+
+# Callback entry function (`iota.callback.{i}`).
+export callback_go
+let callback_go : Mir:MTy -> Int -> List Mir:MTy -> Maybe (List Mir:MTy * Mir:MTy)
+    = @ t, n, acc ->
+        cond (eq n 0)
+            (((let ml22 = @ ? Mir:MTy:MFn (_ * r) -> Maybe:Val (reverse acc * r)
+                ? _ -> Maybe:Nil ; in ml22) t))
+            (((let ml23 = @ ? Mir:MTy:MFn (a * b) -> callback_go b (sub n 1) (List:Cons (a * acc))
+                ? _ -> Maybe:Nil ; in ml23) t)) ;
+;
+
+export callback_chain
+let callback_chain : Mir:MTy -> List Ffi:CTy -> Maybe (List Mir:MTy * Mir:MTy)
+    = @ clo, ps -> callback_go clo (len ps) [];
+;
+
+export callback_walk
+let callback_walk
+    : Mir:MTy -> List Ffi:CTy -> List Mir:MTy -> Mir:MTy -> Maybe (List Mir:MTy * Mir:MTy)
+    = @ t, ps, acc, x -> callback_chain t ps;
+;
+
+export rebuild_all
+let rebuild_all
+    : Low -> List Ffi:CTy -> List Mir:MTy -> List (String * Mir:MTy)
+      -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (Low * List Mir:MAtom * List (String * Mir:MTy) * List (String * Mir:MTy * Mir:MTerm))
+    = @ ? l, [], _, leaves, pre -> Either:Right (l * [] * leaves * pre)
+        ? l, List:Cons (c * cs), List:Cons (t * ts), leaves, pre ->
+            and_then (@ rr ->
+                let l1 = fst rr in
+                let atm = fst (rst rr) in
+                let leaves1 = fst (rst (rst rr)) in
+                let pre1 = rst (rst (rst rr)) in
+                and_then (@ rest -> 
+                    let l2 = fst rest in
+                    let atoms = fst (rst rest) in
+                    let leaves2 = fst (rst (rst rest)) in
+                    let pre2 = rst (rst (rst rest)) in
+                    Either:Right (l2 * List:Cons (atm * atoms) * leaves2 * pre2) ;
+                ) (rebuild_all l1 cs ts leaves1 pre1) ;
+            ) (rebuild l c t leaves pre)
+        ? l, _, _, leaves, pre -> Either:Right (l * [] * leaves * pre) ;
+;
+
+export wrap_binds
+let wrap_binds : List (String * Mir:MTy * Mir:MTerm) -> Mir:MTerm -> Mir:MTerm
+    = @ binds, body ->
+        foldl (@ acc, item ->
+            let n = fst item in
+            let ty = fst (rst item) in
+            let v = rst (rst item) in
+            Mir:MTerm:ELet (n * ty * v * acc) ;) body (reverse binds) ;
+;
+
+export callback_lets
+let callback_lets
+    : List Mir:MAtom -> List Mir:MTy -> Mir:MTy -> List (String * Mir:MTy * Mir:MTerm)
+    = @ atoms, chain, rty ->
+        let init : String * Int * List (String * Mir:MTy * Mir:MTerm) = "clo" * 0 * [] in
+        let endst = foldl (@ st, a ->
+            let fname = fst st in
+            let k = fst (rst st) in
+            let acc = rst (rst st) in
+            let idx = add k 1 in
+            let nm = concat "c" (show idx) in
+            let ty = head_default (list_drop idx chain) Mir:MTy:MUnit in
+            let row : String * Mir:MTy * Mir:MTerm =
+                nm * ty * Mir:MTerm:VApply (Mir:MAtom:AVar fname * a) in
+            nm * idx * (List:Cons (row * acc)) ;) init atoms in
+        let fname = fst endst in
+        let lets = reverse (rst (rst endst)) in
+        let last : String * Mir:MTy * Mir:MTerm =
+            "r" * rty * Mir:MTerm:VApply (Mir:MAtom:AVar fname * Mir:MAtom:AUnit) in
+        append lets [last] ;
+;
+
+let lazy_chain_go : Mir:MTy -> List Mir:MTy -> List Mir:MTy
+    = @ ? t, [] -> []
+        ? t, List:Cons (_ * rest) ->
+            let nxt = attributes_ret t in
+            List:Cons (nxt * lazy_chain_go nxt rest) ;
+;
+
+export lazy_chain
+let lazy_chain : Mir:MTy -> List Mir:MTy -> List Mir:MTy
+    = @ clo, ptys -> List:Cons (clo * lazy_chain_go clo ptys) ;
+;
+
+export build_callback
+let build_callback
+    : Low -> Int -> Mir:MTy -> List Ffi:CTy -> List Mir:MTy -> Mir:MTy
+      -> List Ffi:CTy -> Ffi:CTy -> Either String Low
+    = @ l, i, clo, ps, ptys, rty, resolved_ps, resolved_ret ->
+        let chain = lazy_chain clo ptys in
+        let atoms_r = rebuild_all l resolved_ps ptys [] [] in
+        and_then (@ ra ->
+            let l1 = fst ra in
+            let atoms = fst (rst ra) in
+            let leaves = fst (rst (rst ra)) in
+            let pre = rst (rst (rst ra)) in
+            let lets = callback_lets atoms chain rty in
+            let body = wrap_binds lets (Mir:MTerm:ERet (Mir:MAtom:AVar "r")) in
+            let body2 = wrap_pre pre body in
+            let params = List:Cons (("clo" * clo) * leaves) in
+            let name = concat "iota.callback." (show i) in
+            let fn = Mir:MFunc:MFunc (name * params * bool_list (len params) Bool:False *
+                rty * Bool:False * body2 * Maybe:Nil) in
+            Either:Right (with_l_callbacks (append (l_callbacks l1) [(i * name)]) (add_out l1 fn)) ;
+        ) (atoms_r) ;
+;
+
+export resolve_params
+let resolve_params
+    : Low -> List Ffi:CTy -> List Mir:MTy -> Either String (Low * List Ffi:CTy)
+    = @ ? l, [], _ -> Either:Right (l * [])
+        ? l, List:Cons (c * cs), List:Cons (t * ts) ->
+            and_then (@ rc ->
+                and_then (@ rr ->
+                    Either:Right (fst rr * List:Cons (rst rc * rst rr)) ;
+                ) (resolve_params (fst rc) cs ts) ;
+            ) (resolve_tags l c t)
+        ? l, _, _ -> Either:Left "a callback does not match its type" ;
+;
+
+export is_some_mty
+let is_some_mty : Maybe Mir:MTy -> Bool
+    = @ ? Maybe:Val _ -> Bool:True
+        ? Maybe:Nil -> Bool:False ;
+;
+
+export is_none_mty
+let is_none_mty : Maybe Mir:MTy -> Bool
+    = @ ? Maybe:Val _ -> Bool:False
+        ? Maybe:Nil -> Bool:True ;
+;
+
+export callback_entry
+let callback_entry
+    : Low -> Int -> Ffi:CTy -> Mir:MTy -> Either String (Low * Ffi:CTy)
+    = @ l, i, c, clo ->
+        ((let ml20 = @ ? Ffi:CTy:CCallback (Ffi:CTy:Sig (ps * sigret)) ->
+                ((let ml21 = @ ? Maybe:Nil -> Either:Left "a callback does not match its type"
+                    ? Maybe:Val w ->
+                        let ptys = fst w in
+                        let rty0 = rst w in
+                        and_then (@ rc ->
+                            let l1 = fst rc in
+                            let params_cty = rst rc in
+                            and_then (@ rr ->
+                                let l2 = fst rr in
+                                let sigret2 = rst rr in
+                                and_then (@ l3 ->
+                                    Either:Right (l3 * Ffi:CTy:CCallback (Ffi:CTy:Sig (params_cty * sigret2))) ;
+                                ) (build_callback l2 i clo ps ptys rty0 params_cty sigret2) ;
+                            ) (resolve_tags l1 sigret rty0) ;
+                         ) (resolve_params l ps ptys) ; in ml21)
+                    (callback_chain clo ps))
+            ? _ -> Either:Left "a callback does not match its type" ; in ml20) c) ;
+;
+
+# synth one runtime foreign operation
+export synth
+let synth
+    : Low -> String -> List Ffi:CTy -> Ffi:CTy -> (Low * Lang:Intrinsic)
+    = @ l, symbol, params, ret ->
+        let d = Ffi:Foreign:Foreign (concat "iota:" symbol * "iota" * symbol * params * ret * Bool:False) in
+        let r = add_foreign_slot l d in
+        (fst r * Lang:Intrinsic:Foreign (rst r)) ;
+;
+
+# variadic frame push
+export va_arms
+let va_arms
+    : Low -> Int -> String -> Mir:MTy -> Mir:DataDef -> Mir:CtorDef -> Mir:CtorDef
+      -> Mir:MTy -> Mir:MTy -> Int -> Mir:DataDef -> List Ffi:CTy
+      -> List Mir:MTerm -> Either String (Low * List Mir:MTerm)
+    = @ ? l, i, name, list, dd, cons, nilc, cell, elem, eid, elem_dd, [], acc ->
+            Either:Right (l * reverse acc)
+        ? l, i, name, list, dd, cons, nilc, cell, elem, eid, elem_dd,
+          List:Cons (Ffi:CTy:VaAlt (altname * altty) * rest), acc ->
+            let altc = ctor_find (@ c -> eq (Mir:ctor_name c) altname ;) (Mir:data_ctors elem_dd) in
+            ((let ml34 = @ ? Maybe:Nil -> Either:Left "a variadic list does not match its type"
+                ? Maybe:Val altcdef ->
+                    ((let ml35 = @ ? Maybe:Val payload ->
+                        let pre0 = [("y" * payload *
+                            Mir:MTerm:VUnwrap (Mir:MAtom:AVar "h" * altname))] in
+                        and_then (@ rc ->
+                            let l0 = fst rc in
+                            let leaf = rst rc in
+                            and_then (@ rf ->
+                                let l1 = fst rf in
+                                let pre1 = fst (rst rf) in
+                                let args = rst (rst rf) in
+                                let lr = synth l1 "va_push" [int_cty, leaf] int_cty in
+                                let l2 = fst lr in
+                                let k = intrinsic_index (rst lr) in
+                                let tail = Mir:MTerm:ELet ("nf" * Mir:MTy:MInt *
+                                    Mir:MTerm:VPrim (Lang:Intrinsic:Foreign k * args) *
+                                    Mir:MTerm:ELet ("r" * Mir:MTy:MInt *
+                                        Mir:MTerm:VCall (name * [Mir:MAtom:AVar "t", Mir:MAtom:AVar "nf"]) *
+                                        Mir:MTerm:ERet (Mir:MAtom:AVar "r"))) in
+                                let arm = Mir:MTerm:MArm (Mir:MPat:PCtor altname * wrap_pre pre1 tail) in
+                                va_arms l2 i name list dd cons nilc cell elem eid elem_dd rest (List:Cons (arm * acc)) ;
+                            ) (flatten l0 leaf (Mir:MAtom:AVar "y") payload pre0 [Mir:MAtom:AVar "f"]) ;
+                        ) (resolve_tags l altty payload)
+                    ? Maybe:Nil -> Either:Left "a variadic list does not match its type" ; in ml35)
+                    (Mir:ctor_payload altcdef)) ; in ml34) altc)
+        ? l, i, name, list, dd, cons, nilc, cell, elem, eid, elem_dd,
+          List:Cons (_ * _), _ ->
+            Either:Left "a variadic alternative is malformed" ;
+;
+
+export va_walker_arms
+let va_walker_arms
+    : Low -> Int -> String -> List Ffi:CTy -> Mir:MTy -> Mir:DataDef
+      -> Mir:CtorDef -> Mir:CtorDef -> Mir:MTy -> Mir:MTy -> Int
+      -> Either String (Low * String)
+    = @ l, i, name, alts, list, dd, cons, nilc, cell, elem, eid ->
+        let elem_dd = head_default (list_drop eid (l_datas l)) dummy_dd in
+        let arm_go = @ alts2, acc ->
+            va_arms l i name list dd cons nilc cell elem eid elem_dd alts2 acc ; in
+        and_then (@ ra ->
+            let l1 = fst ra in
+            let arms = rst ra in
+            let by_ctor = Mir:MTerm:ECase (Mir:MAtom:AVar "h" * arms) in
+            let on_cons = Mir:MTerm:ELet ("p" * cell *
+                Mir:MTerm:VUnwrap (Mir:MAtom:AVar "l" * Mir:ctor_name cons) *
+                Mir:MTerm:ELet ("h" * elem *
+                    Mir:MTerm:VProj (Mir:MAtom:AVar "p" * Ir:Side:Fst) *
+                    Mir:MTerm:ELet ("t" * list *
+                        Mir:MTerm:VProj (Mir:MAtom:AVar "p" * Ir:Side:Rst) *
+                        by_ctor))) in
+            let body = Mir:MTerm:ECase (Mir:MAtom:AVar "l" * [
+                Mir:MTerm:MArm (Mir:MPat:PCtor (Mir:ctor_name nilc) * Mir:MTerm:ERet (Mir:MAtom:AVar "f")),
+                Mir:MTerm:MArm (Mir:MPat:PCtor (Mir:ctor_name cons) * on_cons)
+            ]) in
+            let fn = Mir:MFunc:MFunc (name *
+                [("l" * list), ("f" * Mir:MTy:MInt)] * [Bool:False, Bool:False] *
+                Mir:MTy:MInt * Bool:False * body * Maybe:Nil) in
+            Either:Right (add_out l1 fn * name) ;
+        ) (arm_go alts []) ;
+;
+
+export va_walker_build
+let va_walker_build
+    : Low -> Int -> String -> List Ffi:CTy -> Mir:MTy -> Mir:DataDef
+      -> Mir:CtorDef -> Maybe Mir:CtorDef
+      -> Either String (Low * String)
+    = @ l, i, name, alts, list, dd, cons, nilopt ->
+        ((let ml30 = @ ? Maybe:Nil -> Either:Left "a variadic list does not match its type"
+            ? Maybe:Val nilc ->
+                ((let ml31 = @ ? Maybe:Val cell ->
+                    ((let ml32 = @ ? Mir:MTy:MProd (elem * _) ->
+                        ((let ml33 = @ ? Mir:MTy:MData eid ->
+                            va_walker_arms l i name alts list dd cons nilc cell elem eid
+                            ? _ -> Either:Left "a variadic list does not match its type" ; in ml33) elem)
+                        ? _ -> Either:Left "a variadic list does not match its type" ; in ml32) cell)
+                    ? Maybe:Nil -> Either:Left "a variadic list does not match its type" ; in ml31) (Mir:ctor_payload cons)) ;
+ in ml30) nilopt) ;
+;
+
+export va_walker
+let va_walker
+    : Low -> Int -> List Ffi:CTy -> Mir:MTy -> Either String (Low * String)
+    = @ l, i, alts, list ->
+        let name = concat "iota.va." (show i) in
+        ((let ml28 = @ ? Mir:MTy:MData lid ->
+                let dd = head_default (list_drop lid (l_datas l)) dummy_dd in
+                let cons = ctor_find (@ c -> is_some_mty (Mir:ctor_payload c) ;) (Mir:data_ctors dd) in
+                let nilc = ctor_find (@ c -> is_none_mty (Mir:ctor_payload c) ;) (Mir:data_ctors dd) in
+                ((let ml29 = @ ? Maybe:Val consd -> va_walker_build l i name alts list dd consd nilc
+                    ? Maybe:Nil -> Either:Left "a variadic list does not match its type" ; in ml29) cons)
+            ? _ -> Either:Left "a variadic list does not match its type" ; in ml28) list) ;
+;
+
+# Lower one foreign extern call's parameters.
+export ensure_va_begin
+let ensure_va_begin : Low -> (Low * Int)
+    = @ l ->
+        let m = @ ? Maybe:Val b -> (l * b)
+                  ? Maybe:Nil ->
+                      let r : Low * Lang:Intrinsic = synth l "va_begin" [] int_cty in
+                      let b : Int = intrinsic_index (rst r) in
+                      (with_l_va_begin (Maybe:Val b) (fst r) * b) ; in
+        m (l_va_begin l) ;
+;
+
+export variadic_frame
+let variadic_frame
+    : Low -> Int -> List Ffi:CTy -> Mir:MTy -> Mir:MAtom
+      -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (Low * Mir:MAtom * List (String * Mir:MTy * Mir:MTerm))
+    = @ l, i, alts, list, arg, pre ->
+        and_then (@ rw ->
+            let l1 = fst rw in
+            let walker = rst rw in
+            let begin : Low * Int = ensure_va_begin l1 in
+            let l2 = fst begin in
+            let b = rst begin in
+            let bn = concat "va" (show (len pre)) in
+            let pre1 = append pre [(bn * Mir:MTy:MInt *
+                Mir:MTerm:VPrim (Lang:Intrinsic:Foreign b * []))] in
+            let fn = concat "va" (show (len pre1)) in
+            let pre2 = append pre1 [(fn * Mir:MTy:MInt *
+                Mir:MTerm:VCall (walker * [arg, Mir:MAtom:AVar bn]))] in
+            Either:Right (l2 * Mir:MAtom:AVar fn * pre2) ;
+        ) (va_walker l i alts list) ;
+;
+
+export ctor_find
+let ctor_find : (Mir:CtorDef -> Bool) -> List Mir:CtorDef -> Maybe Mir:CtorDef
+    = @ ? _, [] -> Maybe:Nil
+        ? f, List:Cons (c * rest) -> cond (f c) (Maybe:Val c) (ctor_find f rest) ;
+;
+
+export lower_foreign_params
+let lower_foreign_params
+    : Low -> Int -> List Ffi:CTy -> List (String * Mir:MTy) -> Int
+      -> List (String * Mir:MTy * Mir:MTerm) -> List Mir:MAtom
+      -> List Ffi:CTy
+      -> Either String (Low * List Ffi:CTy * List (String * Mir:MTy * Mir:MTerm) * List Mir:MAtom)
+    = @ ? l, _, [], _, _, pre, args, done -> Either:Right (l * reverse done * pre * args)
+        ? l, _, _, [], _, pre, args, done -> Either:Right (l * reverse done * pre * args)
+        ? l, i, List:Cons (c * rest), List:Cons ((_ * pt) * pts), k, pre, args, done ->
+            ((let ml38 = @ ? Ffi:CTy:CCallback _ ->
+                    and_then (@ rc ->
+                        let l1 = fst rc in
+                        let c1 = rst rc in
+                        lower_foreign_params l1 i rest pts (add k 1) pre
+                            (append args [arg_atom k]) (List:Cons (c1 * done)) ;
+                    ) (callback_entry l i c pt)
+                ? Ffi:CTy:CVa alts ->
+                    and_then (@ rv ->
+                        let l1 = fst rv in
+                        let frame = fst (rst rv) in
+                        let pre1 = rst (rst rv) in
+                        lower_foreign_params l1 i rest pts (add k 1) pre1
+                            (append args [frame]) (List:Cons (c * done)) ;
+                    ) (variadic_frame l i alts pt (arg_atom k) pre)
+                ? _ ->
+                    and_then (@ rc ->
+                        let l0 = fst rc in
+                        let c1 = rst rc in
+                        and_then (@ rf ->
+                            let l1 = fst rf in
+                            let pre1 = fst (rst rf) in
+                            let args1 = rst (rst rf) in
+                            lower_foreign_params l1 i rest pts (add k 1) pre1 args1
+                                (List:Cons (c1 * done)) ;
+                        ) (flatten l0 c1 (arg_atom k) pt pre args) ;
+                    ) (resolve_tags l c pt) ; in ml38) c) ;
+;
+
+export decl_of
+let decl_of : Low -> Int -> Maybe Ffi:Foreign
+    = @ l, i -> list_at (l_decls l) i;
+;
+
+export extern_bind
+let extern_bind
+    : Low -> Ir:Extern -> Mir:MTy -> Lang:Intrinsic -> List (String * Mir:MTy)
+      -> Either String Low
+    = @ l, x, ret, op, params ->
+        let fty = rst (head_default params ("a0" * Mir:MTy:MUnit)) in
+        let mty = rst (head_default (list_tail params) ("a1" * Mir:MTy:MUnit)) in
+        ((let ml41 = @ ? Mir:MTy:MFn (a * g), Mir:MTy:MFn (_ * b) ->
+                let aty = ((let ml42 = @ ? Mir:MTy:MFn (x * _) -> x ? _ -> Mir:MTy:MUnit ; in ml42) fty) in
+                let gty = ((let ml43 = @ ? Mir:MTy:MFn (_ * x) -> x ? _ -> Mir:MTy:MUnit ; in ml43) fty) in
+                let bty = ((let ml44 = @ ? Mir:MTy:MFn (_ * x) -> x ? _ -> Mir:MTy:MUnit ; in ml44) ret) in
+                let inner = Mir:MTerm:ELet ("x" * aty *
+                    Mir:MTerm:VApply (arg_atom 1 * Mir:MAtom:AUnit) *
+                    Mir:MTerm:ECase (Mir:MAtom:AVar "x" * [
+                        Mir:MTerm:MArm (Mir:MPat:PWild *
+                            Mir:MTerm:ELet ("g" * gty *
+                                Mir:MTerm:VApply (arg_atom 0 * Mir:MAtom:AVar "x") *
+                                ret_let "r" bty (Mir:MTerm:VApply (Mir:MAtom:AVar "g" * Mir:MAtom:AUnit))))
+                    ])) in
+                extern_mkfn l x params ret (make_action ret params inner)
+            ? _, _ -> Either:Left "malformed instance of IO bind" ; in ml41) fty ret) ;
+;
+
+export extern_foreign_call
+let extern_foreign_call
+    : Low -> Ir:Extern -> Lang:Intrinsic -> List (String * Mir:MTy) -> Mir:MTy -> Int -> Ffi:Foreign
+      -> Either String Low
+    = @ l, x, op, params, ret, i, decl ->
+        let res = attributes_ret ret in
+        and_then (@ rp ->
+            let l1 = fst rp in
+            let dparams = fst (rst rp) in
+            let pre = fst (rst (rst rp)) in
+            let args = rst (rst (rst rp)) in
+            and_then (@ rret ->
+                let l2 = fst rret in
+                let dret = rst rret in
+                let decl2 = with_decl_ret dret (with_decl_params dparams decl) in
+                let l3 = with_l_foreign (set_foreign_at (l_foreign l2) i (Maybe:Val decl2)) l2 in
+                let call = ret_let "r" res (Mir:MTerm:VPrim (op * args)) in
+                let body = make_action ret params (wrap_pre pre call) in
+                let fn = Mir:MFunc:MFunc (Ir:extern_name x * params *
+                    bool_list (len params) Bool:False * ret * eq (len params) 0 * body *
+                    Maybe:Val (Ir:extern_span x)) in
+                Either:Right (add_out l3 fn) ;
+            ) (resolve_tags l1 (decl_ret decl) res) ;
+        ) (lower_foreign_params l i (decl_params decl) params 0 [] [] []) ;
+;
+
+export extern_foreign
+let extern_foreign
+    : Low -> Ir:Extern -> Lang:Intrinsic -> List (String * Mir:MTy) -> Mir:MTy -> Int -> Either String Low
+    = @ l, x, op, params, ret, i ->
+        ((let ml45 = @ ? Maybe:Nil -> Either:Left "foreign declaration does not exist"
+            ? Maybe:Val decl ->
+                cond (decl_global decl)
+                    (let l1 = with_l_foreign (set_foreign_at (l_foreign l) i (Maybe:Val decl)) l in
+                     let body = ret_let "r" ret (Mir:MTerm:VPrim (op * [])) in
+                     let fn = Mir:MFunc:MFunc (Ir:extern_name x * params *
+                         bool_list (len params) Bool:False * ret * eq (len params) 0 * body *
+                         Maybe:Val (Ir:extern_span x)) in
+                     Either:Right (add_out l1 fn))
+                    (extern_foreign_call l x op params ret i decl) ; in ml45)
+            (decl_of l i)) ;
+;
+
+export decl_global
+let decl_global : Ffi:Foreign -> Bool
+    = @ ? Ffi:Foreign:Foreign (_ * _ * _ * _ * _ * g) -> g ;
+;
+
+export decl_params
+let decl_params : Ffi:Foreign -> List Ffi:CTy
+    = @ ? Ffi:Foreign:Foreign (_ * _ * _ * p * _ * _) -> p ;
+;
+export decl_ret
+let decl_ret : Ffi:Foreign -> Ffi:CTy
+    = @ ? Ffi:Foreign:Foreign (_ * _ * _ * _ * r * _) -> r ;
+;
+export with_decl_params
+let with_decl_params : List Ffi:CTy -> Ffi:Foreign -> Ffi:Foreign
+    = @ ? ps, Ffi:Foreign:Foreign (n * l * s * _ * r * g) ->
+        Ffi:Foreign:Foreign (n * l * s * ps * r * g) ;
+;
+export with_decl_ret
+let with_decl_ret : Ffi:CTy -> Ffi:Foreign -> Ffi:Foreign
+    = @ ? rt, Ffi:Foreign:Foreign (n * l * s * p * _ * g) ->
+        Ffi:Foreign:Foreign (n * l * s * p * rt * g) ;
+;
+
+# ---- function lowering / expression lowering ----
+
+export canon_tys
+let canon_tys : Low -> List Types:Ty -> List Mir:MTy -> Either String (Low * List Mir:MTy)
+    = @ ? l, [], acc -> Either:Right (l * reverse acc)
+        ? l, List:Cons (t * rest), acc ->
+            and_then (@ r ->
+                canon_tys (fst r) rest (List:Cons (rst r * acc)) ;
+            ) (canon l t) ;
+;
+
+export extern_mkfn
+let extern_mkfn
+    : Low -> Ir:Extern -> List (String * Mir:MTy) -> Mir:MTy -> Mir:MTerm
+      -> Either String Low
+    = @ l, x, params, ret, body ->
+        let fn = Mir:MFunc:MFunc (Ir:extern_name x * params *
+            bool_list (len params) Bool:False * ret * eq (len params) 0 *
+            body * Maybe:Val (Ir:extern_span x)) in
+        Either:Right (add_out l fn) ;
+;
+
+export mkfn_for
+let mkfn_for
+    : Ir:Extern -> List (String * Mir:MTy) -> Mir:MTy -> Low -> Mir:MTerm -> Either String Low
+    = @ x, params, ret, l, body -> extern_mkfn l x params ret body ;
+;
+
+export libm_present
+let libm_present : Lang:Intrinsic -> Bool
+    = @ op ->
+        let m : Maybe (String * Int) = Lang:libm op in
+        let f : Maybe (String * Int) -> Bool = @ ? Maybe:Val _ -> Bool:True
+                                               ? Maybe:Nil -> Bool:False ; in
+        f m ;
+;
+
+export extern_prim_body
+let extern_prim_body
+    : Low -> Ir:Extern -> Lang:Intrinsic -> List (String * Mir:MTy) -> Mir:MTy -> String
+      -> Maybe Mir:MTerm
+    = @ l, x, op, params, ret, k ->
+        let b : String -> Maybe Mir:MTerm =
+            @ ? "putstr" -> Maybe:Val (make_action ret [(head_default params ("a0" * Mir:MTy:MUnit))]
+                    (ret_let "r" Mir:MTy:MUnit (Mir:MTerm:VPrim (op * [arg_atom 0]))))
+                ? "putstrln" -> Maybe:Val (make_action ret [(head_default params ("a0" * Mir:MTy:MUnit))]
+                    (ret_let "r" Mir:MTy:MUnit (Mir:MTerm:VPrim (op * [arg_atom 0]))))
+                ? "getln" -> Maybe:Val (make_action ret []
+                    (ret_let "r" (attributes_ret ret) (Mir:MTerm:VPrim (op * []))))
+                ? "io_return" -> Maybe:Val (make_action ret [(head_default params ("a0" * Mir:MTy:MUnit))]
+                    (Mir:MTerm:ERet (arg_atom 0)))
+                ? "sum_left" -> Maybe:Val (ret_let "r" ret
+                    (Mir:MTerm:VCtor (Lang:item Lang:LangItem:SumLeft (l_lang l) * Maybe:Val (arg_atom 0))))
+                ? "sum_right" -> Maybe:Val (ret_let "r" ret
+                    (Mir:MTerm:VCtor (Lang:item Lang:LangItem:SumRight (l_lang l) * Maybe:Val (arg_atom 0))))
+                ? _ -> Maybe:Nil ; in
+        b k ;
+;
+
+export mkfn_pair
+let mkfn_pair : (Low * Ir:Extern * List (String * Mir:MTy) * Mir:MTy) -> Mir:MTerm
+      -> Either String Low
+    = @ ctx, body ->
+        let l = fst ctx in
+        let x = fst (rst ctx) in
+        let params = fst (rst (rst ctx)) in
+        let ret = rst (rst (rst ctx)) in
+        extern_mkfn l x params ret body ;
+;
+

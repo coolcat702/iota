@@ -1,0 +1,687 @@
+module Lower |=
+
+import ./lower_base.iota
+import ../ffi.iota
+import ../ir.iota
+import ../lang.iota
+import ../parser/ast.iota
+import ../parser/lexer.iota
+import ../types.iota
+import ./mir.iota
+import std/hashmap.iota
+import std/hashset.iota
+import std/sort.iota
+import std/str.iota
+
+let extern_prim_none
+    : LowerBase:Low -> Ir:Extern -> Lang:Intrinsic -> List (String * Mir:MTy) -> Mir:MTy -> String
+      -> Either String LowerBase:Low
+    = @ l, x, op, params, ret, k ->
+        cond (or (LowerBase:is_pure_key k) (LowerBase:libm_present op))
+            (LowerBase:extern_mkfn l x params ret (LowerBase:ret_let "r" ret (Mir:MTerm:VPrim (op * LowerBase:atoms_0_to (len params)))))
+            (LowerBase:extern_mkfn l x params ret (LowerBase:make_action ret params
+                (LowerBase:ret_let "r" (LowerBase:attributes_ret ret) (Mir:MTerm:VPrim (op * LowerBase:atoms_0_to (len params)))))) ;
+;
+
+let extern_prim
+    : LowerBase:Low -> Ir:Extern -> Lang:Intrinsic -> List (String * Mir:MTy) -> Mir:MTy -> String
+      -> Either String LowerBase:Low
+    = @ l, x, op, params, ret, k ->
+        cond (eq k "io_bind")
+            (LowerBase:extern_bind l x ret op params)
+            (LowerBase:maybe_map_or (extern_prim_none l x op params ret k)
+                (LowerBase:mkfn_pair (l * x * params * ret))
+                (LowerBase:extern_prim_body l x op params ret k)) ;
+;
+
+let extern_body
+    : LowerBase:Low -> Ir:Extern -> Lang:Intrinsic -> List (String * Mir:MTy) -> Mir:MTy -> Types:Ty
+      -> Either String LowerBase:Low
+    = @ l, x, op, params, ret, rty ->
+        ((let m : Lang:Intrinsic -> Either String LowerBase:Low =
+            @ ? Lang:Intrinsic:Foreign i -> LowerBase:extern_foreign l x op params ret i
+            ? Lang:Intrinsic:Prim k -> extern_prim l x op params ret k ; in m) op) ;
+;
+
+let extern_fn : LowerBase:Low -> Ir:Extern -> Either String LowerBase:Low
+    = @ l, x ->
+        ((let ml39 = @ ? Maybe:Nil -> Either:Left (concat "extern `" (concat (Ir:extern_name x)
+                "` has no implementation in the backend"))
+            ? Maybe:Val op ->
+                let peel = Ir:peel_fn (Ir:extern_ty x) (Ir:extern_arity x) in
+                let ptys = fst peel in
+                let rty = rst peel in
+                LowerBase:and_then (@ rps ->
+                    let l1 = fst rps in
+                    let ps = rst rps in
+                    let params = LowerBase:params_with_types 0 ps in
+                    LowerBase:and_then (@ rr ->
+                        let l2 = fst rr in
+                        let ret = rst rr in
+                        extern_body l2 x op params ret rty ;
+                    ) (LowerBase:canon l1 rty) ;
+                ) (LowerBase:canon_tys l ptys []) ; in ml39)
+            (Ir:extern_intrinsic x)) ;
+;
+
+let pap_for : LowerBase:Low -> String -> Types:Ty -> Either String (LowerBase:Low * LowerBase:Pap)
+    = @ l, name, ty ->
+        let ar = ((let ml46 = @ ? Maybe:Val f -> Maybe:Val (len (Ir:function_params f))
+                    ? Maybe:Nil ->
+                        ((let ml47 = @ ? Maybe:Val x -> Maybe:Val (Ir:extern_arity x)
+                            ? Maybe:Nil -> Maybe:Nil ; in ml47) (find_extern name (LowerBase:l_externs l))) ; in ml46)
+                (find_func name (LowerBase:l_funcs l))) in
+        ((let ml48 = @ ? Maybe:Nil -> Either:Left (concat "reference to unknown global `" (concat name "`"))
+            ? Maybe:Val n ->
+                let conc = Types:norm (LowerBase:l_ti l) ty in
+                let peeled = Ir:peel_fn conc n in
+                let ptys = fst peeled in
+                let ret = rst peeled in
+                cond (gre n (len ptys))
+                    (Either:Left (concat "`" (concat name
+                        (concat "` takes " (concat (show n) (concat " argument(s) but is used at type "
+                            (Ir:display_ty conc)))))))
+                    (Either:Right (l * LowerBase:Pap:PapMk (name * ptys * ret * []))) ; in ml48) ar) ;
+;
+
+let find_func : String -> List Ir:Function -> Maybe Ir:Function
+    = @ ? _, [] -> Maybe:Nil
+        ? n, List:Cons (f * rest) ->
+            cond (eq n (Ir:function_name f)) (Maybe:Val f) (find_func n rest) ;
+;
+let find_extern : String -> List Ir:Extern -> Maybe Ir:Extern
+    = @ ? _, [] -> Maybe:Nil
+        ? n, List:Cons (e * rest) ->
+            cond (eq n (Ir:extern_name e)) (Maybe:Val e) (find_extern n rest) ;
+;
+
+let materialize
+    : LowerBase:Low -> LowerBase:Frame -> LowerBase:Pap -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * List (String * Mir:MTy * Mir:MTerm) * Mir:MAtom)
+    = @ l, fr, p, pre ->
+        LowerBase:and_then (@ r ->
+            let ty = rst r in
+            let l1 = fst r in
+            let pushed = LowerBase:push_pre fr pre "pap" ty
+                (Mir:MTerm:VMakePap (LowerBase:pap_func p * LowerBase:pap_args p)) in
+            Either:Right (l1 * fst (fst pushed) * rst (fst pushed) * rst pushed) ;
+        ) (LowerBase:canon l (LowerBase:pap_remaining_fn_ty p)) ;
+;
+
+let global_atom
+    : LowerBase:Low -> LowerBase:Frame -> String -> Types:Ty -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * List (String * Mir:MTy * Mir:MTerm) * Mir:MAtom)
+    = @ l, fr, g, ty, pre ->
+        LowerBase:and_then (@ rp ->
+            let l1 = fst rp in
+            let p = rst rp in
+            cond (eq (len (LowerBase:pap_ptys p)) 0)
+                (LowerBase:and_then (@ rt ->
+                    let pushed = LowerBase:push_pre fr pre "g" (rst rt)
+                        (Mir:MTerm:VCall (LowerBase:pap_func p * [])) in
+                    Either:Right (fst rt * fst (fst pushed) * rst (fst pushed) * rst pushed) ;
+                ) (LowerBase:canon l1 (LowerBase:pap_ret p)))
+                (materialize l1 fr p pre) ;
+        ) (pap_for l g ty) ;
+;
+
+let atom
+    : LowerBase:Low -> LowerBase:Frame -> Ir:Atom -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * List (String * Mir:MTy * Mir:MTerm) * Mir:MAtom)
+    = @ l, fr, a, pre ->
+        ((let ml49 = @ ? Ir:Atom:ALit (Ast:Literal:LInt n) -> Either:Right (l * fr * pre * Mir:MAtom:AInt n)
+            ? Ir:Atom:ALit (Ast:Literal:LFloat x) ->
+                Either:Right (l * fr * pre * Mir:MAtom:AFloat (LowerBase:float_of_string x))
+            ? Ir:Atom:ALit (Ast:Literal:LChar c) -> Either:Right (l * fr * pre * Mir:MAtom:AChar c)
+            ? Ir:Atom:ALit _ -> Either:Left "unsupported literal atom"
+            ? Ir:Atom:AUnit -> Either:Right (l * fr * pre * Mir:MAtom:AUnit)
+            ? Ir:Atom:AGlobal (g * t) -> global_atom l fr g t pre
+            ? Ir:Atom:AVar n ->
+                ((let ml50 = @ ? Maybe:Val p -> materialize l fr p pre
+                    ? Maybe:Nil ->
+                        cond (HashMap:member n (LowerBase:fr_tys fr))
+                            (Either:Right (l * fr * pre * Mir:MAtom:AVar n))
+                            (Either:Left (concat "internal: variable `" (concat n "` has no known type"))) ; in ml50)
+                    (HashMap:get n (LowerBase:fr_pap fr))) ; in ml49) a) ;
+;
+
+let head
+    : LowerBase:Low -> LowerBase:Frame -> Ir:Atom -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * List (String * Mir:MTy * Mir:MTerm) * LowerBase:Head)
+    = @ l, fr, f, pre ->
+        ((let ml51 = @ ? Ir:Atom:AGlobal (g * t) ->
+                LowerBase:and_then (@ rp ->
+                    let l1 = fst rp in
+                    let p = rst rp in
+                    cond (eq (len (LowerBase:pap_ptys p)) 0)
+                        (LowerBase:and_then (@ rga ->
+                            let l2 = fst rga in
+                            let fr2 = fst (rst rga) in
+                            let pre2 = fst (rst (rst rga)) in
+                            let ma = rst (rst (rst rga)) in
+                            Either:Right (l2 * fr2 * pre2 * LowerBase:Head:HeadClosure ma) ;
+                        ) (global_atom l1 fr g t pre))
+                        (Either:Right (l1 * fr * pre * LowerBase:Head:HeadPap p)) ;
+                ) (pap_for l g t)
+            ? Ir:Atom:AVar n ->
+                ((let ml52 = @ ? Maybe:Val p -> Either:Right (l * fr * pre * LowerBase:Head:HeadPap p)
+                    ? Maybe:Nil ->
+                        LowerBase:and_then (@ ra ->
+                            let l1 = fst ra in
+                            let fr1 = fst (rst ra) in
+                            let pre1 = fst (rst (rst ra)) in
+                            let ma = rst (rst (rst ra)) in
+                            Either:Right (l1 * fr1 * pre1 * LowerBase:Head:HeadClosure ma) ;
+                        ) (atom l fr f pre) ; in ml52) (HashMap:get n (LowerBase:fr_pap fr)))
+            ? _ -> Either:Left "a literal was applied as a function" ; in ml51) f) ;
+;
+
+let known_key : Ir:Atom -> Maybe String
+    = @ ? Ir:Atom:AVar n -> Maybe:Val n
+        ? Ir:Atom:AGlobal (g * _) -> Maybe:Val (concat "@" g)
+        ? _ -> Maybe:Nil ;
+;
+
+let atom_val
+    : LowerBase:Low -> LowerBase:Frame -> Ir:Atom -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * LowerBase:VR * List (String * Mir:MTy * Mir:MTerm))
+    = @ l, fr, a, pre ->
+        LowerBase:and_then (@ ra ->
+            let l1 = fst ra in
+            let fr1 = fst (rst ra) in
+            let pre1 = fst (rst (rst ra)) in
+            let ma = rst (rst (rst ra)) in
+            Either:Right (l1 * fr1 * LowerBase:VR:VRValue (Mir:MTerm:VAtom ma) * pre1) ;
+        ) (atom l fr a pre) ;
+;
+
+let free_one
+    : LowerBase:Frame -> String -> List (String * Mir:MTy) -> Maybe Mir:MTy
+      -> Either String (List (String * Mir:MTy))
+    = @ ? fr, n, acc, Maybe:Val t -> Either:Right (List:Cons ((n * t) * acc))
+        ? fr, n, acc, Maybe:Nil ->
+            Either:Left (concat "internal: captured variable `" (concat n "` has no type")) ;
+;
+
+let free_types
+    : LowerBase:Frame -> List String -> List (String * Mir:MTy)
+      -> Either String (List (String * Mir:MTy))
+    = @ ? fr, [], acc -> Either:Right (reverse acc)
+        ? fr, List:Cons (n * rest), acc ->
+            LowerBase:and_then (@ acc2 -> free_types fr rest acc2 ;)
+                (free_one fr n acc (HashMap:get n (LowerBase:fr_tys fr))) ;
+;
+
+let hs_to_list : HashSet String -> List String
+    = @ s -> Sort:sort (HashSet:to_list s) ;
+;
+
+let is_fn_mty : Mir:MTy -> Bool
+    = @ ? Mir:MTy:MFn _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let value_atom
+    : LowerBase:Low -> LowerBase:Frame -> Ir:Atom -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * LowerBase:VR * List (String * Mir:MTy * Mir:MTerm))
+    = @ l, fr, a, pre ->
+        ((let m = @ ? Ir:Atom:AVar n ->
+                ((let m2 = @ ? Maybe:Val p ->
+                        Either:Right (l * fr * LowerBase:VR:VRPap p * pre)
+                    ? Maybe:Nil -> atom_val l fr a pre ; in m2)
+                    (HashMap:get n (LowerBase:fr_pap fr)))
+            ? Ir:Atom:AGlobal (g * t) ->
+                LowerBase:and_then (@ rp ->
+                    let l1 = fst rp in
+                    let p = rst rp in
+                    cond (eq (len (LowerBase:pap_ptys p)) 0)
+                        (atom_val l1 fr a pre)
+                        (Either:Right (l1 * fr * LowerBase:VR:VRPap p * pre)) ;
+                ) (pap_for l g t)
+            ? _ -> atom_val l fr a pre ; in m) a) ;
+;
+
+let ctor_val
+    : LowerBase:Low -> LowerBase:Frame -> String -> Maybe Ir:Atom -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * LowerBase:VR * List (String * Mir:MTy * Mir:MTerm))
+    = @ l, fr, tag, payload, pre ->
+        ((let m : Maybe Ir:Atom -> Either String (LowerBase:Low * LowerBase:Frame * LowerBase:VR * List (String * Mir:MTy * Mir:MTerm)) =
+            @ ? Maybe:Val a ->
+                cond (eq tag "SNat:SS")
+                    (LowerBase:and_then (@ ra ->
+                        let l1 = fst ra in
+                        let fr1 = fst (rst ra) in
+                        let pre1 = fst (rst (rst ra)) in
+                        let ma = rst (rst (rst ra)) in
+                        Either:Right (l1 * fr1 *
+                            LowerBase:VR:VRValue (Mir:MTerm:VPrim (Lang:Intrinsic:Prim "iadd" * [ma, Mir:MAtom:AInt 1])) * pre1) ;
+                    ) (atom l fr a pre))
+                    (LowerBase:and_then (@ ra ->
+                        let l1 = fst ra in
+                        let fr1 = fst (rst ra) in
+                        let pre1 = fst (rst (rst ra)) in
+                        let ma = rst (rst (rst ra)) in
+                        Either:Right (l1 * fr1 *
+                            LowerBase:VR:VRValue (Mir:MTerm:VCtor (Lang:bare tag * Maybe:Val ma)) * pre1) ;
+                    ) (atom l fr a pre))
+            ? Maybe:Nil ->
+                cond (eq tag "SNat:SZ")
+                    (Either:Right (l * fr * LowerBase:VR:VRValue (Mir:MTerm:VAtom (Mir:MAtom:AInt 0)) * pre))
+                    (Either:Right (l * fr * LowerBase:VR:VRValue (Mir:MTerm:VCtor (Lang:bare tag * Maybe:Nil)) * pre)) ;
+          in m) payload) ;
+;
+
+let known_ctor : LowerBase:Frame -> Ir:Atom -> Maybe String
+    = @ fr, a ->
+        ((let m = @ ? Maybe:Val key -> HashMap:get key (LowerBase:fr_known fr)
+                  ? Maybe:Nil -> Maybe:Nil ; in m) (known_key a)) ;
+;
+
+let unwrap_val
+    : LowerBase:Low -> LowerBase:Frame -> Ir:Atom -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * LowerBase:VR * List (String * Mir:MTy * Mir:MTerm))
+    = @ l, fr, a, pre ->
+        LowerBase:and_then (@ ra ->
+            let l1 = fst ra in
+            let fr1 = fst (rst ra) in
+            let pre1 = fst (rst (rst ra)) in
+            let ma = rst (rst (rst ra)) in
+            ((let m = @ ? Maybe:Val ctor ->
+                    cond (eq ctor "SNat:SS")
+                        (Either:Right (l1 * fr1 *
+                            LowerBase:VR:VRValue (Mir:MTerm:VPrim (Lang:Intrinsic:Prim "isub" * [ma, Mir:MAtom:AInt 1])) * pre1))
+                        (Either:Right (l1 * fr1 * LowerBase:VR:VRValue (Mir:MTerm:VUnwrap (ma * ctor)) * pre1))
+                ? Maybe:Nil ->
+                    Either:Left "internal: `unwrap` of a value whose constructor is not known" ; in m)
+                (known_ctor fr1 a)) ;
+        ) (atom l fr a pre) ;
+;
+
+let apply_head
+    : LowerBase:Low -> LowerBase:Frame -> LowerBase:Head -> Mir:MAtom -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * LowerBase:VR * List (String * Mir:MTy * Mir:MTerm))
+    = @ ? l, fr, LowerBase:Head:HeadPap p, ma, pre ->
+            let p2 = LowerBase:with_pap_args (append (LowerBase:pap_args p) [ma]) p in
+            cond (eq (len (LowerBase:pap_args p2)) (len (LowerBase:pap_ptys p2)))
+                (Either:Right (l * fr * LowerBase:VR:VRValue (Mir:MTerm:VCall (LowerBase:pap_func p2 * LowerBase:pap_args p2)) * pre))
+                (Either:Right (l * fr * LowerBase:VR:VRPap p2 * pre))
+        ? l, fr, LowerBase:Head:HeadClosure mf, ma, pre ->
+            Either:Right (l * fr * LowerBase:VR:VRValue (Mir:MTerm:VApply (mf * ma)) * pre) ;
+;
+
+let value
+    : (LowerBase:Low -> LowerBase:Frame -> Ir:Itm -> Either String (LowerBase:Low * LowerBase:Frame * Mir:MTerm))
+      -> LowerBase:Low -> LowerBase:Frame -> Mir:MTy -> Ir:Itm -> List (String * Mir:MTy * Mir:MTerm)
+      -> Either String (LowerBase:Low * LowerBase:Frame * LowerBase:VR * List (String * Mir:MTy * Mir:MTerm))
+    = @ ? rec, l, fr, mt, Ir:Itm:VAtom a, pre -> value_atom l fr a pre
+        ? rec, l, fr, mt, Ir:Itm:VLam (p * pty * body), pre ->
+            cond (is_fn_mty mt)
+                (LowerBase:and_then (@ rpt ->
+                    let l1 = fst rpt in
+                    let pt = rst rpt in
+                    let fr1 = LowerBase:fr_set_ty fr p pt in
+                    LowerBase:and_then (@ rb ->
+                        let l2 = fst rb in
+                        let fr2 = fst (rst rb) in
+                        let b = rst (rst rb) in
+                        let names = HashSet:remove p (Mir:fv_expr b) in
+                        LowerBase:and_then (@ rtypes ->
+                            Either:Right (l2 * fr2 *
+                                LowerBase:VR:VRValue (Mir:MTerm:VLambda ((p * pt) * b * rtypes)) * pre) ;
+                        ) (free_types fr2 (hs_to_list names) []) ;
+                    ) (rec l1 fr1 body) ;
+                ) (LowerBase:canon l pty))
+                (Either:Left "a lambda has a non-function type")
+        ? rec, l, fr, mt, Ir:Itm:VApp (f * a), pre ->
+            LowerBase:and_then (@ rh ->
+                let l1 = fst rh in
+                let fr1 = fst (rst rh) in
+                let pre1 = fst (rst (rst rh)) in
+                let hd = rst (rst (rst rh)) in
+                LowerBase:and_then (@ ra ->
+                    let l2 = fst ra in
+                    let fr2 = fst (rst ra) in
+                    let pre2 = fst (rst (rst ra)) in
+                    let ma = rst (rst (rst ra)) in
+                    apply_head l2 fr2 hd ma pre2 ;
+                ) (atom l1 fr1 a pre1) ;
+            ) (head l fr f pre)
+        ? rec, l, fr, mt, Ir:Itm:VPair (a * b), pre ->
+            LowerBase:and_then (@ ra ->
+                let l1 = fst ra in
+                let fr1 = fst (rst ra) in
+                let pre1 = fst (rst (rst ra)) in
+                let ma = rst (rst (rst ra)) in
+                LowerBase:and_then (@ rb ->
+                    let l2 = fst rb in
+                    let fr2 = fst (rst rb) in
+                    let pre2 = fst (rst (rst rb)) in
+                    let mb = rst (rst (rst rb)) in
+                    Either:Right (l2 * fr2 *
+                        LowerBase:VR:VRValue (Mir:MTerm:VPair (ma * mb)) * pre2) ;
+                ) (atom l1 fr1 b pre1) ;
+            ) (atom l fr a pre)
+        ? rec, l, fr, mt, Ir:Itm:VProj (a * side), pre ->
+            LowerBase:and_then (@ ra ->
+                let l1 = fst ra in
+                let fr1 = fst (rst ra) in
+                let pre1 = fst (rst (rst ra)) in
+                let ma = rst (rst (rst ra)) in
+                Either:Right (l1 * fr1 *
+                    LowerBase:VR:VRValue (Mir:MTerm:VProj (ma * side)) * pre1) ;
+            ) (atom l fr a pre)
+        ? rec, l, fr, mt, Ir:Itm:VCtor (tag * payload), pre -> ctor_val l fr tag payload pre
+        ? rec, l, fr, mt, Ir:Itm:VUnwrap a, pre -> unwrap_val l fr a pre
+        ? rec, l, fr, mt, Ir:Itm:VStr s, pre ->
+            Either:Right (l * fr * LowerBase:VR:VRValue (Mir:MTerm:VStr s) * pre)
+        ? rec, l, fr, mt, Ir:Itm:VFail m, pre ->
+            Either:Right (l * fr * LowerBase:VR:VRValue (Mir:MTerm:VFail m) * pre)
+        ? rec, l, fr, mt, _, pre -> Either:Left "internal: expected a value" ;
+;
+
+let fr_known_set : LowerBase:Frame -> String -> String -> LowerBase:Frame
+    = @ ? LowerBase:Frame:FrameMk (t * p * k * n), v, c ->
+        LowerBase:Frame:FrameMk (t * p * HashMap:insert v c k * n) ;
+;
+
+let arm_frame : LowerBase:Frame -> Maybe String -> Maybe String -> LowerBase:Frame
+    = @ ? fr, Maybe:Val k, Maybe:Val c -> fr_known_set fr k c
+        ? fr, _, _ -> fr ;
+;
+
+let fr_known_copy : LowerBase:Frame -> LowerBase:Frame -> LowerBase:Frame
+    = @ ? LowerBase:Frame:FrameMk (_ * _ * k * _), LowerBase:Frame:FrameMk (t * p * _ * n) ->
+        LowerBase:Frame:FrameMk (t * p * k * n) ;
+;
+
+let case_pat_to : Ir:CasePat -> Either String (Mir:MPat * Maybe String)
+    = @ ? Ir:CasePat:Wild -> Either:Right (Mir:MPat:PWild * Maybe:Nil)
+        ? Ir:CasePat:PLit (Ast:Literal:LInt n) -> Either:Right (Mir:MPat:PInt n * Maybe:Nil)
+        ? Ir:CasePat:PLit (Ast:Literal:LChar c) -> Either:Right (Mir:MPat:PChar c * Maybe:Nil)
+        ? Ir:CasePat:PLit (Ast:Literal:LFloat x) -> Either:Right (Mir:MPat:PFloat (LowerBase:float_of_string x) * Maybe:Nil)
+        ? Ir:CasePat:PLit _ -> Either:Left "unsupported literal pattern"
+        ? Ir:CasePat:PCtor t ->
+            cond (eq t "SNat:SZ")
+                (Either:Right (Mir:MPat:PInt 0 * Maybe:Nil))
+                (cond (eq t "SNat:SS")
+                    (Either:Right (Mir:MPat:PWild * Maybe:Val t))
+                    (Either:Right (Mir:MPat:PCtor (Lang:bare t) * Maybe:Val (Lang:bare t)))) ;
+;
+
+let is_sz_arm : Ir:Itm -> Bool
+    = @ ? Ir:Itm:Arm (Ir:CasePat:PCtor t * _) -> eq t "SNat:SZ"
+        ? _ -> Bool:False ;
+;
+
+let partition_arms
+    : List Ir:Itm -> List Ir:Itm -> List Ir:Itm -> (List Ir:Itm * List Ir:Itm)
+    = @ ? [], sz, rest -> (reverse sz * reverse rest)
+        ? List:Cons (a * more), sz, rest ->
+            cond (is_sz_arm a)
+                (partition_arms more (List:Cons (a * sz)) rest)
+                (partition_arms more sz (List:Cons (a * rest))) ;
+;
+
+let order_arms : List Ir:Itm -> List Ir:Itm
+    = @ arms ->
+        let pr = partition_arms arms [] [] in
+        append (fst pr) (rst pr) ;
+;
+
+let lower_arms
+    : (LowerBase:Low -> LowerBase:Frame -> Ir:Itm -> Either String (LowerBase:Low * LowerBase:Frame * Mir:MTerm))
+      -> LowerBase:Low -> LowerBase:Frame -> List Ir:Itm -> Maybe String -> List Mir:MTerm
+      -> Either String (LowerBase:Low * LowerBase:Frame * List Mir:MTerm)
+    = @ ? rec, l, fr, [], _, acc -> Either:Right (l * fr * reverse acc)
+        ? rec, l, fr, List:Cons (arm * rest), key, acc ->
+            ((let m = @ ? Ir:Itm:Arm (pat * body) ->
+                    LowerBase:and_then (@ rpc ->
+                        let patm = fst rpc in
+                        let ctor = rst rpc in
+                        let fr1 = arm_frame fr key ctor in
+                        LowerBase:and_then (@ rb ->
+                            let l2 = fst rb in
+                            let fr2 = fst (rst rb) in
+                            let b = rst (rst rb) in
+                            lower_arms rec l2 (fr_known_copy fr fr2) rest key
+                                (List:Cons (Mir:MTerm:MArm (patm * b) * acc)) ;
+                        ) (rec l fr1 body) ;
+                    ) (case_pat_to pat)
+                ? _ -> Either:Left "internal: case arm is not an arm" ; in m) arm) ;
+;
+
+# ---- entry point and program ----
+
+let is_io_args : LowerBase:Low -> String -> List Types:Ty -> Maybe Types:Ty
+    = @ l, n, args ->
+        ((let m : List Types:Ty -> Maybe Types:Ty =
+            @ ? List:Cons (a * []) ->
+                  cond (eq n (Lang:item Lang:LangItem:IoType (LowerBase:l_lang l))) (Maybe:Val a) Maybe:Nil
+              ? _ -> Maybe:Nil ; in m) args) ;
+;
+
+let is_io : LowerBase:Low -> Types:Ty -> Maybe Types:Ty
+    = @ l, t0 ->
+        let sp = Types:spine (Types:norm (LowerBase:l_ti l) t0) in
+        ((let m : Types:Ty -> Maybe Types:Ty =
+            @ ? Types:Ty:TyNamed n -> is_io_args l n (rst sp)
+              ? _ -> Maybe:Nil ; in m) (fst sp)) ;
+;
+
+let let_finish
+    : (LowerBase:Low -> LowerBase:Frame -> Ir:Itm -> Either String (LowerBase:Low * LowerBase:Frame * Mir:MTerm))
+      -> LowerBase:Low -> LowerBase:Frame -> String -> Mir:MTy -> LowerBase:VR
+      -> List (String * Mir:MTy * Mir:MTerm) -> Ir:Itm
+      -> Either String (LowerBase:Low * LowerBase:Frame * Mir:MTerm)
+    = @ rec, l, fr, x, mt, vr, pre, rest ->
+        ((let m : LowerBase:VR -> Either String (LowerBase:Low * LowerBase:Frame * Mir:MTerm) =
+            @ ? LowerBase:VR:VRPap p ->
+                let fr3 = LowerBase:fr_set_pap fr x p in
+                LowerBase:and_then (@ rr ->
+                    Either:Right (fst rr * fst (rst rr) * LowerBase:wrap_pre pre (rst (rst rr))) ;
+                ) (rec l fr3 rest)
+            ? LowerBase:VR:VRValue mv ->
+                let fr3 = LowerBase:fr_set_ty fr x mt in
+                LowerBase:and_then (@ rr ->
+                    Either:Right (fst rr * fst (rst rr) *
+                        LowerBase:wrap_pre pre (Mir:MTerm:ELet (x * mt * mv * rst (rst rr)))) ;
+                ) (rec l fr3 rest) ; in m) vr) ;
+;
+
+let expr
+    : LowerBase:Low -> LowerBase:Frame -> Ir:Itm -> Either String (LowerBase:Low * LowerBase:Frame * Mir:MTerm)
+    = @ ? l, fr, Ir:Itm:ELet (x * ty * v * rest) ->
+            LowerBase:and_then (@ rmt ->
+                let l1 = fst rmt in
+                let mt = rst rmt in
+                LowerBase:and_then (@ rvr ->
+                    let l2 = fst rvr in
+                    let fr2 = fst (rst rvr) in
+                    let vr = fst (rst (rst rvr)) in
+                    let pre = rst (rst (rst rvr)) in
+                    let_finish (@ lx, fx, bx -> expr lx fx bx ;) l2 fr2 x mt vr pre rest ;
+                ) (value (@ l3, f3, b3 -> expr l3 f3 b3 ;) l1 fr mt v []) ;
+            ) (LowerBase:canon l ty)
+        ? l, fr, Ir:Itm:EHalt a ->
+            LowerBase:and_then (@ ra ->
+                let l1 = fst ra in
+                let fr1 = fst (rst ra) in
+                let pre1 = fst (rst (rst ra)) in
+                let ma = rst (rst (rst ra)) in
+                Either:Right (l1 * fr1 * LowerBase:wrap_pre pre1 (Mir:MTerm:ERet ma)) ;
+            ) (atom l fr a [])
+        ? l, fr, Ir:Itm:ECase (a * arms) ->
+            LowerBase:and_then (@ ra ->
+                let l1 = fst ra in
+                let fr1 = fst (rst ra) in
+                let pre1 = fst (rst (rst ra)) in
+                let scrut = rst (rst (rst ra)) in
+                let key = known_key a in
+                LowerBase:and_then (@ rarms ->
+                    Either:Right (fst rarms * fst (rst rarms) *
+                        LowerBase:wrap_pre pre1 (Mir:MTerm:ECase (scrut * rst (rst rarms)))) ;
+                ) (lower_arms (@ lx, fx, bx -> expr lx fx bx ;) l1 fr1 (order_arms arms) key []) ;
+            ) (atom l fr a [])
+        ? l, fr, _ -> Either:Left "internal: expected an expression" ;
+;
+
+let func_build
+    : LowerBase:Low -> List (String * Types:Ty) -> Int -> LowerBase:Frame -> List (String * Mir:MTy)
+      -> Either String (LowerBase:Frame * List (String * Mir:MTy))
+    = @ l, ps, i, fr, acc ->
+        cond (eq i (len ps))
+            (Either:Right (fr * reverse acc))
+            (let p = LowerBase:head_default (LowerBase:list_drop i ps) ("" * Types:Ty:TyUnit) in
+             LowerBase:and_then (@ r ->
+                 let fr1 = LowerBase:fr_set_ty fr (fst p) (rst r) in
+                 func_build l ps (add i 1) fr1 (List:Cons ((fst p * rst r) * acc)) ;
+             ) (LowerBase:canon l (rst p))) ;
+;
+
+let func
+    : LowerBase:Low -> Ir:Function -> Either String LowerBase:Low
+    = @ l, f ->
+        LowerBase:and_then (@ rp ->
+            let fr = fst rp in
+            let params = rst rp in
+            LowerBase:and_then (@ rr ->
+                let ret = rst rr in
+                LowerBase:and_then (@ rb ->
+                    let body = Mir:dce (rst (rst rb)) Bool:False in
+                    let fn = Mir:MFunc:MFunc (Ir:function_name f * params *
+                        LowerBase:bool_list (len params) Bool:False * ret * eq (len params) 0 *
+                        body * Maybe:Val (Ir:function_span f)) in
+                    Either:Right (LowerBase:add_out (fst rb) fn) ;
+                ) (expr (fst rr) fr (Ir:function_body f)) ;
+            ) (LowerBase:canon l (Ir:function_ret f)) ;
+        ) (func_build l (Ir:function_params f) 0 (LowerBase:Frame:FrameMk (HashMap:empty * HashMap:empty * HashMap:empty * 0)) []) ;
+;
+
+let find_func_any : List Ir:Function -> String -> Maybe Ir:Function
+    = @ fs, n -> find_func n fs;
+;
+
+let run_funcs : LowerBase:Low -> List Ir:Function -> LowerBase:Low
+    = @ ? l, [] -> l
+        ? l, List:Cons (f * rest) ->
+            ((let ml67 = @ ? Either:Right l1 -> run_funcs l1 rest
+                ? Either:Left e ->
+                    run_funcs (LowerBase:add_lower_error l (concat "in `" (concat (Ir:function_name f)
+                        (concat "`: " e)))) rest ; in ml67)
+                (func l f)) ;
+;
+
+let run_externs : LowerBase:Low -> List Ir:Extern -> LowerBase:Low
+    = @ ? l, [] -> l
+        ? l, List:Cons (x * rest) ->
+            ((let ml68 = @ ? Either:Right l1 -> run_externs l1 rest
+                ? Either:Left e -> run_externs (LowerBase:add_lower_error l e) rest ; in ml68)
+                (extern_fn l x)) ;
+;
+
+let io_kind : Maybe Types:Ty -> Mir:EntryKind
+    = @ ? Maybe:Val _ -> Mir:EntryKind:EKAction
+        ? Maybe:Nil -> Mir:EntryKind:EKValue ;
+;
+
+let of_either : [a : Type] -> Either String a -> Either (List String) a
+    = @ ? Either:Right x -> Either:Right x
+        ? Either:Left e -> Either:Left [e] ;
+;
+
+let and_then_l
+    : [a : Type] -> [b : Type] -> (a -> Either (List String) b) -> Either (List String) a
+      -> Either (List String) b
+    = @ ? f, Either:Right x -> f x
+        ? _, Either:Left e -> Either:Left e ;
+;
+
+let canon_or_unit : LowerBase:Low -> Types:Ty -> Either String (LowerBase:Low * Mir:MTy)
+    = @ l, t ->
+        ((let m : Either String (LowerBase:Low * Mir:MTy) -> Either String (LowerBase:Low * Mir:MTy) =
+            @ ? Either:Right x -> Either:Right x
+              ? Either:Left _ -> Either:Right (l * Mir:MTy:MUnit) ; in m)
+            (LowerBase:canon l t)) ;
+;
+
+let lower_go : LowerBase:Low -> Ir:IrProgram -> String -> Either (List String) Mir:MProgram
+    = @ l0, prog, entry ->
+        let l1 = run_funcs l0 (Ir:program_functions prog) in
+        let l2 = run_externs l1 (Ir:program_externs prog) in
+        ((let ml69 : Maybe Ir:Function -> Either (List String) Mir:MProgram =
+            @ ? Maybe:Nil -> Either:Left [concat "entry point `" (concat entry "` not found")]
+              ? Maybe:Val ef ->
+                let io = is_io l2 (Ir:function_ret ef) in
+                let kind = io_kind io in
+                let inner = ((let ml70 : Maybe Types:Ty -> Types:Ty =
+                                @ ? Maybe:Val a -> a
+                                  ? Maybe:Nil -> Ir:function_ret ef ; in ml70) io) in
+                and_then_l (@ rret ->
+                    let l3 = fst rret in
+                    let entry_ret = rst rret in
+                    and_then_l (@ rlist ->
+                        let l4 = fst rlist in
+                        let list_info = rst rlist in
+                        and_then_l (@ rbool ->
+                            let l5 = fst rbool in
+                            let bool_info = rst rbool in
+                            let errs = reverse (LowerBase:l_errors l5) in
+                            cond (is_empty errs)
+                                (Either:Right (Mir:MProgram:MProgram (
+                                    LowerBase:l_datas l5 * LowerBase:l_out l5 * entry * kind * entry_ret *
+                                    list_info * bool_info * LowerBase:l_foreign l5 * LowerBase:l_callbacks l5)))
+                                (Either:Left errs) ;
+                        ) (of_either (compute_bool l4)) ;
+                    ) (of_either (compute_list l3)) ;
+                ) (of_either (canon_or_unit l2 inner)) ;
+          in ml69) (find_func_any (Ir:program_functions prog) entry)) ;
+;
+
+let compute_list : LowerBase:Low -> Either String (LowerBase:Low * Maybe Mir:ListInfo)
+    = @ l ->
+        let list_ty = Lang:item Lang:LangItem:ListType (LowerBase:l_lang l) in
+        cond (HashMap:member list_ty (Types:ti_type_ctors (LowerBase:l_ti l)))
+            (LowerBase:and_then (@ r ->
+                let l1 = fst r in
+                ((let ml73 : Mir:MTy -> Either String (LowerBase:Low * Maybe Mir:ListInfo) =
+                    @ ? Mir:MTy:MData id ->
+                        let dd = LowerBase:head_default (LowerBase:list_drop id (LowerBase:l_datas l1)) LowerBase:dummy_dd in
+                        let nil = Mir:data_tag_of dd (Lang:bare (Lang:item Lang:LangItem:ListNil (LowerBase:l_lang l1))) in
+                        let cons = Mir:data_tag_of dd (Lang:bare (Lang:item Lang:LangItem:ListCons (LowerBase:l_lang l1))) in
+                        Either:Right (l1 * ((let ml74 : Maybe Int -> Maybe Int -> Maybe Mir:ListInfo =
+                            @ ? Maybe:Val ni, Maybe:Val co -> Maybe:Val (Mir:ListInfo:ListInfo (id * ni * co))
+                              ? _, _ -> Maybe:Nil ; in ml74) nil cons))
+                    ? _ -> Either:Right (l1 * Maybe:Nil) ; in ml73) (rst r)) ;
+            ) (canon_or_unit l (Types:Ty:TyApp (Types:Ty:TyNamed list_ty * Types:Ty:TyChar))))
+            (Either:Right (l * Maybe:Nil)) ;
+;
+
+let compute_bool : LowerBase:Low -> Either String (LowerBase:Low * Maybe Mir:BoolInfo)
+    = @ l ->
+        let bool_name = fst (Lang:split_ctor (Lang:item Lang:LangItem:BoolTrue (LowerBase:l_lang l))) in
+        cond (HashMap:member bool_name (Types:ti_type_ctors (LowerBase:l_ti l)))
+            (LowerBase:and_then (@ r ->
+                let l1 = fst r in
+                ((let ml75 : Mir:MTy -> Either String (LowerBase:Low * Maybe Mir:BoolInfo) =
+                    @ ? Mir:MTy:MData id ->
+                        let dd = LowerBase:head_default (LowerBase:list_drop id (LowerBase:l_datas l1)) LowerBase:dummy_dd in
+                        let f = Mir:data_tag_of dd (Lang:bare (Lang:item Lang:LangItem:BoolFalse (LowerBase:l_lang l1))) in
+                        let t = Mir:data_tag_of dd (Lang:bare (Lang:item Lang:LangItem:BoolTrue (LowerBase:l_lang l1))) in
+                        Either:Right (l1 * ((let ml76 : Maybe Int -> Maybe Int -> Maybe Mir:BoolInfo =
+                            @ ? Maybe:Val fa, Maybe:Val ta -> Maybe:Val (Mir:BoolInfo:BoolInfo (id * fa * ta))
+                              ? _, _ -> Maybe:Nil ; in ml76) f t))
+                    ? _ -> Either:Right (l1 * Maybe:Nil) ; in ml75) (rst r)) ;
+            ) (canon_or_unit l (Types:Ty:TyNamed bool_name)))
+            (Either:Right (l * Maybe:Nil)) ;
+;
+
+export lower
+let lower
+    : Ir:IrProgram -> Types:TypeInfo -> Lang:Lang -> String -> List Ffi:Foreign
+      -> Either (List String) Mir:MProgram
+    = @ prog, ti, lang, entry, decls ->
+        let l0 = LowerBase:Low:Low (ti * lang * Ir:program_functions prog * Ir:program_externs prog *
+            [] * HashMap:empty * decls * map (@ x -> Maybe:Nil ;) decls * [] *
+            Maybe:Nil * [] * []) in
+        lower_go l0 prog entry ;
+;

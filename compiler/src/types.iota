@@ -1,0 +1,278 @@
+module Types |=
+
+# The monomorphic type language shared by erasure, specialization and the backend
+# (`src/types.rs`), and the type-level queries they make (`TypeInfo`).
+#
+# Differences from `types.rs`:
+#   - Constructors carry a `Ty` prefix (`TyUnit`, `TyInt`, ...) so they do not clash
+#     with the prelude types `Unit`, `Int`, `Float` and `Char`.
+#   - `type_arity` and `aliases` use the persistent `HashMap` of `std/hashmap.iota`.
+
+import std/hashmap.iota
+import std/str.iota
+import std/sort.iota
+
+export Ty
+let Ty : Type
+    = TyUnit + TyInt + TyFloat + TyChar + TyVar + TyNamed
+    + TyApp + TyFn + TyProduct + TySum + TyLit
+& TyUnit : Ty
+& TyInt : Ty
+& TyFloat : Ty
+& TyChar : Ty
+& TyVar : Int -> Ty
+& TyNamed : String -> Ty
+& TyApp : (Ty * Ty) -> Ty
+& TyFn : (Ty * Ty) -> Ty
+& TyProduct : (Ty * Ty) -> Ty
+& TySum : (Ty * Ty) -> Ty
+& TyLit : Int -> Ty
+;
+
+export TypeInfo
+let TypeInfo : Type
+    = TypeInfo
+& TypeInfo : (HashMap String Ty * HashMap String (List String) * HashMap String Int * HashMap String Ty) -> TypeInfo
+;
+
+export ti_ctor_ty
+let ti_ctor_ty : TypeInfo -> HashMap String Ty
+    = @ ? TypeInfo:TypeInfo (m * _ * _ * _) -> m ;
+;
+
+export ti_type_ctors
+let ti_type_ctors : TypeInfo -> HashMap String (List String)
+    = @ ? TypeInfo:TypeInfo (_ * m * _ * _) -> m ;
+;
+
+export ti_type_arity
+let ti_type_arity : TypeInfo -> HashMap String Int
+    = @ ? TypeInfo:TypeInfo (_ * _ * m * _) -> m ;
+;
+
+export ti_aliases
+let ti_aliases : TypeInfo -> HashMap String Ty
+    = @ ? TypeInfo:TypeInfo (_ * _ * _ * m) -> m ;
+;
+
+export empty_type_info
+let empty_type_info : TypeInfo
+    = TypeInfo:TypeInfo (HashMap:empty * HashMap:empty * HashMap:empty * HashMap:empty) ;
+
+export with_ti_ctor_ty
+let with_ti_ctor_ty : HashMap String Ty -> TypeInfo -> TypeInfo
+    = @ ? m, TypeInfo:TypeInfo (_ * b * c * d) -> TypeInfo:TypeInfo (m * b * c * d) ;
+;
+
+export with_ti_type_ctors
+let with_ti_type_ctors : HashMap String (List String) -> TypeInfo -> TypeInfo
+    = @ ? m, TypeInfo:TypeInfo (a * _ * c * d) -> TypeInfo:TypeInfo (a * m * c * d) ;
+;
+
+export with_ti_type_arity
+let with_ti_type_arity : HashMap String Int -> TypeInfo -> TypeInfo
+    = @ ? m, TypeInfo:TypeInfo (a * b * _ * d) -> TypeInfo:TypeInfo (a * b * m * d) ;
+;
+
+export with_ti_aliases
+let with_ti_aliases : HashMap String Ty -> TypeInfo -> TypeInfo
+    = @ ? m, TypeInfo:TypeInfo (a * b * c * _) -> TypeInfo:TypeInfo (a * b * c * m) ;
+;
+
+let arith_arity : String -> Maybe Int
+    = @ ? "Succ" -> Maybe:Val 1
+        ? "Add" -> Maybe:Val 2
+        ? "Mul" -> Maybe:Val 2
+        ? "Sub" -> Maybe:Val 2
+        ? _ -> Maybe:Nil ;
+;
+
+let maybe_int : Int -> Maybe Int -> Int
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let arity_ok : Maybe Int -> Int -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val a, n -> eq a n ;
+;
+
+# App(App(f, a), b) -> (f, [a, b]).
+let spine_go : Ty -> List Ty -> (Ty * List Ty)
+    = @ ? Ty:TyApp (f * a), acc -> spine_go f (List:Cons (a * acc))
+        ? h, acc -> (h * reverse acc) ;
+;
+
+export spine
+let spine : Ty -> (Ty * List Ty)
+    = @ t -> spine_go t [] ;
+;
+
+let head_name : Ty -> Maybe String
+    = @ ? Ty:TyNamed n -> Maybe:Val n
+        ? _ -> Maybe:Nil ;
+;
+
+let arith_head : Maybe String -> Int -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val name, n -> arity_ok (arith_arity name) n ;
+;
+
+# Is `t` a saturated application of a built-in type-level function?
+export is_arith
+let is_arith : Ty -> Bool
+    = @ t ->
+        let sp = spine t in
+        cond (gre (len (rst sp)) 0)
+            (arith_head (head_name (fst sp)) (len (rst sp)))
+            Bool:False ;
+;
+
+let index_head : Maybe String -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val n ->
+            or (eq n "Add")
+                (or (eq n "Mul")
+                    (or (eq n "Sub")
+                        (or (eq n "Succ")
+                            (or (eq n "Ls") (eq n "Lse"))))) ;
+;
+
+# A type-level number (or arithmetic on them): erased from layouts.
+export is_index_ty
+let is_index_ty : Ty -> Bool
+    = @ ? Ty:TyLit _ -> Bool:True
+        ? Ty:TyNamed n -> or (eq n "True") (eq n "False")
+        ? Ty:TyApp (f * a) -> index_head (head_name (fst (spine (Ty:TyApp (f * a)))))
+        ? _ -> Bool:False ;
+;
+
+let is_var : Ty -> Bool
+    = @ ? Ty:TyVar _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+# `t` with every type-level number (and unsolved variable) argument replaced by `Unit`, at any
+# depth: the shape of a type as a layout sees it.
+export erase_index_args
+let erase_index_args : Ty -> Ty
+    = @ ? Ty:TyFn (a * b) ->
+            Ty:TyFn (erase_index_args a * erase_index_args b)
+        ? Ty:TyProduct (a * b) ->
+            Ty:TyProduct (erase_index_args a * erase_index_args b)
+        ? Ty:TySum (a * b) ->
+            Ty:TySum (erase_index_args a * erase_index_args b)
+        ? Ty:TyApp (f * a) ->
+            cond (is_index_ty (Ty:TyApp (f * a)))
+                (Ty:TyApp (f * a))
+                (Ty:TyApp (erase_index_args f *
+                    cond (or (is_index_ty a) (is_var a))
+                        Ty:TyUnit
+                        (erase_index_args a)))
+        ? other -> other ;
+;
+
+export default_vars
+let default_vars : Ty -> Ty
+    = @ ? Ty:TyVar _ -> Ty:TyUnit
+        ? Ty:TyFn (a * b) -> Ty:TyFn (default_vars a * default_vars b)
+        ? Ty:TyProduct (a * b) -> Ty:TyProduct (default_vars a * default_vars b)
+        ? Ty:TySum (a * b) -> Ty:TySum (default_vars a * default_vars b)
+        ? Ty:TyApp (a * b) -> Ty:TyApp (default_vars a * default_vars b)
+        ? o -> o ;
+;
+
+export has_vars
+let has_vars : Ty -> Bool
+    = @ ? Ty:TyVar _ -> Bool:True
+        ? Ty:TyFn (a * b) -> or (has_vars a) (has_vars b)
+        ? Ty:TyProduct (a * b) -> or (has_vars a) (has_vars b)
+        ? Ty:TySum (a * b) -> or (has_vars a) (has_vars b)
+        ? Ty:TyApp (a * b) -> or (has_vars a) (has_vars b)
+        ? _ -> Bool:False ;
+;
+
+let head_name_or_empty : Ty -> String
+    = @ ? Ty:TyNamed n -> n
+        ? _ -> "" ;
+;
+
+let sum_leaves_go : List Ty -> List String -> Maybe (List String)
+    = @ ? [], out -> Maybe:Val out
+        ? List:Cons (Ty:TySum (a * b) * rest), out ->
+            sum_leaves_go (List:Cons (a * List:Cons (b * rest))) out
+        ? List:Cons (Ty:TyNamed n * rest), out ->
+            sum_leaves_go rest (List:Cons (n * out))
+        ? List:Cons (Ty:TyApp (f * a) * rest), out ->
+            let h = head_name_or_empty (fst (spine (Ty:TyApp (f * a)))) in
+            cond (eq h "")
+                Maybe:Nil
+                (sum_leaves_go rest (List:Cons (h * out)))
+        ? _, _ -> Maybe:Nil ;
+;
+
+# Flatten a union into its leaf names (in the order they appear, reversed into `out`).
+let sum_leaves : Ty -> List String -> Maybe (List String)
+    = @ t, out -> sum_leaves_go (List:Cons (t * [])) out ;
+;
+
+let sort_maybe : Maybe (List String) -> Maybe (List String)
+    = @ ? Maybe:Nil -> Maybe:Nil
+        ? Maybe:Val ls -> Maybe:Val (Sort:sort_unique ls) ;
+;
+
+let leaves_of : Ty -> Maybe (List String)
+    = @ t -> sort_maybe (sum_leaves t []) ;
+;
+
+let find_enum_type : List (String * (List String)) -> HashMap String Int -> List String -> Maybe Ty
+    = @ ? [], _, _ -> Maybe:Nil
+        ? List:Cons ((tn * cs) * rest), ar, ls ->
+            cond (and (eq (maybe_int 0 (HashMap:get tn ar)) 0) (eq cs ls))
+                (Maybe:Val (Ty:TyNamed tn))
+                (find_enum_type rest ar ls) ;
+;
+
+let nom_from_leaves : TypeInfo -> Maybe (List String) -> Maybe Ty
+    = @ ? ti, Maybe:Nil -> Maybe:Nil
+        ? ti, Maybe:Val ls ->
+            let entries = HashMap:to_list (ti_type_ctors ti) in
+            find_enum_type entries (ti_type_arity ti) ls ;
+;
+
+let nominalize_sum : TypeInfo -> Ty -> Maybe Ty
+    = @ ti, t -> nom_from_leaves ti (leaves_of t) ;
+;
+
+let expand_head : TypeInfo -> Ty -> Maybe Ty
+    = @ ? ti, Ty:TyNamed n ->
+            cond (HashMap:member n (ti_type_ctors ti))
+                Maybe:Nil
+                (HashMap:get n (ti_aliases ti))
+        ? ti, Ty:TySum (a * b) -> nominalize_sum ti (Ty:TySum (a * b))
+        ? _, _ -> Maybe:Nil ;
+;
+
+let norm_children : (Ty -> Ty) -> TypeInfo -> Int -> Ty -> Ty
+    = @ ? rec, ti, n, Ty:TyFn (a * b) -> Ty:TyFn (rec a * rec b)
+        ? rec, ti, n, Ty:TyProduct (a * b) -> Ty:TyProduct (rec a * rec b)
+        ? rec, ti, n, Ty:TySum (a * b) -> Ty:TySum (rec a * rec b)
+        ? rec, ti, n, Ty:TyApp (a * b) -> Ty:TyApp (rec a * rec b)
+        ? _, _, _, o -> o ;
+;
+
+let norm_expand : TypeInfo -> Int -> Ty -> Ty
+    = @ ti, n, t ->
+        cond (lse n 0)
+            t
+            ((let ml = @ ? Maybe:Nil -> t
+                  ? Maybe:Val e -> norm_expand ti (sub n 1) e ; in ml)
+                (expand_head ti t)) ;
+;
+
+export norm
+let norm : TypeInfo -> Ty -> Ty
+    = @ ti, t ->
+        let t1 = norm_expand ti 64 t in
+        norm_children (@ x -> norm ti x ;) ti 0 t1 ;
+;

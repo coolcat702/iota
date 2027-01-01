@@ -1,0 +1,695 @@
+module Mir |=
+
+# Monomorphic, typed, mid-level IR (`src/backend/mir.rs`).
+#
+# Differences from `mir.rs`:
+#   - `MValue`, `MExpr` and `MArm` are mutually recursive in Rust, so here they are one
+#     data type `MTerm` (with `MValue`, `MExpr`, `MArm` as aliases). Constructors are
+#     qualified by `MTerm`: `Mir:MTerm:VAtom`, `Mir:MTerm:ELet`, `Mir:MTerm:MArm`, ...
+#   - `MAtom` constructors are `AVar`, `AUnit`, `AInt`, `AFloat`, `AChar`.
+#   - Free-variable sets are persistent `HashSet String` (no `BTreeSet` order).
+#   - Sizes are `Int` (not `u64`).
+#   - `Facts` owns the `List DataDef` instead of borrowing it.
+
+import ../ffi.iota
+import ../ir.iota
+import ../lang.iota
+import ../parser/lexer.iota
+import ../types.iota
+import std/hashset.iota
+import std/hashmap.iota
+import std/str.iota
+
+export Name
+let Name : Type = String;
+
+export DataId
+let DataId : Type = Int;
+
+export MTy
+let MTy : Type
+    = MUnit + MInt + MFloat + MChar + MFn + MProd + MData + MToken + MSusp
+& MUnit : MTy
+& MInt : MTy
+& MFloat : MTy
+& MChar : MTy
+& MFn : (MTy * MTy) -> MTy
+& MProd : (MTy * MTy) -> MTy
+& MData : DataId -> MTy
+& MToken : MTy
+& MSusp : MTy -> MTy
+;
+
+export mt_susp
+let mt_susp : MTy -> MTy
+    = @ t -> MTy:MSusp t ;
+;
+
+export mt_inner
+let mt_inner : MTy -> MTy
+    = @ ? MTy:MSusp t -> mt_inner t
+        ? t -> t ;
+;
+
+export mt_is_susp
+let mt_is_susp : MTy -> Bool
+    = @ ? MTy:MSusp _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+export CtorDef
+let CtorDef : Type
+    = CtorDef
+# (bare constructor name, payload type, packed flags)
+& CtorDef : (String * Maybe MTy * List Bool) -> CtorDef
+;
+
+export ctor_name
+let ctor_name : CtorDef -> String
+    = @ ? CtorDef:CtorDef (n * _ * _) -> n ;
+;
+
+export ctor_payload
+let ctor_payload : CtorDef -> Maybe MTy
+    = @ ? CtorDef:CtorDef (_ * p * _) -> p ;
+;
+
+export ctor_packed
+let ctor_packed : CtorDef -> List Bool
+    = @ ? CtorDef:CtorDef (_ * _ * p) -> p ;
+;
+
+export DataDef
+let DataDef : Type
+    = DataDef
+# (name, constructors)
+& DataDef : (String * List CtorDef) -> DataDef
+;
+
+export data_name
+let data_name : DataDef -> String
+    = @ ? DataDef:DataDef (n * _) -> n ;
+;
+
+export data_ctors
+let data_ctors : DataDef -> List CtorDef
+    = @ ? DataDef:DataDef (_ * cs) -> cs ;
+;
+
+# Types with at most this many constructors keep the tag in the low bits.
+export max_tagged_ctors
+let max_tagged_ctors : Int = 7;
+
+let ctors_all_nullary : List CtorDef -> Bool
+    = @ ? [] -> Bool:True
+        ? List:Cons (c * rest) ->
+            (@ ? Maybe:Nil -> ctors_all_nullary rest
+                ? Maybe:Val _ -> Bool:False ;) (ctor_payload c) ;
+;
+
+# All constructors nullary, represented as a small int.
+export data_is_enum
+let data_is_enum : DataDef -> Bool
+    = @ d -> ctors_all_nullary (data_ctors d) ;
+;
+
+export data_is_wide
+let data_is_wide : DataDef -> Bool
+    = @ d -> gre (len (data_ctors d)) max_tagged_ctors ;
+;
+
+export data_tag_of
+let data_tag_of : DataDef -> String -> Maybe Int
+    = @ d, name ->
+        let cs = data_ctors d in
+        find_ctor_index name cs 0 ;
+;
+
+let find_ctor_index : String -> List CtorDef -> Int -> Maybe Int
+    = @ ? _, [], _ -> Maybe:Nil
+        ? name, List:Cons (c * rest), i ->
+            cond (eq name (ctor_name c))
+                (Maybe:Val i)
+                (find_ctor_index name rest (add i 1)) ;
+;
+
+export MAtom
+let MAtom : Type
+    = AVar + AUnit + AInt + AFloat + AChar
+& AVar : String -> MAtom
+& AUnit : MAtom
+& AInt : Int -> MAtom
+& AFloat : Float -> MAtom
+& AChar : Char -> MAtom
+;
+
+export MPat
+let MPat : Type
+    = PWild + PInt + PChar + PFloat + PCtor
+& PWild : MPat
+& PInt : Int -> MPat
+& PChar : Char -> MPat
+& PFloat : Float -> MPat
+& PCtor : String -> MPat
+;
+
+# Values, expressions and case arms (recursive in Rust, merged here).
+export MTerm
+let MTerm : Type
+    = VAtom + VStr + VFail + VPair + VCtor + VCtorReuse + VProj + VField
+    + VUnwrap + VLambda + VDelay + VCall + VMakePap + VApply + VPrim
+    + VForce + VWrap + ELet + ECase + ERet + EDup + EDrop + EDropReuse
+    + ETake + MArm
+& VAtom : MAtom -> MTerm
+& VStr : String -> MTerm
+& VFail : String -> MTerm
+& VPair : (MAtom * MAtom) -> MTerm
+& VCtor : (String * Maybe MAtom) -> MTerm
+# (token, ctor, payload)
+& VCtorReuse : (String * String * MAtom) -> MTerm
+& VProj : (MAtom * Ir:Side) -> MTerm
+& VField : (MAtom * String * Int) -> MTerm
+& VUnwrap : (MAtom * String) -> MTerm
+# (param, body, free vars)
+& VLambda : ((String * MTy) * MTerm * List (String * MTy)) -> MTerm
+# (body, free vars)
+& VDelay : (MTerm * List (String * MTy)) -> MTerm
+& VCall : (String * List MAtom) -> MTerm
+& VMakePap : (String * List MAtom) -> MTerm
+& VApply : (MAtom * MAtom) -> MTerm
+& VPrim : (Lang:Intrinsic * List MAtom) -> MTerm
+& VForce : MAtom -> MTerm
+& VWrap : MAtom -> MTerm
+& ELet : (String * MTy * MTerm * MTerm) -> MTerm
+& ECase : (MAtom * List MTerm) -> MTerm
+& ERet : MAtom -> MTerm
+& EDup : (String * MTerm) -> MTerm
+& EDrop : (String * MTerm) -> MTerm
+& EDropReuse : (String * String * MTerm) -> MTerm
+# (binds, from, ctor, token, rest)
+& ETake : (List (String * MTy * Int) * String * String * Maybe String * MTerm) -> MTerm
+& MArm : (MPat * MTerm) -> MTerm
+;
+
+export MValue
+let MValue : Type = MTerm;
+
+export MExpr
+let MExpr : Type = MTerm;
+
+export MArm
+let MArm : Type = MTerm;
+
+export MFunc
+let MFunc : Type
+    = MFunc
+# (name, params, borrowed, ret, caf, body, span)
+& MFunc : (String * List (String * MTy) * List Bool * MTy * Bool * MTerm * Maybe Lexer:Span) -> MFunc
+;
+
+export mfunc_name
+let mfunc_name : MFunc -> String
+    = @ ? MFunc:MFunc (n * _ * _ * _ * _ * _ * _) -> n ;
+;
+
+export mfunc_params
+let mfunc_params : MFunc -> List (String * MTy)
+    = @ ? MFunc:MFunc (_ * p * _ * _ * _ * _ * _) -> p ;
+;
+
+export mfunc_borrowed
+let mfunc_borrowed : MFunc -> List Bool
+    = @ ? MFunc:MFunc (_ * _ * b * _ * _ * _ * _) -> b ;
+;
+
+export mfunc_ret
+let mfunc_ret : MFunc -> MTy
+    = @ ? MFunc:MFunc (_ * _ * _ * r * _ * _ * _) -> r ;
+;
+
+export mfunc_caf
+let mfunc_caf : MFunc -> Bool
+    = @ ? MFunc:MFunc (_ * _ * _ * _ * c * _ * _) -> c ;
+;
+
+export mfunc_body
+let mfunc_body : MFunc -> MTerm
+    = @ ? MFunc:MFunc (_ * _ * _ * _ * _ * b * _) -> b ;
+;
+
+export mfunc_span
+let mfunc_span : MFunc -> Maybe Lexer:Span
+    = @ ? MFunc:MFunc (_ * _ * _ * _ * _ * _ * s) -> s ;
+;
+
+export with_mfunc_body
+let with_mfunc_body : MTerm -> MFunc -> MFunc
+    = @ ? b, MFunc:MFunc (n * p * br * r * c * _ * s) ->
+        MFunc:MFunc (n * p * br * r * c * b * s) ;
+;
+
+export with_mfunc_borrowed
+let with_mfunc_borrowed : List Bool -> MFunc -> MFunc
+    = @ ? br, MFunc:MFunc (n * p * _ * r * c * b * s) ->
+        MFunc:MFunc (n * p * br * r * c * b * s) ;
+;
+
+export EntryKind
+let EntryKind : Type
+    = EKValue + EKAction
+& EKValue : EntryKind
+& EKAction : EntryKind
+;
+
+export ListInfo
+let ListInfo : Type
+    = ListInfo
+# (data id, nil tag, cons tag)
+& ListInfo : (DataId * Int * Int) -> ListInfo
+;
+
+export BoolInfo
+let BoolInfo : Type
+    = BoolInfo
+# (data id, false tag, true tag)
+& BoolInfo : (DataId * Int * Int) -> BoolInfo
+;
+
+export MProgram
+let MProgram : Type
+    = MProgram
+# (datas, funcs, entry, entry_kind, entry_ret, list, bool_ty, foreign, callbacks)
+& MProgram : (List DataDef * List MFunc * String * EntryKind * MTy * Maybe ListInfo * Maybe BoolInfo * List (Maybe Ffi:Foreign) * List (Int * String)) -> MProgram
+;
+
+export mprogram_datas
+let mprogram_datas : MProgram -> List DataDef
+    = @ ? MProgram:MProgram (d * _ * _ * _ * _ * _ * _ * _ * _) -> d ;
+;
+
+export mprogram_funcs
+let mprogram_funcs : MProgram -> List MFunc
+    = @ ? MProgram:MProgram (_ * f * _ * _ * _ * _ * _ * _ * _) -> f ;
+;
+
+export mprogram_entry
+let mprogram_entry : MProgram -> String
+    = @ ? MProgram:MProgram (_ * _ * e * _ * _ * _ * _ * _ * _) -> e ;
+;
+
+export mprogram_entry_kind
+let mprogram_entry_kind : MProgram -> EntryKind
+    = @ ? MProgram:MProgram (_ * _ * _ * k * _ * _ * _ * _ * _) -> k ;
+;
+
+export mprogram_entry_ret
+let mprogram_entry_ret : MProgram -> MTy
+    = @ ? MProgram:MProgram (_ * _ * _ * _ * r * _ * _ * _ * _) -> r ;
+;
+
+export mprogram_list
+let mprogram_list : MProgram -> Maybe ListInfo
+    = @ ? MProgram:MProgram (_ * _ * _ * _ * _ * l * _ * _ * _) -> l ;
+;
+
+export mprogram_bool_ty
+let mprogram_bool_ty : MProgram -> Maybe BoolInfo
+    = @ ? MProgram:MProgram (_ * _ * _ * _ * _ * _ * b * _ * _) -> b ;
+;
+
+export mprogram_foreign
+let mprogram_foreign : MProgram -> List (Maybe Ffi:Foreign)
+    = @ ? MProgram:MProgram (_ * _ * _ * _ * _ * _ * _ * f * _) -> f ;
+;
+
+export mprogram_callbacks
+let mprogram_callbacks : MProgram -> List (Int * String)
+    = @ ? MProgram:MProgram (_ * _ * _ * _ * _ * _ * _ * _ * c) -> c ;
+;
+
+export with_mprogram_datas
+let with_mprogram_datas : List DataDef -> MProgram -> MProgram
+    = @ ? d, MProgram:MProgram (_ * f * e * k * r * l * b * fo * c) ->
+        MProgram:MProgram (d * f * e * k * r * l * b * fo * c) ;
+;
+
+export with_mprogram_funcs
+let with_mprogram_funcs : List MFunc -> MProgram -> MProgram
+    = @ ? f, MProgram:MProgram (d * _ * e * k * r * l * b * fo * c) ->
+        MProgram:MProgram (d * f * e * k * r * l * b * fo * c) ;
+;
+
+export with_mprogram_entry
+let with_mprogram_entry : String -> MProgram -> MProgram
+    = @ ? e, MProgram:MProgram (d * f * _ * k * r * l * b * fo * c) ->
+        MProgram:MProgram (d * f * e * k * r * l * b * fo * c) ;
+;
+
+export with_mprogram_foreign
+let with_mprogram_foreign : List (Maybe Ffi:Foreign) -> MProgram -> MProgram
+    = @ ? fo, MProgram:MProgram (d * f * e * k * r * l * b * _ * c) ->
+        MProgram:MProgram (d * f * e * k * r * l * b * fo * c) ;
+;
+
+# ---- free variables ----
+
+let fv_atom : MAtom -> HashSet String
+    = @ ? MAtom:AVar n -> HashSet:singleton n
+        ? _ -> HashSet:empty ;
+;
+
+let set_union_list : HashSet String -> List (HashSet String) -> HashSet String
+    = @ ? s, [] -> s
+        ? s, List:Cons (h * rest) -> set_union_list (HashSet:union s h) rest ;
+;
+
+let set_remove_all : List String -> HashSet String -> HashSet String
+    = @ ? [], s -> s
+        ? List:Cons (x * rest), s -> set_remove_all rest (HashSet:remove x s) ;
+;
+
+let remove_maybe : Maybe String -> HashSet String -> HashSet String
+    = @ ? Maybe:Nil, s -> s
+        ? Maybe:Val t, s -> HashSet:remove t s ;
+;
+
+# Free variables of a value, expression or arm (Rust `fv_value` + `fv_expr`).
+let fv_term : MTerm -> HashSet String
+    = @ ? MTerm:VAtom a -> fv_atom a
+        ? MTerm:VStr _ -> HashSet:empty
+        ? MTerm:VFail _ -> HashSet:empty
+        ? MTerm:VPair (a * b) -> HashSet:union (fv_atom a) (fv_atom b)
+        ? MTerm:VCtor (_ * p) ->
+            (@ ? Maybe:Nil -> HashSet:empty
+                ? Maybe:Val a -> fv_atom a ;) p
+        ? MTerm:VCtorReuse (token * _ * payload) ->
+            HashSet:insert token (fv_atom payload)
+        ? MTerm:VProj (a * _) -> fv_atom a
+        ? MTerm:VField (a * _ * _) -> fv_atom a
+        ? MTerm:VUnwrap (a * _) -> fv_atom a
+        ? MTerm:VLambda (param * body * _) ->
+            HashSet:remove (fst param) (fv_term body)
+        ? MTerm:VDelay (body * _) -> fv_term body
+        ? MTerm:VCall (_ * args) -> set_union_list HashSet:empty (map fv_atom args)
+        ? MTerm:VMakePap (_ * args) -> set_union_list HashSet:empty (map fv_atom args)
+        ? MTerm:VApply (a * b) -> HashSet:union (fv_atom a) (fv_atom b)
+        ? MTerm:VPrim (_ * args) -> set_union_list HashSet:empty (map fv_atom args)
+        ? MTerm:VForce a -> fv_atom a
+        ? MTerm:VWrap a -> fv_atom a
+        ? MTerm:ELet (x * _ * v * rest) ->
+            HashSet:union (HashSet:remove x (fv_term rest)) (fv_term v)
+        ? MTerm:ECase (a * arms) ->
+            set_union_list (fv_atom a) (map fv_term arms)
+        ? MTerm:ERet a -> fv_atom a
+        ? MTerm:EDup (n * r) -> HashSet:insert n (fv_term r)
+        ? MTerm:EDrop (n * r) -> HashSet:insert n (fv_term r)
+        ? MTerm:EDropReuse (tok * x * r) ->
+            HashSet:insert x (HashSet:remove tok (fv_term r))
+        ? MTerm:ETake (binds * from * _ * tok * rest) ->
+            let s0 = fv_term rest in
+            let s1 = set_remove_all (map fst binds) s0 in
+            let s2 = remove_maybe tok s1 in
+            HashSet:insert from s2
+        ? MTerm:MArm (_ * body) -> fv_term body ;
+;
+
+export fv_value
+let fv_value : MTerm -> HashSet String
+    = @ v -> fv_term v ;
+;
+
+export fv_expr
+let fv_expr : MTerm -> HashSet String
+    = @ e -> fv_term e ;
+;
+
+# ---- dead code elimination ----
+
+let dce_keep : MTerm -> Bool
+    = @ ? MTerm:VCall _ -> Bool:True
+        ? MTerm:VApply _ -> Bool:True
+        ? MTerm:VPrim _ -> Bool:True
+        ? MTerm:VForce _ -> Bool:True
+        ? MTerm:VFail _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let dce_need_keep : MTerm -> Bool -> Bool
+    = @ v, fd -> cond fd (dce_keep v) Bool:False ;
+;
+
+let dce_value : (MTerm -> MTerm * HashSet String) -> Bool -> MTerm -> (MTerm * HashSet String)
+    = @ ? rec, fd, MTerm:VLambda (param * body * free) ->
+            let br = rec body in
+            (MTerm:VLambda (param * fst br * free) *
+                HashSet:remove (fst param) (rst br))
+        ? rec, fd, MTerm:VDelay (body * free) ->
+            let br = rec body in
+            (MTerm:VDelay (fst br * free) * rst br)
+        ? _, _, other -> (other * fv_term other) ;
+;
+
+let dce_arm : (MTerm -> MTerm * HashSet String) -> Bool -> MTerm -> (MTerm * HashSet String)
+    = @ ? rec, fd, MTerm:MArm (pat * body) ->
+            let br = rec body in
+            (MTerm:MArm (pat * fst br) * rst br)
+        ? _, _, other -> (other * fv_term other) ;
+;
+
+let dce_arms
+    : (MTerm -> MTerm * HashSet String) -> Bool -> List MTerm -> List (MTerm * HashSet String)
+    = @ ? _, _, [] -> []
+        ? rec, fd, List:Cons (m * rest) ->
+            List:Cons (dce_arm rec fd m * dce_arms rec fd rest) ;
+;
+
+# Returns the rewritten expression and its free variables (mirrors `fv_expr`).
+let dce_fv : MTerm -> Bool -> (MTerm * HashSet String)
+    = @ ? MTerm:ELet (x * t * v * rest), fd ->
+            let rr = dce_fv rest fd in
+            let rest2 = fst rr in
+            let live0 = rst rr in
+            let vr = dce_value (@ e -> dce_fv e fd ;) fd v in
+            let v2 = fst vr in
+            let v_fv = rst vr in
+            cond (and (not (dce_need_keep v2 fd)) (not (HashSet:member x live0)))
+                (rest2 * live0)
+                (MTerm:ELet (x * t * v2 * rest2) * HashSet:union (HashSet:remove x live0) v_fv)
+        ? MTerm:ECase (a * arms), fd ->
+            let out = dce_arms (@ e -> dce_fv e fd ;) fd arms in
+            let live = set_union_list (fv_atom a) (map rst out) in
+            (MTerm:ECase (a * map fst out) * live)
+        ? MTerm:ERet a, _ -> (MTerm:ERet a * fv_atom a)
+        ? MTerm:EDup (n * r), fd ->
+            let rr = dce_fv r fd in
+            (MTerm:EDup (n * fst rr) * HashSet:insert n (rst rr))
+        ? MTerm:EDrop (n * r), fd ->
+            let rr = dce_fv r fd in
+            (MTerm:EDrop (n * fst rr) * HashSet:insert n (rst rr))
+        ? MTerm:EDropReuse (tok * x * r), fd ->
+            let rr = dce_fv r fd in
+            (MTerm:EDropReuse (tok * x * fst rr) *
+                HashSet:insert x (HashSet:remove tok (rst rr)))
+        ? MTerm:ETake (binds * from * ctor * tok * rest), fd ->
+            let rr = dce_fv rest fd in
+            let s0 = set_remove_all (map fst binds) (rst rr) in
+            let s1 = remove_maybe tok s0 in
+            (MTerm:ETake (binds * from * ctor * tok * fst rr) *
+                HashSet:insert from s1)
+        ? MTerm:MArm (pat * body), fd ->
+            let br = dce_fv body fd in
+            (MTerm:MArm (pat * fst br) * rst br)
+        ? other, _ -> (other * fv_term other) ;
+;
+
+# In core everything is lazy, so any unused binding is dead. In final only operations that
+# evaluate something must be kept.
+export dce
+let dce : MTerm -> Bool -> MTerm
+    = @ e, fd -> fst (dce_fv e fd) ;
+;
+
+# ---- representation facts (see codegen) ----
+
+export SuspKind
+let SuspKind : Type
+    = SuspImm + SuspDirect + SuspBoxed
+& SuspImm : SuspKind
+& SuspDirect : SuspKind
+& SuspBoxed : SuspKind
+;
+
+export Facts
+let Facts : Type
+    = Facts
+& Facts : List DataDef -> Facts
+;
+
+export facts_datas
+let facts_datas : Facts -> List DataDef
+    = @ ? Facts:Facts d -> d ;
+;
+
+let list_at_default : List DataDef -> Int -> DataDef
+    = @ ? [], _ -> DataDef:DataDef ("" * [])
+        ? List:Cons (x * _), 0 -> x
+        ? List:Cons (_ * xs), i -> list_at_default xs (sub i 1) ;
+;
+
+export needs_rc
+let needs_rc : Facts -> MTy -> Bool
+    = @ ? Facts:Facts datas, MTy:MFn _ -> Bool:True
+        ? Facts:Facts _, MTy:MSusp _ -> Bool:True
+        ? Facts:Facts _, MTy:MProd _ -> Bool:True
+        ? Facts:Facts datas, MTy:MData id ->
+            not (data_is_enum (list_at_default datas id))
+        ? _, _ -> Bool:False ;
+;
+
+export susp_kind
+let susp_kind : Facts -> MTy -> SuspKind
+    = @ ? Facts:Facts datas, MTy:MInt -> SuspKind:SuspImm
+        ? Facts:Facts datas, MTy:MChar -> SuspKind:SuspImm
+        ? Facts:Facts _, MTy:MUnit -> SuspKind:SuspImm
+        ? Facts:Facts datas, MTy:MData id ->
+            cond (data_is_enum (list_at_default datas id))
+                SuspKind:SuspImm
+                SuspKind:SuspDirect
+        ? Facts:Facts _, MTy:MFn _ -> SuspKind:SuspDirect
+        ? Facts:Facts _, MTy:MFloat -> SuspKind:SuspBoxed
+        ? Facts:Facts _, MTy:MProd _ -> SuspKind:SuspBoxed
+        ? Facts:Facts datas, MTy:MSusp t -> susp_kind (Facts:Facts datas) t
+        ? Facts:Facts _, MTy:MToken -> SuspKind:SuspDirect ;
+;
+
+export facts_leaves
+let facts_leaves : MTy -> List MTy
+    = @ ? MTy:MUnit -> []
+        ? MTy:MProd (a * b) -> [MTy:MSusp a, MTy:MSusp b]
+        ? other -> [MTy:MSusp other] ;
+;
+
+export list_at
+let list_at : [a : Type] -> List a -> Int -> Maybe a
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (x * _), 0 -> Maybe:Val x
+        ? List:Cons (_ * xs), i -> list_at xs (sub i 1) ;
+;
+
+let packed_data_opt : Facts -> DataId -> Int -> Int -> Maybe DataDef -> Bool
+    = @ ? _, _, _, _, Maybe:Nil -> Bool:False
+        ? facts, d, ci, i, Maybe:Val dd ->
+            packed_ctor_opt facts d ci i (list_at (data_ctors dd) ci) ;
+;
+
+let packed_ctor_opt : Facts -> DataId -> Int -> Int -> Maybe CtorDef -> Bool
+    = @ ? _, _, _, _, Maybe:Nil -> Bool:False
+        ? facts, d, ci, i, Maybe:Val c ->
+            packed_bool_opt (list_at (ctor_packed c) i) ;
+;
+
+let packed_bool_opt : Maybe Bool -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val b -> b ;
+;
+
+export facts_is_packed
+let facts_is_packed : Facts -> DataId -> Int -> Int -> Bool
+    = @ facts, d, ci, i ->
+        packed_data_opt facts d ci i (list_at (facts_datas facts) d) ;
+;
+
+let strip_susp : MTy -> MTy
+    = @ ? MTy:MSusp t -> t
+        ? other -> other ;
+;
+
+let stored_go : Facts -> DataId -> Int -> List MTy -> Int -> List MTy
+    = @ ? _, _, _, [], _ -> []
+        ? facts, d, ci, List:Cons (l * rest), i ->
+            let l2 = cond (facts_is_packed facts d ci i) (strip_susp l) l in
+            List:Cons (l2 * stored_go facts d ci rest (add i 1)) ;
+;
+
+let stored_payload : Facts -> DataId -> Int -> Maybe MTy -> List MTy
+    = @ ? _, _, _, Maybe:Nil -> []
+        ? facts, d, ci, Maybe:Val p -> stored_go facts d ci (facts_leaves p) 0 ;
+;
+
+let stored_ctor_opt : Facts -> DataId -> Int -> Maybe CtorDef -> List MTy
+    = @ ? _, _, _, Maybe:Nil -> []
+        ? facts, d, ci, Maybe:Val c -> stored_payload facts d ci (ctor_payload c) ;
+;
+
+let stored_data_opt : Facts -> DataId -> Int -> Maybe DataDef -> List MTy
+    = @ ? _, _, _, Maybe:Nil -> []
+        ? facts, d, ci, Maybe:Val dd ->
+            stored_ctor_opt facts d ci (list_at (data_ctors dd) ci) ;
+;
+
+export facts_stored_leaves
+let facts_stored_leaves : Facts -> DataId -> Int -> List MTy
+    = @ facts, d, ci ->
+        stored_data_opt facts d ci (list_at (facts_datas facts) d) ;
+;
+
+export facts_packable
+let facts_packable : Facts -> MTy -> Bool
+    = @ ? facts, MTy:MSusp t ->
+            (@ ? MTy:MInt -> Bool:True
+                ? MTy:MChar -> Bool:True
+                ? MTy:MData id ->
+                    data_is_enum (list_at_default (facts_datas facts) id)
+                ? _ -> Bool:False ;) t
+        ? _, _ -> Bool:False ;
+;
+
+let ceil_div : Int -> Int -> Int
+    = @ a, b -> div (add a (sub b 1)) b ;
+;
+
+let align_up : Int -> Int -> Int
+    = @ off, a -> mul (ceil_div off a) a ;
+;
+
+export facts_val_size_align
+let facts_val_size_align : Facts -> MTy -> (Int * Int)
+    = @ ? facts, MTy:MUnit -> (0 * 1)
+        ? _, MTy:MInt -> (4 * 4)
+        ? _, MTy:MChar -> (4 * 4)
+        ? _, MTy:MFloat -> (8 * 8)
+        ? facts, MTy:MData id ->
+            let dd = list_at_default (facts_datas facts) id in
+            cond (data_is_enum dd)
+                (cond (lse (len (data_ctors dd)) 256) (1 * 1) (4 * 4))
+                (8 * 8)
+        ? _, MTy:MProd _ -> (16 * 8)
+        ? _, _ -> (8 * 8) ;
+;
+
+let facts_size_align_leaf : Facts -> MTy -> (Int * Int)
+    = @ ? _, MTy:MSusp _ -> (8 * 8)
+        ? facts, t -> facts_val_size_align facts t ;
+;
+
+let obj_size_go2 : Facts -> List MTy -> Int -> Int -> Int
+    = @ ? _, [], off, al -> align_up off al
+        ? facts, List:Cons (l * rest), off, al ->
+            let sa = facts_size_align_leaf facts l in
+            let s = fst sa in
+            let a = rst sa in
+            let off2 = add (align_up off a) s in
+            let al2 = cond (gre a al) a al in
+            obj_size_go2 facts rest off2 al2 ;
+;
+
+export facts_obj_size
+let facts_obj_size : Facts -> DataId -> Int -> Int
+    = @ facts, d, ci ->
+        let dd = list_at_default (facts_datas facts) d in
+        let hdr = cond (data_is_wide dd) 8 4 in
+        let leaves = facts_stored_leaves facts d ci in
+        cond (eq (len leaves) 0)
+            hdr
+            (obj_size_go2 facts leaves hdr 4) ;
+;

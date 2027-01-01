@@ -1,0 +1,1934 @@
+module Ffi |=
+
+# FFI types used by the backend (`src/ffi.rs`, data types only).
+#
+# Differences from `ffi.rs`:
+#   - `CTy`, `Sig` and `VaAlt` are mutually recursive in Rust, so here they are one data
+#     type `CTy` with extra constructors `Sig` and `VaAlt`; `Sig` and `VaAlt` are aliases.
+#     Constructor qualifiers are `Ffi:CTy:CInt`, `Ffi:CTy:Sig`, `Ffi:CTy:VaAlt`, ...
+#   - `collect`, `libraries`, `wrapper_name` and the full C `shim` generation are ported below.
+#   - Constants are lower-case Iota values (`ptr_ctor`, `fun_ctor`, `va_max`).
+
+export CTy
+let CTy : Type
+    = CInt + CInt64 + CF32 + CF64 + CEnum + CStr + CPtr + CStruct + CUnit
+    + CFun + CCallback + CVa + Sig + VaAlt
+# An integer of at most 32 bits: (bits, signed).
+& CInt : (Int * Bool) -> CTy
+# A 64-bit integer: signed.
+& CInt64 : Bool -> CTy
+& CF32 : CTy
+& CF64 : CTy
+# (constructor names, runtime tags, is_bool)
+& CEnum : (List String * List Int * Bool) -> CTy
+& CStr : CTy
+# (payload type, if any)
+& CPtr : Maybe CTy -> CTy
+& CStruct : List CTy -> CTy
+& CUnit : CTy
+& CFun : CTy -> CTy
+& CCallback : CTy -> CTy
+& CVa : List CTy -> CTy
+# A C signature: (params, ret).
+& Sig : (List CTy * CTy) -> CTy
+# One variadic argument alternative: (constructor, type).
+& VaAlt : (String * CTy) -> CTy
+;
+
+export Sig
+let Sig : Type = CTy;
+
+export VaAlt
+let VaAlt : Type = CTy;
+
+export Foreign
+let Foreign : Type
+    = Foreign
+# (iota name, library, symbol, params, IO return type, is_global)
+& Foreign : (String * String * String * List CTy * CTy * Bool) -> Foreign
+;
+
+export ptr_ctor
+let ptr_ctor : String = "Address";
+
+export fun_ctor
+let fun_ctor : String = "Entry";
+
+export va_max
+let va_max : Int = 8;
+
+import ./parser/ast.iota
+import ./parser/lexer.iota
+import std/hashmap.iota
+import std/str.iota
+
+let memory_lib : String = "iota";
+
+# ---- small string/char helpers ----
+
+let is_digit_c : Char -> Bool
+    = @ c -> and (lse '0' c) (lse c '9') ;
+;
+
+let is_alpha_c : Char -> Bool
+    = @ c ->
+        or (and (lse 'a' c) (lse c 'z'))
+           (and (lse 'A' c) (lse c 'Z')) ;
+;
+
+let is_ident_start : Char -> Bool
+    = @ c -> or (is_alpha_c c) (eq c '_') ;
+;
+
+let is_ident_char : Char -> Bool
+    = @ c -> or (is_ident_start c) (is_digit_c c) ;
+;
+
+let all_chars : (Char -> Bool) -> String -> Bool
+    = @ ? f, [] -> Bool:True
+        ? f, List:Cons (c * rest) -> cond (f c) (all_chars f rest) Bool:False ;
+;
+
+let is_c_identifier : String -> Bool
+    = @ ? [] -> Bool:False
+        ? List:Cons (c * rest) -> and (is_ident_start c) (all_chars is_ident_char rest) ;
+;
+
+let is_lib_char : Char -> Bool
+    = @ c ->
+        or (is_ident_char c)
+           (or (eq c '_') (or (eq c '-') (or (eq c '.') (or (eq c '+') (eq c ':'))))) ;
+;
+
+let is_library_name : String -> Bool
+    = @ ? [] -> Bool:False
+        ? List:Cons (c * rest) -> and (neq c '-') (all_chars is_lib_char rest) ;
+;
+
+let short_go : String -> String -> String
+    = @ ? [], acc -> acc
+        ? List:Cons (':' * rest), _ -> short_go rest ""
+        ? List:Cons (c * rest), acc -> short_go rest (concat acc (Str:from_char c)) ;
+;
+
+let short_name : String -> String
+    = @ s -> short_go s "";
+;
+let join_colons : List String -> String
+    = @ ls -> Str:join ":" ls ;
+;
+
+# ---- type AST helpers ----
+
+let type_named : String -> Ast:Expr
+    = @ name ->
+        cond (eq name "Int") Ast:Expr:IntT
+      < cond (eq name "Float") Ast:Expr:FloatT
+      < cond (eq name "Char") Ast:Expr:CharT
+      < cond (eq name "Unit") Ast:Expr:UnitT
+        (Ast:Expr:TVar name) ;
+;
+
+let to_type : Ast:Expr -> Ast:Typ
+    = @ ? Ast:Expr:App (f * a) -> Ast:Expr:TApp (to_type f * to_type a)
+        ? Ast:Expr:Prod (a * b) -> Ast:Expr:TProd (to_type a * to_type b)
+        ? Ast:Expr:Lit (Ast:Literal:LInt n) ->
+            cond (gre n 0) (Ast:Expr:Num (show n)) (Ast:Expr:Lit (Ast:Literal:LInt n))
+        ? Ast:Expr:Qual q -> type_named (join_colons q)
+        ? e -> e ;
+;
+
+let normalize_data_body : Ast:Expr -> Ast:Expr
+    = @ ? Ast:Expr:Plus (a * b) ->
+            Ast:Expr:Plus (normalize_data_body a * normalize_data_body b)
+        ? Ast:Expr:Annot (inner * _) -> normalize_data_body inner
+        ? t -> t ;
+;
+
+let as_tvar : Ast:Expr -> Maybe String
+    = @ ? Ast:Expr:TVar n -> Maybe:Val n
+        ? _ -> Maybe:Nil ;
+;
+
+let as_tapp : Ast:Expr -> Maybe (Ast:Expr * Ast:Expr)
+    = @ ? Ast:Expr:TApp (f * a) -> Maybe:Val (f * a)
+        ? Ast:Expr:App (f * a) -> Maybe:Val (f * a)
+        ? _ -> Maybe:Nil ;
+;
+
+let as_prod : Ast:Expr -> Maybe (Ast:Expr * Ast:Expr)
+    = @ ? Ast:Expr:TProd (a * b) -> Maybe:Val (a * b)
+        ? Ast:Expr:Prod (a * b) -> Maybe:Val (a * b)
+        ? _ -> Maybe:Nil ;
+;
+
+let as_fn : Ast:Expr -> Maybe (Ast:Expr * Ast:Expr)
+    = @ ? Ast:Expr:Func (a * b) -> Maybe:Val (a * b)
+        ? _ -> Maybe:Nil ;
+;
+
+let is_sum : Ast:Expr -> Bool
+    = @ ? Ast:Expr:Plus (_ * _) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_int_ty : Ast:Expr -> Bool
+    = @ ? Ast:Expr:IntT -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_float_ty : Ast:Expr -> Bool
+    = @ ? Ast:Expr:FloatT -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let eq_tvar : Ast:Expr -> String -> Bool
+    = @ t, w ->
+        let m = as_tvar t in
+        eq_maybe_string m w ;
+;
+
+let eq_maybe_string : Maybe String -> String -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val n, w -> eq n w ;
+;
+
+let builtin_int : String -> Maybe CTy
+    = @ ? "Int8" -> Maybe:Val (CTy:CInt (8 * Bool:True))
+        ? "UInt8" -> Maybe:Val (CTy:CInt (8 * Bool:False))
+        ? "Int16" -> Maybe:Val (CTy:CInt (16 * Bool:True))
+        ? "UInt16" -> Maybe:Val (CTy:CInt (16 * Bool:False))
+        ? "Int32" -> Maybe:Val (CTy:CInt (32 * Bool:True))
+        ? "UInt32" -> Maybe:Val (CTy:CInt (32 * Bool:False))
+        ? _ -> Maybe:Nil ;
+;
+
+let builtin_float : String -> Maybe CTy
+    = @ ? "Float32" -> Maybe:Val CTy:CF32
+        ? "Float64" -> Maybe:Val CTy:CF64
+        ? _ -> Maybe:Nil ;
+;
+
+let builtin_64 : String -> Maybe CTy
+    = @ ? "Int64" -> Maybe:Val (CTy:CInt64 Bool:True)
+        ? "UInt64" -> Maybe:Val (CTy:CInt64 Bool:False)
+        ? _ -> Maybe:Nil ;
+;
+
+let prod_is_ints : Maybe (Ast:Expr * Ast:Expr) -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val (a * b) -> and (is_int_ty a) (is_int_ty b) ;
+;
+
+let builtin_64_maybe : Maybe (Ast:Expr * Ast:Expr) -> Maybe CTy
+    = @ ? Maybe:Nil -> Maybe:Nil
+        ? Maybe:Val (a * b) ->
+            cond (and (is_int_ty a) (is_int_ty b)) (builtin_64 "Int64") Maybe:Nil ;
+;
+
+let builtin : String -> Ast:Expr -> Maybe CTy
+    = @ name, body ->
+        cond (is_int_ty body)
+            (builtin_int name)
+            (cond (is_float_ty body)
+                (builtin_float name)
+                (builtin_64_maybe (as_prod body))) ;
+;
+
+let tapp_ctor_is : Ast:Expr -> String -> Bool
+    = @ body, ctor ->
+        let p = as_tapp body in
+        tapp_tuple_ctor p ctor ;
+;
+
+let tapp_tuple_ctor : Maybe (Ast:Expr * Ast:Expr) -> String -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val (c * p), ctor -> eq_tvar c ctor ;
+;
+
+let addr_body_ok : Maybe (Ast:Expr * Ast:Expr) -> String -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val (c * p), ctor -> and (eq_tvar c ctor) (prod_is_ints (as_prod p)) ;
+;
+
+let is_address_decl : (Int * Ast:Expr * Bool) -> String -> Bool
+    = @ ? (params * body * opaque), ctor ->
+        cond (and (eq params 1) (not opaque))
+            (addr_body_ok (as_tapp body) ctor)
+            Bool:False ;
+;
+
+let maybe_or : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let combine_ctors : Maybe (List String) -> Maybe (List String) -> Maybe (List String)
+    = @ ? Maybe:Nil, _ -> Maybe:Nil
+        ? _, Maybe:Nil -> Maybe:Nil
+        ? Maybe:Val as, Maybe:Val bs -> Maybe:Val (append as bs) ;
+;
+
+let nullary_ctors : Ast:Expr -> Maybe (List String)
+    = @ ? Ast:Expr:Plus (a * b) -> combine_ctors (nullary_ctors a) (nullary_ctors b)
+        ? Ast:Expr:TVar n -> Maybe:Val [n]
+        ? _ -> Maybe:Nil ;
+;
+
+let lookup_type : HashMap String (Int * Ast:Expr * Bool) -> String -> Maybe (Int * Ast:Expr * Bool)
+    = @ m, n -> HashMap:get n m ;
+;
+
+let expand_none : Ast:Expr -> Ast:Expr
+    = @ t -> t ;
+;
+
+let is_some : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val _ -> Bool:True ;
+;
+
+let expand_decl_parts : (Ast:Expr -> Int -> Ast:Expr) -> String -> Ast:Expr ->
+        Int * Ast:Expr * Bool -> Int -> Ast:Expr
+    = @ ? rec, name, t, (params * body * opaque), n ->
+            cond (and (eq params 0)
+                      (and (not opaque)
+                           (and (not (is_sum body))
+                                (and (not (eq (short_name name) "String"))
+                                     (not (is_some (builtin (short_name name) body)))))))
+                (rec body (sub n 1))
+                t ;
+;
+
+let expand_decl : (Ast:Expr -> Int -> Ast:Expr) -> String -> Ast:Expr ->
+        Int * Ast:Expr * Bool -> Int -> Ast:Expr
+    = @ rec, name, t, d, n -> expand_decl_parts rec name t d n ;
+;
+
+let expand_var_maybe : (Ast:Expr -> Int -> Ast:Expr) -> HashMap String (Int * Ast:Expr * Bool) ->
+        Ast:Expr -> Maybe String -> Int -> Ast:Expr
+    = @ ? rec, _, t, Maybe:Nil, _ -> t
+        ? rec, m, t, Maybe:Val name, n ->
+            expand_lookup rec m name t (lookup_type m name) n ;
+;
+
+let expand_lookup : (Ast:Expr -> Int -> Ast:Expr) -> HashMap String (Int * Ast:Expr * Bool) ->
+        String -> Ast:Expr -> Maybe (Int * Ast:Expr * Bool) -> Int -> Ast:Expr
+    = @ ? rec, _, _, t, Maybe:Nil, _ -> t
+        ? rec, _, name, t, Maybe:Val d, n -> expand_decl rec name t d n ;
+;
+
+let expand_go : HashMap String (Int * Ast:Expr * Bool) -> Ast:Expr -> Int -> Ast:Expr
+    = @ ? _, t, 0 -> t
+        ? m, t, n ->
+            expand_var_maybe (@ x, d -> expand_go m x d ;) m t (as_tvar t) n ;
+;
+
+let expand : HashMap String (Int * Ast:Expr * Bool) -> Ast:Expr -> Ast:Expr
+    = @ m, t -> expand_go m t 32 ;
+;
+
+# ---- type collection ----
+
+# ---- type table accumulation ----
+
+let insert_type : String -> String -> (Int * Ast:Expr * Bool) -> HashMap String (Int * Ast:Expr * Bool) ->
+        HashMap String (Int * Ast:Expr * Bool)
+    = @ modname, name, decl, m ->
+        let short = short_name name in
+        let m1 = HashMap:insert short decl m in
+        cond (is_empty modname) m1 (HashMap:insert (concat modname (concat ":" name)) decl m1) ;
+;
+
+let strip_pi : Ast:Expr -> (Int * Ast:Expr)
+    = @ ? Ast:Expr:Pi (_ * _ * _ * rest) ->
+            let r = strip_pi rest in
+            (add 1 (fst r) * rst r)
+        ? t -> (0 * t) ;
+;
+
+let is_hole : Ast:Expr -> Bool
+    = @ ? Ast:Expr:Hole -> Bool:True
+        ? Ast:Expr:THole -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let binding_decl : Ast:Expr -> List Ast:Binding -> Maybe Ast:Expr -> Maybe (String * String) -> String ->
+        Maybe (Int * Ast:Expr * Bool)
+    = @ typ, clauses, val, foreign, name ->
+        cond (is_some foreign)
+            Maybe:Nil
+            (cond (is_empty clauses)
+                (binding_decl_alias typ val)
+                Maybe:Nil) ;
+;
+
+let binding_decl_alias : Ast:Expr -> Maybe Ast:Expr -> Maybe (Int * Ast:Expr * Bool)
+    = @ ? typ, Maybe:Nil -> Maybe:Nil
+        ? typ, Maybe:Val body0 ->
+            let p = strip_pi typ in
+            let body = to_type body0 in
+            cond (eq_tvar (rst p) "Type")
+                (cond (is_hole body) Maybe:Nil (Maybe:Val (fst p * body * Bool:False)))
+                Maybe:Nil ;
+;
+
+let item_name : Ast:Item -> Maybe String
+    = @ ? (Ast:TopLevel:Module (name * _) * _) -> Maybe:Val name
+        ? _ -> Maybe:Nil ;
+;
+
+let collect_types_go : List Ast:Item -> String -> HashMap String (Int * Ast:Expr * Bool) ->
+        HashMap String (Int * Ast:Expr * Bool)
+    = @ ? [], _, m -> m
+        ? List:Cons ((Ast:TopLevel:TypeDef (name * params * body * header) * _) * rest), modname, m ->
+            let h = header in
+            let opaque = type_header_opaque h in
+            let d = (len params * normalize_data_body body * opaque) in
+            let m1 = insert_type modname (join_colons name) d m in
+            collect_types_go rest modname m1
+        ? List:Cons ((Ast:TopLevel:Module (name * body) * _) * rest), modname, m ->
+            let mname = cond (is_empty modname) name (concat modname (concat ":" name)) in
+            let m1 = collect_types_go body mname m in
+            collect_types_go rest modname m1
+        ? List:Cons ((Ast:TopLevel:Bind b * _) * rest), modname, m ->
+            let m1 = collect_alias modname b m in
+            collect_types_go rest modname m1
+        ? List:Cons (_ * rest), modname, m -> collect_types_go rest modname m ;
+;
+
+let type_header_opaque : Ast:TypeHeader -> Bool
+    = @ ? Ast:TypeHeader:TypeHeader (_ * _ * _ * opaque) -> opaque ;
+;
+
+let insert_decl_maybe : String -> String -> Maybe (Int * Ast:Expr * Bool) ->
+        HashMap String (Int * Ast:Expr * Bool) -> HashMap String (Int * Ast:Expr * Bool)
+    = @ ? _, _, Maybe:Nil, m -> m
+        ? modname, name, Maybe:Val decl, m -> insert_type modname name decl m ;
+;
+
+let collect_alias : String -> Ast:Binding -> HashMap String (Int * Ast:Expr * Bool) ->
+        HashMap String (Int * Ast:Expr * Bool)
+    = @ ? modname, Ast:Binding:Binding (name * _ * _ * typ * val * clauses * foreign), m ->
+            let d = binding_decl typ clauses val foreign name in
+            insert_decl_maybe modname name d m ;
+;
+
+let collect_types : List Ast:Item -> HashMap String (Int * Ast:Expr * Bool) ->
+        HashMap String (Int * Ast:Expr * Bool)
+    = @ items, m -> collect_types_go items "" m ;
+;
+
+let binding_foreign : Ast:Binding -> Maybe (String * String)
+    = @ ? Ast:Binding:Binding (_ * _ * _ * _ * _ * _ * foreign) -> foreign ;
+;
+
+let foreign_bindings_go : List Ast:Item -> String -> List (String * Ast:Binding) ->
+        List (String * Ast:Binding)
+    = @ ? [], _, acc -> acc
+        ? List:Cons ((Ast:TopLevel:Module (name * body) * _) * rest), modname, acc ->
+            foreign_bindings_go rest modname (foreign_bindings_go body name acc)
+        ? List:Cons ((Ast:TopLevel:Bind b * _) * rest), modname, acc ->
+            cond (is_some (binding_foreign b))
+                (foreign_bindings_go rest modname (List:Cons ((modname * b) * acc)))
+                (foreign_bindings_go rest modname acc)
+        ? List:Cons (_ * rest), modname, acc -> foreign_bindings_go rest modname acc ;
+;
+
+let foreign_bindings : List Ast:Item -> List (String * Ast:Binding)
+    = @ items -> reverse (foreign_bindings_go items "" []) ;
+;
+
+# ---- resolver ----
+
+let e_and_then : [a : Type] -> [b : Type] -> (a -> Either String b) -> Either String a -> Either String b
+    = @ ? f, Either:Right x -> f x
+        ? _, Either:Left e -> Either:Left e ;
+;
+
+let is_char_expr : Ast:Expr -> Bool
+    = @ ? Ast:Expr:CharT -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_char_ty : HashMap String (Int * Ast:Expr * Bool) -> Ast:Expr -> Bool
+    = @ types, t -> is_char_expr (expand types t) ;
+;
+
+let is_bool_ctors : List String -> Bool
+    = @ ? List:Cons ("False" * List:Cons ("True" * [])) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let field_cty : CTy -> Either String CTy
+    = @ ? CTy:CStr -> Either:Left "a struct field cannot be a String, Unit or a function"
+        ? CTy:CUnit -> Either:Left "a struct field cannot be a String, Unit or a function"
+        ? CTy:CCallback _ -> Either:Left "a struct field cannot be a String, Unit or a function"
+        ? c -> Either:Right c ;
+;
+
+let second_field : CTy -> List CTy -> Either String (List CTy)
+    = @ ? CTy:CStruct rest, fields -> Either:Right (append fields rest)
+        ? CTy:CStr, _ -> Either:Left "a struct field cannot be a String, Unit or a function"
+        ? CTy:CUnit, _ -> Either:Left "a struct field cannot be a String, Unit or a function"
+        ? CTy:CCallback _, _ -> Either:Left "a struct field cannot be a String, Unit or a function"
+        ? c, fields -> Either:Right (append fields [c]) ;
+;
+
+let ptr_pointee : Either String CTy -> Maybe CTy
+    = @ ? Either:Left _ -> Maybe:Nil
+        ? Either:Right (CTy:CStr) -> Maybe:Nil
+        ? Either:Right (CTy:CUnit) -> Maybe:Nil
+        ? Either:Right (CTy:CCallback _) -> Maybe:Nil
+        ? Either:Right c -> Maybe:Val c ;
+;
+
+let funptr_cty : Either String CTy -> Either String CTy
+    = @ ? Either:Left e -> Either:Left e
+        ? Either:Right (CTy:CCallback sig) -> Either:Right (CTy:CFun sig)
+        ? Either:Right _ -> Either:Left "`FunPtr` takes a function type, `FunPtr (a -> IO b)`" ;
+;
+
+let list_arg : HashMap String (Int * Ast:Expr * Bool) -> Ast:Expr -> Maybe Ast:Expr
+    = @ types, a ->
+        let p = as_tapp (expand types a) in
+        list_arg_tapp types p ;
+;
+
+let list_arg_tapp : HashMap String (Int * Ast:Expr * Bool) -> Maybe (Ast:Expr * Ast:Expr) -> Maybe Ast:Expr
+    = @ ? _, Maybe:Nil -> Maybe:Nil
+        ? types, Maybe:Val (l * x) ->
+            cond (and (eq_tvar l "List") (not (is_char_ty types x)))
+                (Maybe:Val x)
+                Maybe:Nil ;
+;
+
+let io_arg : Ast:Expr -> Maybe Ast:Expr
+    = @ t ->
+        let p = as_tapp t in
+        io_arg_tapp p ;
+;
+
+let io_arg_tapp : Maybe (Ast:Expr * Ast:Expr) -> Maybe Ast:Expr
+    = @ ? Maybe:Nil -> Maybe:Nil
+        ? Maybe:Val (h * r) -> cond (eq_tvar h "IO") (Maybe:Val r) Maybe:Nil ;
+;
+
+let import_param : CTy -> Either String CTy
+    = @ ? CTy:CUnit ->
+            Either:Left "a C function without parameters is declared as just `IO t`, with no `Unit ->`"
+        ? c -> Either:Right c ;
+;
+
+let sig_done_maybe : (Ast:Expr -> Int -> Either String CTy) -> Maybe Ast:Expr ->
+        List CTy -> Either String (List CTy * CTy)
+    = @ ? vrec, Maybe:Val r, acc -> e_and_then (@ ret -> Either:Right (reverse acc * ret) ;) (vrec r 0)
+        ? _, Maybe:Nil, _ ->
+            Either:Left "a foreign function must return `IO t`: C code may have side effects" ;
+;
+
+let sig_done : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> List CTy -> Either String (List CTy * CTy)
+    = @ types, vrec, t, acc -> sig_done_maybe vrec (io_arg (expand types t)) acc ;
+;
+let sig_var : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        (Ast:Expr -> Either String (List CTy)) -> List CTy -> Ast:Expr -> Ast:Expr -> Maybe Ast:Expr ->
+        Either String (List CTy * CTy)
+    = @ ? types, vrec, alts, _, _, _, Maybe:Nil ->
+            Either:Left "unused"
+        ? types, vrec, alts, acc, a, b, Maybe:Val x ->
+            cond (is_empty acc)
+                (Either:Left "a variadic function needs at least one fixed parameter before the list")
+                (cond (is_some (as_fn (expand types b)))
+                    (Either:Left "the variadic list must be the last parameter")
+                    (e_and_then (@ xs -> sig_done types vrec b (append acc [CTy:CVa xs]) ;)
+                        (alts x))) ;
+;
+
+let sig_fn_go : (Ast:Expr -> List CTy -> Int -> Either String (List CTy * CTy)) ->
+        HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        (Ast:Expr -> Either String (List CTy)) -> List CTy -> Int -> Ast:Expr -> Ast:Expr -> Maybe Ast:Expr ->
+        Either String (List CTy * CTy)
+    = @ ? rec, types, vrec, alts, acc, n, a, b, Maybe:Nil ->
+            e_and_then (@ c -> e_and_then (@ c2 -> rec b (append acc [c2]) (add n 1) ;)
+                (import_param c) ;) (vrec a 0)
+        ? rec, types, vrec, alts, acc, n, a, b, Maybe:Val x ->
+            sig_var types vrec alts acc a b (Maybe:Val x) ;
+;
+
+let sig_pair_go : (Ast:Expr -> List CTy -> Int -> Either String (List CTy * CTy)) ->
+        HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        (Ast:Expr -> Either String (List CTy)) -> Ast:Expr -> List CTy -> Int ->
+        Maybe (Ast:Expr * Ast:Expr) -> Either String (List CTy * CTy)
+    = @ ? rec, types, vrec, alts, t, _, _, Maybe:Nil -> sig_done types vrec t []
+        ? rec, types, vrec, alts, _, acc, n, Maybe:Val (a * b) ->
+            sig_fn_go rec types vrec alts acc n a b (list_arg types a) ;
+;
+
+let sig_go : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        (Ast:Expr -> Either String (List CTy)) -> Ast:Expr -> List CTy -> Int ->
+        Either String (List CTy * CTy)
+    = @ types, vrec, alts, t0, acc, n ->
+        cond (gre n 64)
+            (Either:Left "too many parameters")
+            (let t = expand types t0 in
+             sig_pair_go (@ tt, aa, nn -> sig_go types vrec alts tt aa nn ;) types vrec alts t acc n (as_fn t)) ;
+;
+
+let flatten_plus : Ast:Expr -> List Ast:Expr -> List Ast:Expr
+    = @ ? Ast:Expr:Plus (a * b), acc -> flatten_plus a (flatten_plus b acc)
+        ? t, acc -> List:Cons (t * acc) ;
+;
+
+let bad_variadic_cty : CTy -> Bool
+    = @ ? CTy:CStruct _ -> Bool:True
+        ? CTy:CUnit -> Bool:True
+        ? CTy:CCallback _ -> Bool:True
+        ? CTy:CVa _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let alt_cty : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> Ast:Expr -> Either String CTy
+    = @ types, vrec, c, p ->
+        cond (is_char_ty types p)
+            (Either:Right (CTy:CInt (32 * Bool:True)))
+            (vrec p 0) ;
+;
+
+let variadic_alt : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> Either String CTy
+    = @ types, vrec, alt ->
+        let tp = as_tapp alt in
+        variadic_alt_tapp types vrec tp ;
+;
+
+let variadic_alt_tapp : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Maybe (Ast:Expr * Ast:Expr) -> Either String CTy
+    = @ ? _, _, Maybe:Nil -> Either:Left "the variadic arguments are a `List a`"
+        ? types, vrec, Maybe:Val (c * p) ->
+            variadic_alt_ctor types vrec c p (as_tvar c) ;
+;
+
+let variadic_alt_check : String -> CTy -> Either String CTy
+    = @ ctor, ty ->
+        cond (bad_variadic_cty ty)
+            (Either:Left "a variadic constructor field cannot be a struct, Unit, function or variadic list")
+            (Either:Right (CTy:VaAlt (ctor * ty))) ;
+;
+
+let variadic_alt_ctor : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> Ast:Expr -> Maybe String -> Either String CTy
+    = @ ? _, _, _, _, Maybe:Nil -> Either:Left "the variadic arguments are a `List a`"
+        ? types, vrec, _, p, Maybe:Val ctor ->
+            e_and_then (variadic_alt_check ctor) (alt_cty types vrec (Ast:Expr:TVar ctor) p) ;
+;
+
+let variadic_flat_go : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        List Ast:Expr -> List CTy -> Either String (List CTy)
+    = @ ? _, _, [], acc -> Either:Right (reverse acc)
+        ? types, vrec, List:Cons (alt * rest), acc ->
+            e_and_then (@ c -> variadic_flat_go types vrec rest (List:Cons (c * acc)) ;)
+                (variadic_alt types vrec alt) ;
+;
+
+let variadic_decl_maybe : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Maybe (Int * Ast:Expr * Bool) -> Either String (List CTy)
+    = @ ? _, _, Maybe:Nil -> Either:Left "the variadic arguments are a `List a`"
+        ? types, vrec, Maybe:Val (params * body * opaque) ->
+            cond (and (eq params 0) (not opaque))
+                (variadic_flat_go types vrec (flatten_plus body []) [])
+                (Either:Left "the variadic arguments are a `List a`") ;
+;
+
+let variadic_var_maybe : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Maybe String -> Either String (List CTy)
+    = @ ? _, _, Maybe:Nil -> Either:Left "the variadic arguments are a `List a`"
+        ? types, vrec, Maybe:Val name ->
+            variadic_decl_maybe types vrec (lookup_type types name) ;
+;
+
+let variadic_alts : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> Either String (List CTy)
+    = @ types, vrec, t ->
+        let m = as_tvar t in
+        variadic_var_maybe types vrec m ;
+;
+
+# ---- value CTy ----
+
+let maybe_to_either : Maybe CTy -> Either String CTy
+    = @ ? Maybe:Nil -> Either:Left "no C equivalent"
+        ? Maybe:Val c -> Either:Right c ;
+;
+
+let named_ctors_cty : String -> String -> Maybe (List String) -> Either String CTy
+    = @ ? name, _, Maybe:Nil ->
+            Either:Left "this type has no C equivalent: only nullary constructors can be passed as an integer"
+        ? name, short, Maybe:Val ctors ->
+            Either:Right (CTy:CEnum (ctors * [] * and (eq short "Bool") (is_bool_ctors ctors))) ;
+;
+
+let named_plain : Ast:Expr -> String -> Bool -> Either String CTy
+    = @ body, short, opaque ->
+        cond (is_some (builtin short body))
+            (maybe_to_either (builtin short body))
+            (cond (eq short "String")
+                (Either:Right CTy:CStr)
+                (cond opaque
+                    (Either:Left "an extern type only exists behind a pointer")
+                    (named_ctors_cty short short (nullary_ctors body)))) ;
+;
+
+let named_decl : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        String -> Int * Ast:Expr * Bool -> Either String CTy
+    = @ ? types, _, name, (params * body * opaque) ->
+            cond (neq params 0)
+                (Either:Left (concat "the parameterized type `" (concat name "` has no C equivalent")))
+                (named_plain body (short_name name) opaque) ;
+;
+
+let named_lookup : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        String -> Maybe (Int * Ast:Expr * Bool) -> Either String CTy
+    = @ ? _, _, name, Maybe:Nil -> Either:Left (concat "`" (concat name "` has no C equivalent"))
+        ? types, vrec, name, Maybe:Val d -> named_decl types vrec name d ;
+;
+
+let named_var : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Maybe String -> Either String CTy
+    = @ ? _, _, Maybe:Nil -> Either:Left "a type variable has no C equivalent"
+        ? types, vrec, Maybe:Val name ->
+            named_lookup types vrec name (lookup_type types name) ;
+;
+
+let funptr_known : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> Int -> Maybe String -> Either String CTy
+    = @ ? types, vrec, a, depth, Maybe:Val v ->
+            cond (is_some (HashMap:get v types))
+                (funptr_cty (vrec a (add depth 1)))
+                (Either:Right (CTy:CFun (CTy:Sig ([] * CTy:CUnit))))
+        ? _, vrec, a, depth, Maybe:Nil -> funptr_cty (vrec a (add depth 1)) ;
+;
+
+let funptr_cty2 : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> Int -> Either String CTy
+    = @ types, vrec, a, depth ->
+        funptr_known types vrec a depth (as_tvar a) ;
+;
+
+let tapp_value : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> Ast:Expr -> Int -> Either String CTy
+    = @ types, vrec, f, a, depth ->
+        cond (and (eq_tvar f "List") (is_char_ty types a))
+            (Either:Right CTy:CStr)
+            (cond (and (eq_tvar f "FunPtr")
+                       (is_address_decl (maybe_or (0 * Ast:Expr:TVar "" * Bool:False) (lookup_type types "FunPtr")) "Entry"))
+                (funptr_cty2 types vrec a depth)
+                (cond (and (eq_tvar f "Ptr")
+                           (is_address_decl (maybe_or (0 * Ast:Expr:TVar "" * Bool:False) (lookup_type types "Ptr")) "Address"))
+                    (Either:Right (CTy:CPtr (ptr_pointee (vrec a (add depth 1)))))
+                    (cond (eq_tvar f "IO")
+                        (Either:Left "`IO` is only allowed as the final result")
+                        (Either:Left "a parameterized type has no C equivalent")))) ;
+;
+
+let prod_fs : CTy -> List CTy -> Either String CTy
+    = @ fa, fs -> Either:Right (CTy:CStruct (append [fa] fs)) ;
+;
+
+let prod_fb : CTy -> CTy -> Either String CTy
+    = @ fa, fb -> e_and_then (prod_fs fa) (second_field fb []) ;
+;
+
+let prod_after_a : CTy -> (Ast:Expr -> Int -> Either String CTy) -> Ast:Expr -> Int -> Either String CTy
+    = @ fa, vrec, b, depth -> e_and_then (prod_fb fa) (vrec b (add depth 1)) ;
+;
+
+let prod_fc : (Ast:Expr -> Int -> Either String CTy) -> Ast:Expr -> Int -> CTy -> Either String CTy
+    = @ vrec, b, depth, fc -> prod_after_a fc vrec b depth ;
+;
+
+let prod_ca : (Ast:Expr -> Int -> Either String CTy) -> Ast:Expr -> Int -> CTy -> Either String CTy
+    = @ vrec, b, depth, ca -> e_and_then (prod_fc vrec b depth) (field_cty ca) ;
+;
+
+let prod_value : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        Ast:Expr -> Ast:Expr -> Int -> Either String CTy
+    = @ types, vrec, a, b, depth -> e_and_then (prod_ca vrec b depth) (vrec a (add depth 1)) ;
+;
+
+let any_bad_va : List CTy -> Bool
+    = @ ? [] -> Bool:False
+        ? List:Cons (CTy:CVa _ * _) -> Bool:True
+        ? List:Cons (_ * rest) -> any_bad_va rest ;
+;
+
+let fun_finish : List CTy * CTy -> Either String CTy
+    = @ ? (ps * r) ->
+            cond (any_bad_va ps)
+                (Either:Left "a function pointer or callback cannot be variadic")
+                (Either:Right (CTy:CCallback (CTy:Sig (ps * r)))) ;
+;
+
+let fun_value : HashMap String (Int * Ast:Expr * Bool) -> (Ast:Expr -> Int -> Either String CTy) ->
+        (Ast:Expr -> Either String (List CTy)) -> Ast:Expr -> Either String CTy
+    = @ types, vrec, alts, t -> e_and_then fun_finish (sig_go types vrec alts t [] 0) ;
+;
+
+let value_ty : (Ast:Expr -> Int -> Either String CTy) -> HashMap String (Int * Ast:Expr * Bool) ->
+        Ast:Expr -> Int -> Either String CTy
+    = @ ? rec, _, Ast:Expr:IntT, _ -> Either:Right (CTy:CInt (32 * Bool:True))
+        ? rec, _, Ast:Expr:FloatT, _ -> Either:Right CTy:CF64
+        ? rec, _, Ast:Expr:UnitT, _ -> Either:Right CTy:CUnit
+        ? rec, _, Ast:Expr:CharT, _ -> Either:Left "`Char` is a whole code point, not a C `char`: use `Int8`, `UInt8` or `UInt32`"
+        ? rec, types, Ast:Expr:Func (_ * _), _ ->
+            fun_value types rec (@ x -> variadic_alts types rec x ;) (Ast:Expr:Func (Ast:Expr:UnitT * Ast:Expr:UnitT))
+        ? rec, types, Ast:Expr:TProd (a * b), depth -> prod_value types rec a b depth
+        ? rec, types, Ast:Expr:Prod (a * b), depth -> prod_value types rec a b depth
+        ? rec, types, Ast:Expr:TApp (f * a), depth -> tapp_value types rec f a depth
+        ? rec, types, Ast:Expr:App (f * a), depth -> tapp_value types rec f a depth
+        ? rec, types, Ast:Expr:TVar n, _ -> named_var types rec (Maybe:Val n)
+        ? _, _, _, _ -> Either:Left "this type has no C equivalent" ;
+;
+let value : HashMap String (Int * Ast:Expr * Bool) -> Ast:Expr -> Int -> Either String CTy
+    = @ types, t0, depth ->
+        cond (gre depth 32)
+            (Either:Left "this type is recursive, so it has no C layout")
+            (value_ty (@ x, d -> value types x d ;) types (expand types t0) depth) ;
+;
+
+let variadic_alts_cb : HashMap String (Int * Ast:Expr * Bool) ->
+        (Ast:Expr -> Int -> Either String CTy) -> Ast:Expr -> Either String (List CTy)
+    = @ types, rec, t -> variadic_alts types rec t ;
+;
+
+# ---- memory operations and foreign checks ----
+
+let maybe_cty_eq : (CTy -> CTy -> Bool) -> Maybe CTy -> Maybe CTy -> Bool
+    = @ ? _, Maybe:Nil, Maybe:Nil -> Bool:True
+        ? _, Maybe:Val a, Maybe:Val b -> cty_eq a b
+        ? _, _, _ -> Bool:False ;
+;
+
+let cty_list_eq : (CTy -> CTy -> Bool) -> List CTy -> List CTy -> Bool
+    = @ ? _, [], [] -> Bool:True
+        ? rec, List:Cons (a * as), List:Cons (b * bs) ->
+            cond (rec a b) (cty_list_eq rec as bs) Bool:False
+        ? _, _, _ -> Bool:False ;
+;
+
+let ctys_eq : List CTy -> List CTy -> Bool
+    = @ a, b -> cty_list_eq cty_eq a b ;
+;
+
+let cty_eq : CTy -> CTy -> Bool
+    = @ ? CTy:CInt (b1 * s1), CTy:CInt (b2 * s2) -> and (eq b1 b2) (eq s1 s2)
+        ? CTy:CInt64 s1, CTy:CInt64 s2 -> eq s1 s2
+        ? CTy:CF32, CTy:CF32 -> Bool:True
+        ? CTy:CF64, CTy:CF64 -> Bool:True
+        ? CTy:CStr, CTy:CStr -> Bool:True
+        ? CTy:CUnit, CTy:CUnit -> Bool:True
+        ? CTy:CPtr (p1), CTy:CPtr (p2) -> maybe_cty_eq (@ a, b -> cty_eq a b ;) p1 p2
+        ? CTy:CFun s1, CTy:CFun s2 -> cty_eq s1 s2
+        ? CTy:CCallback s1, CTy:CCallback s2 -> cty_eq s1 s2
+        ? CTy:CVa l1, CTy:CVa l2 -> cty_list_eq (@ a, b -> cty_eq a b ;) l1 l2
+        ? CTy:Sig (ps1 * r1), CTy:Sig (ps2 * r2) -> and (ctys_eq ps1 ps2) (cty_eq r1 r2)
+        ? CTy:CEnum (c1 * _ * b1), CTy:CEnum (c2 * _ * b2) -> and (eq c1 c2) (eq b1 b2)
+        ? _, _ -> Bool:False ;
+;
+
+let is_int32 : CTy -> Bool
+    = @ ? CTy:CInt (32 * Bool:True) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_unit_cty : CTy -> Bool
+    = @ ? CTy:CUnit -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_ptr_some : CTy -> Bool
+    = @ ? CTy:CPtr (Maybe:Val _) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_str_cty : CTy -> Bool
+    = @ ? CTy:CStr -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let is_bool_true : Bool -> Bool
+    = @ b -> b ;
+;
+
+let is_ptr_any : CTy -> Bool
+    = @ ? CTy:CPtr _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let cb_ret_matches : CTy -> List CTy -> CTy -> Bool
+    = @ ? CTy:CFun (CTy:Sig (ps2 * r2)), ps, sr -> and (ctys_eq ps ps2) (cty_eq sr r2)
+        ? _, _, _ -> Bool:False ;
+;
+
+let is_memory_op : String -> List CTy -> CTy -> Bool
+    = @ ? "load", List:Cons (CTy:CPtr (Maybe:Val t) * []), r -> cty_eq t r
+        ? "store", List:Cons (CTy:CPtr (Maybe:Val t) * List:Cons (v * [])), r ->
+            and (cty_eq t v) (is_unit_cty r)
+        ? "alloc", List:Cons (n * []), r -> and (is_int32 n) (is_ptr_some r)
+        ? "offset", List:Cons (p * List:Cons (n * [])), r ->
+            and (is_int32 n) (and (is_ptr_some p) (cty_eq p r))
+        ? "string", List:Cons (CTy:CPtr _ * []), r -> is_str_cty r
+        ? "cstring", List:Cons (CTy:CStr * []), r -> is_ptr_any r
+        ? "call", List:Cons (CTy:CFun (CTy:Sig (ps * sr)) * rest), r ->
+            and (ctys_eq ps rest) (cty_eq sr r)
+        ? "callback", List:Cons (CTy:CCallback (CTy:Sig (ps * sr)) * []), r ->
+            cb_ret_matches r ps sr
+        ? "release", List:Cons (CTy:CFun _ * []), r -> is_unit_cty r
+        ? _, _, _ -> Bool:False ;
+;
+
+let callback_ret_ok : CTy -> Bool
+    = @ ? CTy:CUnit -> Bool:True
+        ? CTy:CInt (32 * _) -> Bool:True
+        ? CTy:CF32 -> Bool:True
+        ? CTy:CF64 -> Bool:True
+        ? CTy:CEnum _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let callback_params_ok : List CTy -> Bool
+    = @ ? [] -> Bool:True
+        ? List:Cons (CTy:CStr * _) -> Bool:False
+        ? List:Cons (CTy:CCallback _ * _) -> Bool:False
+        ? List:Cons (CTy:CVa _ * _) -> Bool:False
+        ? List:Cons (_ * rest) -> callback_params_ok rest ;
+;
+
+let callback_ok : CTy -> Bool
+    = @ ? CTy:Sig (ps * r) -> and (callback_params_ok ps) (callback_ret_ok r)
+        ? _ -> Bool:False ;
+;
+
+let check_callback_params : List CTy -> Either String Unit
+    = @ ? [] -> Either:Right unit
+        ? List:Cons (CTy:CCallback _ * rest) ->
+            Either:Left "an Iota function cannot be passed to C directly: make a function pointer with `callback` and pass that, as a `FunPtr`"
+        ? List:Cons (_ * rest) -> check_callback_params rest ;
+;
+
+let check_foreign_params : String -> String -> List CTy -> Either String Unit
+    = @ lib, symbol, params ->
+        cond (and (eq lib "iota") (eq symbol "callback"))
+            (check_callback_params params)
+            (check_callback_params params) ;
+;
+
+let check_foreign_result : CTy -> Either String Unit
+    = @ ? CTy:CCallback _ -> Either:Left "a function cannot be a result: use `FunPtr`"
+        ? CTy:CVa _ -> Either:Left "a function cannot be a result: use `FunPtr`"
+        ? _ -> Either:Right unit ;
+;
+
+let check_foreign_callbacks : String -> String -> List CTy -> Either String Unit
+    = @ lib, symbol, params ->
+        cond (and (eq lib "iota") (eq symbol "callback"))
+            (check_foreign_cb_params params)
+            (check_foreign_params lib symbol params) ;
+;
+
+let check_foreign_cb_params : List CTy -> Either String Unit
+    = @ ? [] -> Either:Right unit
+        ? List:Cons (CTy:CCallback sig * rest) ->
+            cond (callback_ok sig)
+                (check_foreign_cb_params rest)
+                (Either:Left "a callback can only take scalars and return a scalar")
+        ? List:Cons (CTy:CVa _ * rest) ->
+            check_foreign_cb_params rest
+        ? List:Cons (_ * rest) -> check_foreign_cb_params rest ;
+;
+
+let check_foreign_then : CTy -> Unit -> Either String Unit
+    = @ ret, u -> check_foreign_result ret ;
+;
+
+let check_foreign : String -> String -> List CTy -> CTy -> Either String Unit
+    = @ lib, symbol, params, ret ->
+        e_and_then (check_foreign_then ret) (check_foreign_callbacks lib symbol params) ;
+;
+
+# ---- collect ----
+
+let foreign_full_name : String -> Ast:Binding -> String
+    = @ ? modname, Ast:Binding:Binding (name * _ * _ * _ * _ * _ * _) ->
+            concat (cond (is_empty modname) "Prelude" modname) (concat ":" name) ;
+;
+
+let binding_name : Ast:Binding -> String
+    = @ ? Ast:Binding:Binding (name * _ * _ * _ * _ * _ * _) -> name ;
+;
+
+let constraint_ok : Ast:Constraint -> Bool
+    = @ ? Ast:Constraint:Constraint (_ * classes * _ * kind) ->
+            and (is_empty classes) (kind_ok kind) ;
+;
+
+let kind_ok : Maybe Ast:Kind -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? Maybe:Val Ast:Kind:Univ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let constraints_ok : List Ast:Constraint -> Bool
+    = @ ? [] -> Bool:True
+        ? List:Cons (c * rest) -> cond (constraint_ok c) (constraints_ok rest) Bool:False ;
+;
+
+let is_global_ty : HashMap String (Int * Ast:Expr * Bool) -> Ast:Expr -> Bool
+    = @ types, typ ->
+        let t = expand types typ in
+        cond (is_some (as_fn t))
+            Bool:False
+            ((@ ? Maybe:Val (h * _) -> not (eq_tvar h "IO")
+                ? Maybe:Nil -> Bool:True ;) (as_tapp t)) ;
+;
+
+let is_ptr_or_fun : CTy -> Bool
+    = @ ? CTy:CPtr _ -> Bool:True
+        ? CTy:CFun _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let add_foreign : Foreign -> List Foreign -> List Foreign
+    = @ f, out -> List:Cons (f * out) ;
+;
+
+let add_error : String -> List String -> List String
+    = @ e, errs -> List:Cons (e * errs) ;
+;
+
+let global_result : String -> String -> String -> List Foreign -> List String -> Either String CTy ->
+        (List Foreign * List String)
+    = @ ? full, lib, symbol, out, errs, Either:Left m -> (out * add_error m errs)
+        ? full, lib, symbol, out, errs, Either:Right ret ->
+            cond (and (is_ptr_or_fun ret) (not (eq lib "iota")))
+                (add_foreign (Foreign:Foreign (full * lib * symbol * [] * ret * Bool:True)) out * errs)
+                (cond (eq lib "iota")
+                    (out * add_error "the memory operations are load, store, alloc, offset, string, cstring, call, callback and release" errs)
+                    (out * add_error "a foreign value must be a `Ptr t` or a `FunPtr t`, the address of a C variable or function; a C function is declared as `... -> IO t`" errs)) ;
+;
+
+let collect_binding_global : HashMap String (Int * Ast:Expr * Bool) -> String -> String -> String ->
+        Ast:Binding -> List Foreign -> List String -> (List Foreign * List String)
+    = @ types, modname, lib, symbol, b, out, errs ->
+        let full = foreign_full_name modname b in
+        global_result full lib symbol out errs (value types (binding_typ b) 0) ;
+;
+
+let binding_typ : Ast:Binding -> Ast:Typ
+    = @ ? Ast:Binding:Binding (_ * _ * _ * typ * _ * _ * _) -> typ ;
+;
+
+let sig_finish : String -> String -> String -> List CTy -> CTy -> List Foreign -> List String ->
+        Either String Unit -> (List Foreign * List String)
+    = @ ? full, lib, symbol, params, ret, out, errs, Either:Right _ ->
+            (add_foreign (Foreign:Foreign (full * lib * symbol * params * ret * Bool:False)) out * errs)
+        ? full, lib, symbol, params, ret, out, errs, Either:Left m -> (out * add_error m errs) ;
+;
+
+let sig_result : String -> String -> String -> List Foreign -> List String ->
+        Either String (List CTy * CTy) -> (List Foreign * List String)
+    = @ ? full, lib, symbol, out, errs, Either:Left m -> (out * add_error m errs)
+        ? full, lib, symbol, out, errs, Either:Right (params * ret) ->
+            cond (and (eq lib "iota") (not (is_memory_op symbol params ret)))
+                (out * add_error "the memory operations have the wrong type" errs)
+                (sig_finish full lib symbol params ret out errs (check_foreign lib symbol params ret)) ;
+;
+
+let collect_binding_call_sig : HashMap String (Int * Ast:Expr * Bool) -> String -> String -> String ->
+        Ast:Binding -> List Foreign -> List String -> (List Foreign * List String)
+    = @ types, modname, lib, symbol, b, out, errs ->
+        let full = foreign_full_name modname b in
+        let typ = binding_typ b in
+        let res = sig_go types (@ t, d -> value types t d ;) (@ t -> variadic_alts types (@ x, d -> value types x d ;) t ;) typ [] 0 in
+        sig_result full lib symbol out errs res ;
+;
+
+let valid_link : String -> String -> String -> List Ast:Constraint -> Bool
+    = @ symbol, lib, name, constraints ->
+        and (is_c_identifier symbol) (and (is_library_name lib) (constraints_ok constraints)) ;
+;
+
+let link_error : String -> String -> String -> List Ast:Constraint -> List String -> List String
+    = @ symbol, lib, name, constraints, errs ->
+        cond (not (is_c_identifier symbol))
+            (add_error (concat "foreign declaration `" (concat name "`: not a C symbol name")) errs)
+            (cond (not (is_library_name lib))
+                (add_error (concat "foreign declaration `" (concat name "`: not a library name")) errs)
+                (cond (not (constraints_ok constraints))
+                    (add_error (concat "foreign declaration `" (concat name "`: type parameters may only have kind `Type`, and may only appear as `Ptr a`")) errs)
+                    errs)) ;
+;
+
+let collect_link : HashMap String (Int * Ast:Expr * Bool) -> String -> String -> String -> Ast:Binding ->
+        List Foreign -> List String -> (List Foreign * List String)
+    = @ types, modname, lib, symbol, b, out, errs ->
+        let name = binding_name b in
+        let constraints = binding_constraints b in
+        cond (valid_link symbol lib name constraints)
+            (cond (is_global_ty types (binding_typ b))
+                (collect_binding_global types modname lib symbol b out errs)
+                (collect_binding_call_sig types modname lib symbol b out errs))
+            (out * link_error symbol lib name constraints errs) ;
+;
+
+let collect_binding : HashMap String (Int * Ast:Expr * Bool) -> String -> Ast:Binding ->
+        List Foreign -> List String -> (List Foreign * List String)
+    = @ types, modname, b, out, errs ->
+        let link = binding_foreign b in
+        collect_link_maybe types modname b out errs link ;
+;
+
+let collect_link_maybe : HashMap String (Int * Ast:Expr * Bool) -> String -> Ast:Binding ->
+        List Foreign -> List String -> Maybe (String * String) -> (List Foreign * List String)
+    = @ ? _, _, _, out, errs, Maybe:Nil -> (out * errs)
+        ? types, modname, b, out, errs, Maybe:Val (lib * symbol) ->
+            collect_link types modname lib symbol b out errs ;
+;
+
+let binding_constraints : Ast:Binding -> List Ast:Constraint
+    = @ ? Ast:Binding:Binding (_ * _ * constraints * _ * _ * _ * _) -> constraints ;
+;
+
+let collect_bindings_go : HashMap String (Int * Ast:Expr * Bool) -> String -> List (String * Ast:Binding) ->
+        List Foreign -> List String -> (List Foreign * List String)
+    = @ ? _, _, [], out, errs -> (out * errs)
+        ? types, _, List:Cons ((m * b) * rest), out, errs ->
+            let r = collect_binding types m b out errs in
+            collect_bindings_go types "" rest (fst r) (rst r) ;
+;
+
+let collect_go : List Ast:Item -> HashMap String (Int * Ast:Expr * Bool) -> List Foreign -> List String ->
+        Either (List String) (List Foreign)
+    = @ items, types, out, errs ->
+        let decls = foreign_bindings items in
+        let r = collect_bindings_go types "" decls out errs in
+        cond (is_empty (rst r))
+            (Either:Right (reverse (fst r)))
+            (Either:Left (reverse (rst r))) ;
+;
+
+export collect
+let collect : Ast:Program -> Either (List String) (List Foreign)
+    = @ items ->
+        let types = collect_types items HashMap:empty in
+        collect_go items types [] [] ;
+;
+
+export libraries
+let libraries : List (Maybe Foreign) -> List String
+    = @ used ->
+        let all = foldl (@ ? acc, Maybe:Nil -> acc
+                             ? acc, Maybe:Val f -> add_lib f acc ;) [] used in
+        reverse all ;
+;
+
+let add_lib : Foreign -> List String -> List String
+    = @ ? Foreign:Foreign (_ * lib * _ * _ * _ * _), acc ->
+            cond (and (not (eq lib "c"))
+                      (and (not (eq lib "m"))
+                           (and (not (eq lib "iota")) (not (elem lib acc)))))
+                (List:Cons (lib * acc))
+                acc ;
+;
+
+export wrapper_name
+let wrapper_name : Int -> String
+    = @ i -> concat "iota_ffi_" (show i) ;
+;
+
+# ---- C wrapper state ----
+# fields: types, items, pre, post, params, next, structs, slot, uniq
+
+let Wrap : Type
+    = Wrap
+& Wrap : (String * String * String * String * List String * Int * Int * Int * Int) -> Wrap
+;
+
+let wrap_empty : Wrap
+    = Wrap:Wrap ("" * "" * "" * "" * [] * 0 * 0 * 0 * 0) ;
+
+let w_types : Wrap -> String = @ ? Wrap:Wrap (x * _ * _ * _ * _ * _ * _ * _ * _) -> x ;
+;
+let w_items : Wrap -> String = @ ? Wrap:Wrap (_ * x * _ * _ * _ * _ * _ * _ * _) -> x ;
+;
+let w_pre : Wrap -> String = @ ? Wrap:Wrap (_ * _ * x * _ * _ * _ * _ * _ * _) -> x ;
+;
+let w_post : Wrap -> String = @ ? Wrap:Wrap (_ * _ * _ * x * _ * _ * _ * _ * _) -> x ;
+;
+let w_params : Wrap -> List String = @ ? Wrap:Wrap (_ * _ * _ * _ * x * _ * _ * _ * _) -> x ;
+;
+let w_next : Wrap -> Int = @ ? Wrap:Wrap (_ * _ * _ * _ * _ * x * _ * _ * _) -> x ;
+;
+let w_structs : Wrap -> Int = @ ? Wrap:Wrap (_ * _ * _ * _ * _ * _ * x * _ * _) -> x ;
+;
+let w_slot : Wrap -> Int = @ ? Wrap:Wrap (_ * _ * _ * _ * _ * _ * _ * x * _) -> x ;
+;
+let w_uniq : Wrap -> Int = @ ? Wrap:Wrap (_ * _ * _ * _ * _ * _ * _ * _ * x) -> x ;
+;
+
+let set_types : String -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (_ * b * c * d * e * f * g * h * k) -> Wrap:Wrap (x * b * c * d * e * f * g * h * k) ;
+;
+let set_items : String -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (a * _ * c * d * e * f * g * h * k) -> Wrap:Wrap (a * x * c * d * e * f * g * h * k) ;
+;
+let set_pre : String -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (a * b * _ * d * e * f * g * h * k) -> Wrap:Wrap (a * b * x * d * e * f * g * h * k) ;
+;
+let set_post : String -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (a * b * c * _ * e * f * g * h * k) -> Wrap:Wrap (a * b * c * x * e * f * g * h * k) ;
+;
+let set_params : List String -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (a * b * c * d * _ * f * g * h * k) -> Wrap:Wrap (a * b * c * d * x * f * g * h * k) ;
+;
+let set_next : Int -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (a * b * c * d * e * _ * g * h * k) -> Wrap:Wrap (a * b * c * d * e * x * g * h * k) ;
+;
+let set_structs : Int -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (a * b * c * d * e * f * _ * h * k) -> Wrap:Wrap (a * b * c * d * e * f * x * h * k) ;
+;
+let set_slot : Int -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (a * b * c * d * e * f * g * _ * k) -> Wrap:Wrap (a * b * c * d * e * f * g * x * k) ;
+;
+let set_uniq : Int -> Wrap -> Wrap
+    = @ ? x, Wrap:Wrap (a * b * c * d * e * f * g * h * _) -> Wrap:Wrap (a * b * c * d * e * f * g * h * x) ;
+;
+
+let add_pre : String -> Wrap -> Wrap = @ line, w -> set_pre (concat (w_pre w) line) w ;
+;
+let add_post : String -> Wrap -> Wrap = @ line, w -> set_post (concat (w_post w) line) w ;
+;
+let add_items : String -> Wrap -> Wrap = @ line, w -> set_items (concat (w_items w) line) w ;
+;
+let add_types : String -> Wrap -> Wrap = @ line, w -> set_types (concat (w_types w) line) w ;
+;
+
+# ---- list/string helpers ----
+
+let join_sep : String -> List String -> String
+    = @ sep, xs -> Str:join sep xs ;
+;
+
+let concat_map : [a : Type] -> (a -> String) -> List a -> String
+    = @ f, xs -> join_sep "" (map f xs) ;
+;
+
+let range_go : Int -> Int -> List Int -> List Int
+    = @ i, n, acc ->
+        cond (gre i n)
+            (reverse acc)
+            (range_go (add i 1) n (List:Cons (i * acc))) ;
+;
+let iota_range : Int -> List Int = @ n -> range_go 0 n [] ;
+;
+
+let nth_maybe : [a : Type] -> Int -> List a -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? 0, List:Cons (x * _) -> Maybe:Val x
+        ? n, List:Cons (_ * rest) -> cond (ls n 0) Maybe:Nil (nth_maybe (sub n 1) rest) ;
+;
+let nth_val : [a : Type] -> a -> Int -> List a -> a
+    = @ ? d, _, [] -> d
+        ? _, 0, List:Cons (x * _) -> x
+        ? d, n, List:Cons (_ * rest) -> cond (ls n 0) d (nth_val d (sub n 1) rest) ;
+;
+
+let find_pos_go : Int -> List Int -> Int -> Int
+    = @ ? k, [], _ -> 0
+        ? k, List:Cons (t * rest), acc -> cond (eq t k) acc (find_pos_go k rest (add acc 1)) ;
+;
+let int_text : Int -> String = @ n -> show n ;
+;
+let inverse_tags_go : List Int -> Int -> String -> String
+    = @ tags, k, acc ->
+        cond (gre k (len tags))
+            acc
+            (inverse_tags_go tags (add k 1)
+                (concat acc (concat (cond (eq k 0) "" ", ") (int_text (find_pos_go k tags 0))))) ;
+;
+let inverse_tags : List Int -> String
+    = @ tags -> inverse_tags_go tags 0 "" ;
+;
+let show_tags : List Int -> List String = @ tags -> map show tags ;
+;
+
+let list_last : [a : Type] -> List a -> Maybe a
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (x * []) -> Maybe:Val x
+        ? List:Cons (_ * rest) -> list_last rest ;
+;
+let drop_last : [a : Type] -> List a -> List a
+    = @ ? [] -> []
+        ? List:Cons (_ * []) -> []
+        ? List:Cons (x * rest) -> List:Cons (x * drop_last rest) ;
+;
+let is_cva : CTy -> Bool
+    = @ ? CTy:CVa _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+let is_variadic_m : Maybe CTy -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val c -> is_cva c ;
+;
+let is_variadic : List CTy -> Bool
+    = @ params -> is_variadic_m (list_last params) ;
+;
+
+let cty_pointee : CTy -> Maybe CTy
+    = @ ? CTy:CPtr p -> p
+        ? _ -> Maybe:Nil ;
+;
+
+let maybe_list : [a : Type] -> Maybe a -> List a
+    = @ ? Maybe:Nil -> []
+        ? Maybe:Val x -> [x] ;
+;
+
+let drop_first : [a : Type] -> List a -> List a
+    = @ ? [] -> []
+        ? List:Cons (_ * rest) -> rest ;
+;
+
+# ---- C type spelling ----
+
+let wrap_ctype_fields_go
+    : (Wrap -> Int -> CTy -> (Wrap * String)) -> Wrap -> Int -> List CTy -> Int
+      -> List String -> (Wrap * List String)
+    = @ ? ctype, w, i, [], _, acc -> (w * acc)
+        ? ctype, w, i, List:Cons (f * rest), k, acc ->
+            let (w1 * ct) = ctype w i f in
+            let seg = concat ct (concat " f" (concat (show k) ";")) in
+            wrap_ctype_fields_go ctype w1 i rest (add k 1) (append acc [seg]) ;
+;
+
+let wrap_ctype : Wrap -> Int -> CTy -> (Wrap * String)
+    = @ ? w, i, CTy:CInt (bits * signed) ->
+            (w * concat (cond signed "" "u") (concat "int" (concat (show bits) "_t")))
+        ? w, i, CTy:CInt64 signed ->
+            (w * cond signed "int64_t" "uint64_t")
+        ? w, i, CTy:CF32 -> (w * "float")
+        ? w, i, CTy:CF64 -> (w * "double")
+        ? w, i, CTy:CEnum (_ * _ * isb) ->
+            (w * cond isb "bool" "int32_t")
+        ? w, i, CTy:CStr -> (w * "const char *")
+        ? w, i, CTy:CUnit -> (w * "void")
+        ? w, i, CTy:CPtr _ -> (w * "void *")
+        ? w, i, CTy:CFun _ -> (w * "void *")
+        ? w, i, CTy:CCallback _ -> (w * "void *")
+        ? w, i, CTy:CVa _ -> (w * "int32_t")
+        ? w, i, CTy:CStruct fields ->
+            let (w1 * flds) = wrap_ctype_fields_go wrap_ctype w i fields 0 [] in
+            let name = concat "iota_s" (concat (show i) (concat "_" (show (w_structs w1)))) in
+            let w2 = set_structs (add (w_structs w1) 1) w1 in
+            let line = concat "typedef struct { "
+                (concat (join_sep " " flds) (concat " } " (concat name ";\n"))) in
+            (add_types line w2 * name)
+        ? w, _, _ -> (w * "void *") ;
+;
+
+# ---- wrapper parameters and arguments ----
+
+let wrap_param : Wrap -> String -> (Wrap * String)
+    = @ w, c ->
+        let p = concat "a" (show (w_next w)) in
+        let w1 = set_params (append (w_params w) [(concat c (concat " " p))]) w in
+        (set_next (add (w_next w) 1) w1 * p) ;
+;
+
+let wrap_argument_fields_go
+    : (Wrap -> Int -> CTy -> (Wrap * String)) -> Wrap -> Int -> List CTy
+      -> List String -> (Wrap * List String)
+    = @ ? arg, w, i, [], acc -> (w * acc)
+        ? arg, w, i, List:Cons (f * rest), acc ->
+            let (w1 * p) = arg w i f in
+            wrap_argument_fields_go arg w1 i rest (append acc [p]) ;
+;
+
+let wrap_enum_arg : Wrap -> List Int -> Bool -> (Wrap * String)
+    = @ w, tags, isb ->
+        let (w1 * a) = wrap_param w "int32_t" in
+        let tbl = inverse_tags tags in
+        let line = join_sep "" ["\tstatic const int32_t m_", a, "[] = { ", tbl, " };\n"] in
+        let w2 = add_pre line w1 in
+        let idx = join_sep "" ["m_", a, "[", a, "]"] in
+        (w2 * cond isb (concat "(" (concat idx " != 0)")) idx) ;
+;
+
+let wrap_str_arg : Wrap -> (Wrap * String)
+    = @ w ->
+        let (w1 * a) = wrap_param w "void *" in
+        let w2 = add_pre (join_sep "" ["\tchar *s_", a, " = rt_ffi_cstr(", a, ");\n"]) w1 in
+        let w3 = add_post (join_sep "" ["\trt_ffi_free(s_", a, ");\n"]) w2 in
+        (w3 * concat "s_" a) ;
+;
+
+let wrap_struct_arg
+    : (Wrap -> Int -> CTy -> (Wrap * String)) -> Wrap -> Int -> List CTy -> (Wrap * String)
+    = @ arg, w, i, fields ->
+        let (w1 * parts) = wrap_argument_fields_go arg w i fields [] in
+        (w1 * concat "{ " (concat (join_sep ", " parts) " }")) ;
+;
+
+let wrap_argument : Wrap -> Int -> CTy -> (Wrap * String)
+    = @ ? w, i, CTy:CInt (bits * signed) ->
+            let (w1 * ty) = wrap_ctype w i (CTy:CInt (bits * signed)) in
+            let (w2 * a) = wrap_param w1 "int32_t" in
+            (w2 * join_sep "" ["(", ty, ")", a])
+        ? w, i, CTy:CInt64 signed ->
+            let (w1 * ty) = wrap_ctype w i (CTy:CInt64 signed) in
+            let (w2 * hi) = wrap_param w1 "int32_t" in
+            let (w3 * lo) = wrap_param w2 "int32_t" in
+            (w3 * join_sep "" ["(", ty, ")(((uint64_t)(uint32_t)", hi, " << 32) | (uint32_t)", lo, ")"])
+        ? w, i, CTy:CPtr _ ->
+            let (w1 * hi) = wrap_param w "int32_t" in
+            let (w2 * lo) = wrap_param w1 "int32_t" in
+            (w2 * join_sep "" ["(void *)(uintptr_t)(((uint64_t)(uint32_t)", hi, " << 32) | (uint32_t)", lo, ")"])
+        ? w, i, CTy:CFun _ ->
+            let (w1 * hi) = wrap_param w "int32_t" in
+            let (w2 * lo) = wrap_param w1 "int32_t" in
+            (w2 * join_sep "" ["(void *)(uintptr_t)(((uint64_t)(uint32_t)", hi, " << 32) | (uint32_t)", lo, ")"])
+        ? w, i, CTy:CCallback _ -> wrap_param w "void *"
+        ? w, i, CTy:CVa _ ->
+            let (w1 * xx) = wrap_param w "int32_t" in
+            (w1 * "0")
+        ? w, i, CTy:CF32 ->
+            let (w1 * a) = wrap_param w "double" in
+            (w1 * concat "(float)" a)
+        ? w, i, CTy:CF64 -> wrap_param w "double"
+        ? w, i, CTy:CEnum (_ * tags * isb) -> wrap_enum_arg w tags isb
+        ? w, i, CTy:CStr -> wrap_str_arg w
+        ? w, i, CTy:CStruct fields -> wrap_struct_arg wrap_argument w i fields
+        ? w, i, CTy:CUnit -> (w * "")
+        ? w, _, _ -> (w * "") ;
+;
+
+# ---- memory operations ----
+
+let va_push_expr : CTy -> String -> String
+    = @ ? CTy:CF32, a1 -> concat "iota_va_push_d(" (concat a1 ")")
+        ? CTy:CF64, a1 -> concat "iota_va_push_d(" (concat a1 ")")
+        ? CTy:CStr, a1 -> concat "iota_va_push_s(" (concat a1 ")")
+        ? CTy:CPtr _, a1 -> concat "iota_va_push_i((int64_t)(intptr_t)(" (concat a1 "))")
+        ? CTy:CFun _, a1 -> concat "iota_va_push_i((int64_t)(intptr_t)(" (concat a1 "))")
+        ? _, a1 -> concat "iota_va_push_i((int64_t)(" (concat a1 "))") ;
+;
+
+let wrap_memory_op
+    : Wrap -> Int -> String -> CTy
+      -> List CTy -> List String -> List String -> String -> (Wrap * String)
+    = @ ? w, i, _, ret_cty, _, args, _, "load" ->
+            let (w1 * rt) = wrap_ctype w i ret_cty in
+            (w1 * join_sep "" ["*(", rt, " *)rt_ffi_deref(", nth_val "" 0 args, ")"])
+        ? w, i, _, _, _, args, arg_tys, "store" ->
+            (w * join_sep "" ["*(", nth_val "" 1 arg_tys, " *)rt_ffi_deref(", nth_val "" 0 args,
+                ") = ", nth_val "" 1 args])
+        ? w, i, _, ret_cty, _, args, _, "alloc" ->
+            let pointee = nth_val (CTy:CUnit) 0 (maybe_list (cty_pointee ret_cty)) in
+            let (w1 * t) = wrap_ctype w i pointee in
+            (w1 * join_sep "" ["rt_ffi_alloc(", nth_val "" 0 args, ", sizeof(", t, "))"])
+        ? w, i, _, ret_cty, _, args, _, "offset" ->
+            let pointee = nth_val (CTy:CUnit) 0 (maybe_list (cty_pointee ret_cty)) in
+            let (w1 * t) = wrap_ctype w i pointee in
+            (w1 * join_sep "" ["(void *)((", t, " *)", nth_val "" 0 args, " + ", nth_val "" 1 args, ")"])
+        ? w, i, _, _, _, args, _, "string" ->
+            (w * concat "(const char *)" (nth_val "" 0 args))
+        ? w, i, _, _, _, args, _, "cstring" ->
+            (set_post "" w * nth_val "" 0 args)
+        ? w, i, _, ret_cty, _, args, arg_tys, "call" ->
+            let (w1 * retstr) = wrap_ctype w i ret_cty in
+            let rest = drop_first arg_tys in
+            let types = cond (is_empty rest) "void" (join_sep ", " rest) in
+            let cargs = join_sep ", " (drop_first args) in
+            (w1 * join_sep "" ["((", retstr, " (*)(", types, "))rt_ffi_deref(", nth_val "" 0 args, "))(", cargs, ")"])
+        ? w, i, _, _, _, args, _, "callback" ->
+            (w * join_sep "" ["iota_cb_new", show i, "(", nth_val "" 0 args, ")"])
+        ? w, i, _, _, _, args, _, "release" ->
+            (w * concat "iota_cb_release(" (concat (nth_val "" 0 args) ")"))
+        ? w, i, _, _, _, _, _, "va_begin" ->
+            (w * "iota_va_begin()")
+        ? w, i, _, _, params2, args, _, "va_push" ->
+            let p2 = nth_val (CTy:CUnit) 1 params2 in
+            let a1 = nth_val "" 1 args in
+            (w * va_push_expr p2 a1)
+        ? w, _, _, _, _, _, _, _ -> (w * "") ;
+;
+
+# ---- trampolines ----
+
+let leaf_types : CTy -> List String
+    = @ ? CTy:CStruct fields -> concat_list (map leaf_types fields)
+        ? CTy:CInt64 _ -> ["int32_t", "int32_t"]
+        ? CTy:CPtr _ -> ["int32_t", "int32_t"]
+        ? CTy:CFun _ -> ["int32_t", "int32_t"]
+        ? CTy:CF32 -> ["double"]
+        ? CTy:CF64 -> ["double"]
+        ? _ -> ["int32_t"] ;
+;
+let concat_list : List (List String) -> List String
+    = @ ? [] -> []
+        ? List:Cons (x * rest) -> append x (concat_list rest) ;
+;
+
+let wrap_leaves_fields
+    : (Wrap -> Int -> String -> CTy -> List String -> (Wrap * List String))
+      -> Wrap -> Int -> String -> List CTy -> Int -> List String -> (Wrap * List String)
+    = @ ? leaves, w, i, v, [], _, acc -> (w * acc)
+        ? leaves, w, i, v, List:Cons (f * rest), k, acc ->
+            let vk = concat v (concat ".f" (show k)) in
+            let (w1 * ls) = leaves w i vk f [] in
+            wrap_leaves_fields leaves w1 i v rest (add k 1) (append acc ls) ;
+;
+
+let wrap_leaves : Wrap -> Int -> String -> CTy -> List String -> (Wrap * List String)
+    = @ ? w, i, v, CTy:CStruct fields, out -> wrap_leaves_fields wrap_leaves w i v fields 0 []
+        ? w, i, v, CTy:CInt64 _, out ->
+            let hi = join_sep "" ["(int32_t)((uint64_t)(", v, ") >> 32)"] in
+            let lo = join_sep "" ["(int32_t)(uint32_t)(uint64_t)(", v, ")"] in
+            (w * [hi, lo])
+        ? w, i, v, CTy:CPtr _, out ->
+            let hi = join_sep "" ["(int32_t)((uint64_t)(uintptr_t)(", v, ") >> 32)"] in
+            let lo = join_sep "" ["(int32_t)(uint32_t)(uint64_t)(uintptr_t)(", v, ")"] in
+            (w * [hi, lo])
+        ? w, i, v, CTy:CFun _, out ->
+            let hi = join_sep "" ["(int32_t)((uint64_t)(uintptr_t)(", v, ") >> 32)"] in
+            let lo = join_sep "" ["(int32_t)(uint32_t)(uint64_t)(uintptr_t)(", v, ")"] in
+            (w * [hi, lo])
+        ? w, i, v, CTy:CF32, out -> (w * [concat "(double)(" (concat v ")")])
+        ? w, i, v, CTy:CF64, out -> (w * [concat "(double)(" (concat v ")")])
+        ? w, i, v, CTy:CEnum (ctors * tags * isb), out ->
+            let n = w_uniq w in
+            let fn = concat "iota_en" (concat (show i) (concat "_" (show n))) in
+            let line = join_sep "" ["static int32_t ", fn,
+                "(int32_t d) {\n\tstatic const int32_t t[] = { ", join_sep ", " (show_tags tags),
+                " };\n\tif ((uint32_t)d >= ", show (len tags),
+                "u) rt_fail(\"iota: a callback was given a value that is not a constructor of its type\");\n\treturn t[d];\n}\n"] in
+            let w1 = set_uniq (add n 1) (add_items line w) in
+            (w1 * [concat fn (concat "((int32_t)(" (concat v "))"))])
+        ? w, i, v, _, out -> (w * [concat "(int32_t)(" (concat v ")")]) ;
+;
+
+let wrap_ctypes_pool : Wrap -> Int -> List CTy -> List String -> (Wrap * List String)
+    = @ ? w, i, [], acc -> (w * reverse acc)
+        ? w, i, List:Cons (p * rest), acc ->
+            let (w1 * t) = wrap_ctype w i p in
+            wrap_ctypes_pool w1 i rest (List:Cons (t * acc)) ;
+;
+
+let map_idx_ptys : List String -> Int -> List String -> List String
+    = @ ? [], _, acc -> reverse acc
+        ? List:Cons (t * rest), j, acc ->
+            map_idx_ptys rest (add j 1) (List:Cons (concat t (concat " p" (show j)) * acc)) ;
+;
+let callback_params_str : List String -> String
+    = @ ptys ->
+        let ps = map_idx_ptys ptys 0 [] in
+        cond (is_empty ps) "void" (join_sep ", " ps) ;
+;
+
+let callback_ret_case : Wrap -> Int -> CTy -> String -> (Wrap * String * String)
+    = @ ? w, i, CTy:CUnit, rty -> (w * "void" * "")
+        ? w, i, CTy:CF32, rty -> (w * "double" * concat "(" (concat rty ")"))
+        ? w, i, CTy:CF64, rty -> (w * "double" * concat "(" (concat rty ")"))
+        ? w, i, CTy:CEnum (ctors * tags * isb), rty ->
+            let tbl = inverse_tags tags in
+            let fn = concat "iota_er" (show i) in
+            let ret_expr = cond isb "(t[tag] != 0)" "t[tag]" in
+            let line = join_sep "" ["static ", rty, " ", fn,
+                "(int32_t tag) {\n\tstatic const int32_t t[] = { ", tbl,
+                " };\n\tif ((uint32_t)tag >= ", show (len tags),
+                "u) rt_fail(\"iota: a callback returned a value that is not a constructor of its type\");\n\treturn ",
+                ret_expr, ";\n}\n"] in
+            (add_items line w * "int32_t" * fn)
+        ? w, i, _, rty -> (w * "int32_t" * concat "(" (concat rty ")")) ;
+;
+
+let callback_ret_info : Wrap -> Int -> CTy -> String -> (Wrap * String * String)
+    = @ w, i, ret, rty -> callback_ret_case w i ret rty ;
+;
+
+let callback_param_leaves : Wrap -> Int -> List CTy -> Int -> List String -> (Wrap * List String)
+    = @ ? w, i, [], _, acc -> (w * acc)
+        ? w, i, List:Cons (p * rest), j, acc ->
+            let (w1 * ls) = wrap_leaves w i (concat "p" (show j)) p [] in
+            callback_param_leaves w1 i rest (add j 1) (append acc ls) ;
+;
+
+let comma_prefix : String -> String = @ x -> concat ", " x ;
+;
+let cb_table_entry : Int -> Int -> String = @ i, k -> concat "(void *)iota_tr" (concat (show i) (concat "_" (show k))) ;
+;
+let cb_table_entries : Int -> Int -> List String -> List String
+    = @ i, k, acc ->
+        cond (gre k 32)
+            (reverse acc)
+            (cb_table_entries i (add k 1) (List:Cons (cb_table_entry i k * acc))) ;
+;
+let callback_call_form : CTy -> String -> String -> String
+    = @ ? CTy:CUnit, conv, call0 -> concat call0 ";"
+        ? _, conv, call0 -> concat "return " (concat conv (concat "(" (concat call0 ");"))) ;
+;
+
+let callback_tramps : Wrap -> Int -> List CTy -> List String -> CTy -> String -> String -> Int -> List String -> (Wrap * List String)
+    = @ w, i, params, ptys, ret, rty, conv, k, acc ->
+        cond (gre k 32)
+            (w * reverse acc)
+            (let (w1 * leaves) = callback_param_leaves w i params 0 [] in
+             let args = concat_map comma_prefix leaves in
+             let call0 = concat "iota_cb" (concat (show i) (concat "(c" (concat args ")"))) in
+             let call = callback_call_form ret conv call0 in
+             let body = concat "\tvoid *c = iota_cbclo" (concat (show i)
+                 (concat "[" (concat (show k) (concat "];\n\tif (!c) rt_fail(\"iota: a callback was called after it was released\");\n\t"
+                 (concat call "\n"))))) in
+             let fn = concat "static " (concat rty (concat " iota_tr" (concat (show i)
+                 (concat "_" (concat (show k) (concat "(" (concat (callback_params_str ptys) (concat ") {\n" (concat body "}\n"))))))))) in
+             callback_tramps w1 i params ptys ret rty conv (add k 1) (List:Cons (fn * acc))) ;
+;
+
+let cb_table_string_go : Int -> Int -> String -> String
+    = @ i, k, acc ->
+        cond (gre k 32)
+            acc
+            (cb_table_string_go i (add k 1) (concat acc (concat (cond (eq k 0) "" ", ") (cb_table_entry i k)))) ;
+;
+let cb_table_string : Int -> String = @ i -> cb_table_string_go i 0 "" ;
+;
+
+let wrap_callback_pool : Wrap -> Int -> List CTy -> CTy -> Wrap
+    = @ w0, i, params, ret ->
+        let (w1 * ptys) = wrap_ctypes_pool w0 i params [] in
+        let (w2 * rty) = wrap_ctype w1 i ret in
+        let leaf_tys = concat_list (map leaf_types params) in
+        let (w3 * lret * conv) = callback_ret_info w2 i ret rty in
+        let leaf_sfx = concat_map comma_prefix leaf_tys in
+        let line = join_sep "" ["extern ", lret, " iota_cb", show i, "(void *", leaf_sfx,
+            ");\nstatic void *iota_cbclo", show i, "[32];\n"] in
+        let w4 = add_items line w3 in
+        let (w5 * trs) = callback_tramps w4 i params ptys ret rty conv 0 [] in
+        let w6 = add_items (join_sep "" trs) w5 in
+        let table = cb_table_string i in
+        let table_line = join_sep "" ["static void *const iota_cbtab", show i, "[32] = { ", table,
+            " };\nstatic void *iota_cb_new", show i, "(void *clo) {\n\tfor (int k = 0; k < 32; k++) {\n\t\tif (!iota_cbclo",
+            show i, "[k]) { iota_cbclo", show i, "[k] = clo; return iota_cbtab", show i,
+            "[k]; }\n\t}\n\trt_fail(\"iota: too many live callbacks for one declaration (32): release the ones that are done\");\n\t__builtin_unreachable();\n}\n"] in
+        add_items table_line w6 ;
+;
+
+# ---- results ----
+
+let wrap_store_fields : (Wrap -> String -> CTy -> String -> Wrap)
+      -> Wrap -> String -> List CTy -> String -> Int -> Wrap
+    = @ ? store, w, v, [], _, _ -> w
+        ? store, w, v, List:Cons (f * rest), symbol, k ->
+            let vk = concat v (concat ".f" (show k)) in
+            wrap_store_fields store (store w vk f symbol) v rest symbol (add k 1) ;
+;
+
+let wrap_tag_of : Wrap -> String -> List Int -> String -> (Wrap * String)
+    = @ w, v, tags, symbol ->
+        let k = w_slot w in
+        let line = join_sep "" ["\tstatic const int32_t t", show k, "[] = { ",
+            join_sep ", " (show_tags tags), " };\n"] in
+        let chk = join_sep "" ["\tif ((uint32_t)(", v, ") >= ", show (len tags),
+            "u) rt_fail(\"iota: ", symbol, " returned a value that is not a constructor of its result type\");\n"] in
+        let w1 = set_slot (add k 1) (add_post line (add_post chk w)) in
+        (w1 * join_sep "" ["t", show k, "[(int32_t)(", v, ")]"]) ;
+;
+
+let wrap_store : Wrap -> String -> CTy -> String -> Wrap
+    = @ ? w, v, CTy:CStruct fields, symbol -> wrap_store_fields (@ w2, v2, t2, s2 -> wrap_store w2 v2 t2 s2 ;) w v fields symbol 0
+        ? w, v, CTy:CInt64 _, symbol ->
+            let k = w_slot w in
+            let bits = concat "(uint64_t)(" (concat v ")") in
+            let line = concat "\tout[" (concat (show k) (concat "].i = (int32_t)(" (concat bits
+                (concat " >> 32);\n\tout[" (concat (show (add k 1)) (concat "].i = (int32_t)(uint32_t)" (concat bits ";\n"))))))) in
+            set_slot (add k 2) (add_post line w)
+        ? w, v, CTy:CPtr _, symbol ->
+            let k = w_slot w in
+            let bits = concat "(uint64_t)(uintptr_t)(" (concat v ")") in
+            let line = concat "\tout[" (concat (show k) (concat "].i = (int32_t)(" (concat bits
+                (concat " >> 32);\n\tout[" (concat (show (add k 1)) (concat "].i = (int32_t)(uint32_t)" (concat bits ";\n"))))))) in
+            set_slot (add k 2) (add_post line w)
+        ? w, v, CTy:CFun _, symbol ->
+            let k = w_slot w in
+            let bits = concat "(uint64_t)(uintptr_t)(" (concat v ")") in
+            let line = concat "\tout[" (concat (show k) (concat "].i = (int32_t)(" (concat bits
+                (concat " >> 32);\n\tout[" (concat (show (add k 1)) (concat "].i = (int32_t)(uint32_t)" (concat bits ";\n"))))))) in
+            set_slot (add k 2) (add_post line w)
+        ? w, v, CTy:CF32, symbol ->
+            let k = w_slot w in
+            let line = concat "\tout[" (concat (show k) (concat "].f = " (concat v ";\n"))) in
+            set_slot (add k 1) (add_post line w)
+        ? w, v, CTy:CF64, symbol ->
+            let k = w_slot w in
+            let line = concat "\tout[" (concat (show k) (concat "].f = " (concat v ";\n"))) in
+            set_slot (add k 1) (add_post line w)
+        ? w, v, CTy:CEnum (ctors * tags * isb), symbol ->
+            let (w1 * tag) = wrap_tag_of w v tags symbol in
+            let k = w_slot w1 in
+            let line = concat "\tout[" (concat (show k) (concat "].i = " (concat tag ";\n"))) in
+            set_slot (add k 1) (add_post line w1)
+        ? w, v, _, _ ->
+            let k = w_slot w in
+            let line = concat "\tout[" (concat (show k) (concat "].i = (int32_t)(" (concat v ");\n"))) in
+            set_slot (add k 1) (add_post line w) ;
+;
+
+# ---- variadic dispatch ----
+
+let pow2 : Int -> Int
+    = @ n -> cond (lse n 0) 1 (mul 2 (pow2 (sub n 1))) ;
+;
+let bit_set : Int -> Int -> Bool
+    = @ mask, k -> gre (mod mask (mul 2 (pow2 k))) (pow2 k) ;
+;
+
+let va_args_go : Int -> Int -> String -> Int -> String -> String
+    = @ n, mask, prefix, k, acc ->
+        cond (gre k n)
+            acc
+            (let arg = cond (bit_set mask k)
+                (concat "iota_va.d[" (concat (show k) "]"))
+                (concat "iota_va.i[" (concat (show k) "]")) in
+             va_args_go n mask prefix (add k 1) (concat acc (concat ", " arg))) ;
+;
+let va_args : Int -> Int -> String -> String
+    = @ n, mask, prefix -> va_args_go n mask prefix 0 prefix ;
+;
+let va_case : Int -> Int -> Int -> String -> String -> String
+    = @ i, n, mask, ret, names ->
+        let args = va_args n mask names in
+        let call = concat "iota_c" (concat (show i) (concat "(" (concat args ")"))) in
+        cond (eq ret "void")
+            (concat "\tcase " (concat (show (add (mul n 256) mask)) (concat ": " (concat call "; return;\n"))))
+            (concat "\tcase " (concat (show (add (mul n 256) mask)) (concat ": return " (concat call ";\n")))) ;
+;
+let va_masks : Int -> Int -> Int -> String -> String -> String -> String
+    = @ i, n, mask, ret, names, acc ->
+        cond (gre mask (pow2 n))
+            acc
+            (va_masks i n (add mask 1) ret names (concat acc (va_case i n mask ret names))) ;
+;
+let va_ns : Int -> Int -> String -> String -> String -> String
+    = @ i, n, ret, names, acc ->
+        cond (gre n (add va_max 1))
+            acc
+            (va_ns i (add n 1) ret names (va_masks i n 0 ret names acc)) ;
+;
+let va_indexed_names : List String -> Int -> List String -> List String
+    = @ ? [], _, acc -> reverse acc
+        ? List:Cons (t * rest), k, acc ->
+            va_indexed_names rest (add k 1) (List:Cons (concat t (concat " b" (show k)) * acc)) ;
+;
+let va_call_names : List String -> Int -> List String -> List String
+    = @ ? [], _, acc -> reverse acc
+        ? List:Cons (_ * rest), k, acc ->
+            va_call_names rest (add k 1) (List:Cons (concat "b" (show k) * acc)) ;
+;
+let va_dispatch : Int -> String -> List String -> String
+    = @ i, ret, fixed ->
+        let params = join_sep ", " (va_indexed_names fixed 0 []) in
+        let names = join_sep ", " (va_call_names fixed 0 []) in
+        let head = join_sep "" ["static ", ret, " iota_va", show i, "(", params,
+            ") {\n\tswitch ((iota_va.n << 8) | iota_va.mask) {\n"] in
+        let cases = va_ns i 0 ret names "" in
+        concat head (concat cases "\t}\n\trt_fail(\"iota: corrupt variadic argument frame\");\n\t__builtin_unreachable();\n}\n") ;
+;
+
+# ---- one wrapper ----
+
+let ex_cast : CTy -> String -> String -> String
+    = @ ? CTy:CStruct _, ty, ex -> concat "(" (concat ty (concat ")" ex))
+        ? _, _, ex -> ex ;
+;
+
+let wrapper_build_args_go
+    : Wrap -> Int -> List CTy -> Int -> List String -> List String
+      -> (Wrap * List String * List String)
+    = @ ? w, i, [], _, acc_args, acc_tys -> (w * reverse acc_args * reverse acc_tys)
+        ? w, i, List:Cons (p * rest), k, acc_args, acc_tys ->
+            let (w1 * ty) = wrap_ctype w i p in
+            let (w2 * ex) = wrap_argument w1 i p in
+            let ex2 = ex_cast p ty ex in
+            wrapper_build_args_go w2 i rest (add k 1) (List:Cons (ex2 * acc_args)) (List:Cons (ty * acc_tys)) ;
+;
+
+let wrapper_build_args : Wrap -> Int -> List CTy -> Int -> List String -> List String
+      -> (Wrap * List String * List String)
+    = @ w, i, params, k, args, tys -> wrapper_build_args_go w i params k args tys ;
+;
+
+let foreign_is_mem : String -> String -> List CTy -> CTy -> Bool
+    = @ lib, symbol, params, ret -> and (eq lib "iota") (is_memory_op symbol params ret) ;
+;
+
+let cty_is_out : CTy -> Bool
+    = @ ? CTy:CStruct _ -> Bool:True
+        ? CTy:CInt64 _ -> Bool:True
+        ? CTy:CPtr _ -> Bool:True
+        ? CTy:CFun _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let result_form_scalar : Wrap -> Int -> CTy -> String -> String -> (Wrap * String * String)
+    = @ ? w, i, CTy:CF32, ret_c, call ->
+            let w1 = add_pre (join_sep "" ["\tdouble r = ", call, ";\n"]) w in
+            (w1 * "double" * "\treturn r;\n")
+        ? w, i, CTy:CF64, ret_c, call ->
+            let w1 = add_pre (join_sep "" ["\tdouble r = ", call, ";\n"]) w in
+            (w1 * "double" * "\treturn r;\n")
+        ? w, i, CTy:CInt _, ret_c, call ->
+            let w1 = add_pre (join_sep "" ["\tint32_t r = (int32_t)", call, ";\n"]) w in
+            (w1 * "int32_t" * "\treturn r;\n")
+        ? w, i, CTy:CEnum (_ * tags * _), ret_c, call ->
+            let w1 = add_pre (join_sep "" ["\t", ret_c, " r = ", call, ";\n"]) w in
+            let (w2 * tag) = wrap_tag_of w1 "r" tags "a foreign function" in
+            (w2 * "int32_t" * join_sep "" ["\treturn ", tag, ";\n"])
+        ? w, _, _, _, _ -> (w * "void" * "") ;
+;
+
+let result_form_match : Wrap -> Int -> String -> String -> List CTy -> CTy -> String -> String -> (Wrap * String * String)
+    = @ ? w, i, lib, symbol, params, CTy:CUnit, ret_c, call ->
+            (add_pre (concat "\t" (concat call ";\n")) w * "void" * "")
+        ? w, i, lib, symbol, params, CTy:CStr, ret_c, call ->
+            let w1 = add_pre (join_sep "" ["\tuint32_t *r = rt_ffi_string(", call, ", len);\n"]) w in
+            let w2 = set_params (append (w_params w1) ["uint64_t *len"]) w1 in
+            (w2 * "uint32_t *" * "\treturn r;\n")
+        ? w, i, lib, symbol, params, ret, ret_c, call ->
+            cond (cty_is_out ret)
+                (let w1 = add_pre (join_sep "" ["\t", ret_c, " r = ", call, ";\n"]) w in
+                 let w2 = set_params (append (w_params w1) ["iota_slot *out"]) w1 in
+                 (wrap_store w2 "r" ret symbol * "void" * ""))
+                (result_form_scalar w i ret ret_c call) ;
+;
+
+let result_form : Wrap -> Int -> String -> String -> List CTy -> CTy -> String -> String -> (Wrap * String * String)
+    = @ w, i, lib, symbol, params, ret, ret_c, call ->
+        result_form_match w i lib symbol params ret ret_c call ;
+;
+
+let wrap_callback_ret : Wrap -> Int -> CTy -> Wrap
+    = @ ? w, i, CTy:Sig (ps * r) -> wrap_callback_pool w i ps r
+        ? w, _, _ -> w ;
+;
+let wrap_callback_cty : Wrap -> Int -> CTy -> Wrap
+    = @ ? w, i, CTy:CCallback s -> wrap_callback_ret w i s
+        ? w, _, _ -> w ;
+;
+let wrap_callback_maybe : Wrap -> Int -> Maybe CTy -> Wrap
+    = @ ? w, _, Maybe:Nil -> w
+        ? w, i, Maybe:Val p -> wrap_callback_cty w i p ;
+;
+
+let wrapper : Int -> Foreign -> String
+    = @ ? i, Foreign:Foreign (name * lib * symbol * params * ret * global) ->
+        let (w0 * args0 * tys0) = wrapper_build_args wrap_empty i params 0 [] [] in
+        let variadic = is_variadic params in
+        let args = cond variadic (drop_last args0) args0 in
+        let arg_tys = cond variadic (drop_last tys0) tys0 in
+        let (w1 * ret_c) = wrap_ctype w0 i ret in
+        let callback = and (foreign_is_mem lib symbol params ret) (eq symbol "callback") in
+        let w2 = cond callback (wrap_callback_maybe w1 i (nth_maybe 0 params)) w1 in
+        let call_res = cond global
+            (w2 * concat "(void *)&iota_cg" (show i))
+            (cond (foreign_is_mem lib symbol params ret)
+                (wrap_memory_op w2 i ret_c ret params args arg_tys symbol)
+                (cond variadic
+                    (let w3 = add_items (va_dispatch i ret_c arg_tys) w2 in
+                     (add_post "\tiota_va_end();\n" w3 * concat "iota_va" (concat (show i)
+                        (concat "(" (concat (join_sep ", " args) ")")))))
+                    (w2 * concat "iota_c" (concat (show i) (concat "(" (concat (join_sep ", " args) ")")))))) in
+        let w3 = fst call_res in
+        let call = rst call_res in
+        let pre_call = "" in
+        let (w4 * wret * tail) = result_form w3 i lib symbol params ret ret_c call in
+        let declaration = cond (foreign_is_mem lib symbol params ret)
+            ""
+            (cond global
+                (cond ((@ ? CTy:CFun _ -> Bool:True ? _ -> Bool:False ;) ret)
+                    (concat "extern void iota_cg" (concat (show i) (concat "(void) __asm__(IOTA_SYMBOL(\"" (concat symbol "\"));\n"))))
+                    (concat "extern char iota_cg" (concat (show i) (concat "[] __asm__(IOTA_SYMBOL(\"" (concat symbol "\"));\n")))))
+                (cond variadic
+                    (concat "extern " (concat ret_c (concat " iota_c" (concat (show i)
+                        (concat "(" (concat (join_sep ", " arg_tys) (concat ", ...) __asm__(IOTA_SYMBOL(\"" (concat symbol "\"));\n"))))))))
+                    (concat "extern " (concat ret_c (concat " iota_c" (concat (show i)
+                        (concat "(" (concat (cond (is_empty arg_tys) "void" (join_sep ", " arg_tys)) (concat ") __asm__(IOTA_SYMBOL(\"" (concat symbol "\"));\n")))))))))) in
+        let params_c = cond (is_empty (w_params w4)) "void" (join_sep ", " (w_params w4)) in
+        concat "/* " (concat name (concat " */\n" (concat (w_types w4) (concat declaration
+            (concat (w_items w4) (concat wret (concat " " (concat (wrapper_name i)
+            (concat "(" (concat params_c (concat ") {\n" (concat (w_pre w4)
+            (concat pre_call (concat (w_post w4) (concat tail "}\n\n"))))))))))))))) ;
+;
+
+# ---- the whole shim ----
+
+let shim_wrappers : List (Maybe Foreign) -> Int -> String -> String
+    = @ ? [], _, acc -> acc
+        ? List:Cons (Maybe:Nil * rest), i, acc -> shim_wrappers rest (add i 1) acc
+        ? List:Cons (Maybe:Val f * rest), i, acc ->
+            shim_wrappers rest (add i 1) (concat acc (wrapper i f)) ;
+;
+
+let ffi_cb_decl : Foreign -> Bool
+    = @ ? Foreign:Foreign (_ * lib * symbol * params * ret * _) ->
+            and (foreign_is_mem lib symbol params ret) (eq symbol "callback") ;
+;
+
+let shim_release : List (Maybe Foreign) -> Int -> String -> String
+    = @ ? [], _, acc -> acc
+        ? List:Cons (Maybe:Nil * rest), i, acc -> shim_release rest (add i 1) acc
+        ? List:Cons (Maybe:Val f * rest), i, acc ->
+            let is_cb = ffi_cb_decl f in
+            let line = cond is_cb
+                (join_sep "" ["\tfor (int k = 0; k < 32; k++) {\n\t\tif (iota_cbtab", show i,
+                    "[k] == p && iota_cbclo", show i, "[k]) { void *c = iota_cbclo", show i,
+                    "[k]; iota_cbclo", show i, "[k] = 0; iota_ffi_drop_clo(c); return; }\n\t}\n"])
+                "" in
+            shim_release rest (add i 1) (concat acc line) ;
+;
+
+let shim_text : List (Maybe Foreign) -> String
+    = @ used ->
+        let head = "/* generated by iota: wrappers for `extern` declarations */\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\n#define IOTA_STR2(x) #x\n#define IOTA_STR(x) IOTA_STR2(x)\n#define IOTA_SYMBOL(s) IOTA_STR(__USER_LABEL_PREFIX__) s\n\ntypedef union { int64_t i; double f; } iota_slot;\nchar *rt_ffi_cstr(void *);\nvoid rt_ffi_free(char *);\nuint32_t *rt_ffi_string(const char *, uint64_t *);\nvoid *rt_ffi_alloc(int32_t, uint64_t);\nvoid *rt_ffi_deref(void *);\nvoid rt_fail(const char *);\nvoid iota_ffi_drop_clo(void *);\n\n" in
+        let va = join_sep "" [
+            "/* the arguments of the variadic call being made: `mask` has a bit for each double */\n",
+            "static struct { int n; unsigned mask; int64_t i[8]; double d[8]; char *s[8]; int ns; } iota_va;\n",
+            "static void iota_va_end(void) {\n\tfor (int k = 0; k < iota_va.ns; k++) free(iota_va.s[k]);\n\tiota_va.ns = 0;\n}\n",
+            "static int32_t iota_va_begin(void) {\n\tiota_va_end();\n\tiota_va.n = 0;\n\tiota_va.mask = 0;\n\treturn 0;\n}\n",
+            "static int32_t iota_va_slot(void) {\n\tif (iota_va.n >= 8) rt_fail(\"iota: a variadic call takes at most 8 arguments\");\n\treturn iota_va.n++;\n}\n",
+            "static int32_t iota_va_push_i(int64_t v) {\n\tint32_t k = iota_va_slot();\n\tiota_va.i[k] = v;\n\treturn k;\n}\n",
+            "static int32_t iota_va_push_d(double v) {\n\tint32_t k = iota_va_slot();\n\tiota_va.d[k] = v;\n\tiota_va.mask |= 1u << k;\n\treturn k;\n}\n",
+            "static int32_t iota_va_push_s(const char *v) {\n\tchar *copy = strdup(v);\n\tif (!copy) rt_fail(\"iota: out of memory\");\n\tiota_va.s[iota_va.ns++] = copy;\n\treturn iota_va_push_i((int64_t)(intptr_t)copy);\n}\n\n",
+            "static void iota_cb_release(void *p);\n\n"] in
+        let body = shim_wrappers used 0 "" in
+        let rel = join_sep "" [
+            "static void iota_cb_release(void *p) {\n\tif (!p) return;\n",
+            shim_release used 0 "",
+            "\trt_fail(\"iota: release was given a pointer that is not a live callback\");\n}\n"] in
+        join_sep "" [head, va, body, rel] ;
+;
+
+export shim
+let shim : List (Maybe Foreign) -> Maybe String
+    = @ used ->
+        cond (all_none used)
+            Maybe:Nil
+            (Maybe:Val (shim_text used)) ;
+;
+
+let all_none : List (Maybe Foreign) -> Bool
+    = @ ? [] -> Bool:True
+        ? List:Cons (Maybe:Nil * rest) -> all_none rest
+        ? List:Cons (Maybe:Val _ * rest) -> Bool:False ;
+;
+

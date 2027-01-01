@@ -1,0 +1,1058 @@
+module Refcount |=
+
+# Reference counting (Perceus) over monomorphic ANF (`src/backend/refcount.rs`):
+# borrow inference, dup/drop insertion, reuse analysis, unwrap/proj fusion and take fusion.
+#
+# Differences from `refcount.rs`:
+#   - State maps use persistent `HashMap`/`HashSet`; key order is sorted explicitly where the
+#     Rust code used `BTreeMap`/`BTreeSet`.
+#   - `walk` threads its fresh token counter functionally instead of mutating it.
+
+import ./mir.iota
+import ./pack.iota
+import ../ir.iota
+import ../types.iota
+import ../lang.iota
+import std/hashmap.iota
+import std/hashset.iota
+import std/sort.iota
+import std/str.iota
+
+let Tys : Type = HashMap String Mir:MTy;
+
+# ---- small helpers ----
+
+let atom_is : Mir:MAtom -> String -> Bool
+    = @ ? Mir:MAtom:AVar n, p -> eq n p
+        ? _, _ -> Bool:False ;
+;
+
+let vec_get : [a : Type] -> List a -> Int -> Maybe a
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons (x * _), 0 -> Maybe:Val x
+        ? List:Cons (_ * xs), i -> vec_get xs (pred i) ;
+;
+
+let maybe_bool : Bool -> Maybe Bool -> Bool
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val b -> b ;
+;
+
+let maybe_bool_list : List Bool -> Maybe (List Bool) -> List Bool
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val xs -> xs ;
+;
+
+let borrow_at : List Bool -> Int -> Bool
+    = @ bs, i -> maybe_bool Bool:False (vec_get bs i) ;
+;
+
+let borrowed_for : HashMap String (List Bool) -> String -> List Bool
+    = @ b, name -> maybe_bool_list [] (HashMap:get name b) ;
+;
+
+let borrowed_flag : HashMap String (List Bool) -> String -> Int -> Bool
+    = @ b, name, i -> borrow_at (borrowed_for b name) i ;
+;
+
+let map_set_bool : List Bool -> Int -> Bool -> List Bool
+    = @ ? [], _, _ -> []
+        ? List:Cons (_ * rest), 0, v -> List:Cons (v * rest)
+        ? List:Cons (x * rest), i, v -> List:Cons (x * map_set_bool rest (pred i) v) ;
+;
+
+let hashset_to_sorted : HashSet String -> List String
+    = @ s -> Sort:sort (HashSet:to_list s) ;
+;
+
+let set_union_list : List (HashSet String) -> HashSet String
+    = @ ? [] -> HashSet:empty
+        ? List:Cons (h * rest) -> HashSet:union h (set_union_list rest) ;
+;
+
+let drops : List String -> Mir:MTerm -> Mir:MTerm
+    = @ ? [], e -> e
+        ? List:Cons (n * rest), e -> Mir:MTerm:EDrop (n * drops rest e) ;
+;
+
+let dups : List String -> Mir:MTerm -> Mir:MTerm
+    = @ ? [], e -> e
+        ? List:Cons (n * rest), e -> Mir:MTerm:EDup (n * dups rest e) ;
+;
+
+let repeat_names : Int -> String -> List String
+    = @ ? 0, _ -> []
+        ? n, x -> List:Cons (x * repeat_names (pred n) x) ;
+;
+
+let list_append : [a : Type] -> List a -> List a -> List a
+    = @ ? [], ys -> ys
+        ? List:Cons (x * xs), ys -> List:Cons (x * list_append xs ys) ;
+;
+
+let map_keys_sorted : [v : Type] -> HashMap String v -> List String
+    = @ m -> Sort:sort (HashMap:keys m) ;
+;
+
+let tail_bool : List Bool -> List Bool
+    = @ ? [] -> []
+        ? List:Cons (_ * xs) -> xs ;
+;
+
+let any_list : [a : Type] -> (a -> Bool) -> List a -> Bool
+    = @ ? _, [] -> Bool:False
+        ? f, List:Cons (x * xs) -> cond (f x) Bool:True (any_list f xs) ;
+;
+
+# ---- borrow inference ----
+
+let ret_var_is : Mir:MTerm -> String -> Bool
+    = @ ? Mir:MTerm:ERet (Mir:MAtom:AVar r), x -> eq r x
+        ? _, _ -> Bool:False ;
+;
+
+let call_named : Mir:MTerm -> String -> Bool
+    = @ ? Mir:MTerm:VCall (f * _), name -> eq f name
+        ? _, _ -> Bool:False ;
+;
+
+# Note: the self-tail check needs both the local and recursive condition; keep it exact.
+let has_self_tail_call : Mir:MTerm -> String -> Bool
+    = @ ? Mir:MTerm:ELet (x * _ * v * rest), name ->
+            let here = and (call_named v name) (ret_var_is rest x) in
+            or here (has_self_tail_call rest name)
+        ? Mir:MTerm:ECase (_ * arms), name ->
+            any_list (@ a -> has_self_tail_call a name ;) arms
+        ? Mir:MTerm:MArm (_ * body), name -> has_self_tail_call body name
+        ? Mir:MTerm:ERet _, _ -> Bool:False
+        ? Mir:MTerm:EDup (_ * r), name -> has_self_tail_call r name
+        ? Mir:MTerm:EDrop (_ * r), name -> has_self_tail_call r name
+        ? Mir:MTerm:EDropReuse (_ * _ * r), name -> has_self_tail_call r name
+        ? Mir:MTerm:ETake (_ * _ * _ * _ * rest), name -> has_self_tail_call rest name
+        ? _, _ -> Bool:False ;
+;
+
+let allocates_ctor : Mir:MTerm -> Bool
+    = @ ? Mir:MTerm:ELet (_ * _ * v * rest), ->
+            let here : Bool = @ ? Mir:MTerm:VCtor (_ * Maybe:Val _) -> Bool:True
+                ? Mir:MTerm:VLambda (_ * body * _) -> allocates_ctor body
+                ? Mir:MTerm:VDelay (body * _) -> allocates_ctor body
+                ? _ -> Bool:False ; v
+            in
+            or here (allocates_ctor rest)
+        ? Mir:MTerm:ECase (_ * arms) -> any_list (@ a -> allocates_ctor a ;) arms
+        ? Mir:MTerm:MArm (_ * body) -> allocates_ctor body
+        ? Mir:MTerm:ERet _ -> Bool:False
+        ? Mir:MTerm:EDup (_ * r) -> allocates_ctor r
+        ? Mir:MTerm:EDrop (_ * r) -> allocates_ctor r
+        ? Mir:MTerm:EDropReuse (_ * _ * r) -> allocates_ctor r
+        ? Mir:MTerm:ETake (_ * _ * _ * _ * rest) -> allocates_ctor rest
+        ? _ -> Bool:False ;
+;
+
+let case_on : Mir:MTerm -> String -> Bool
+    = @ ? Mir:MTerm:ECase (a * arms), p ->
+            or (atom_is a p) (any_list (@ m -> case_on m p ;) arms)
+        ? Mir:MTerm:MArm (_ * body), p -> case_on body p
+        ? Mir:MTerm:ELet (_ * _ * _ * rest), p -> case_on rest p
+        ? Mir:MTerm:ERet _, _ -> Bool:False
+        ? Mir:MTerm:EDup (_ * r), p -> case_on r p
+        ? Mir:MTerm:EDrop (_ * r), p -> case_on r p
+        ? Mir:MTerm:EDropReuse (_ * _ * r), p -> case_on r p
+        ? Mir:MTerm:ETake (_ * _ * _ * _ * rest), p -> case_on rest p
+        ? _, _ -> Bool:False ;
+;
+
+let call_args_use : List Mir:MAtom -> List Bool -> String -> Bool
+    = @ ? [], _, _ -> Bool:False
+        ? List:Cons (a * rest), bs, p ->
+            let here = cond (borrow_at bs 0) Bool:False (atom_is a p) in
+            or here (call_args_use rest (tail_bool bs) p) ;
+;
+
+let owned_use_v : Mir:MTerm -> String -> HashMap String (List Bool) -> Bool
+    = @ ? Mir:MTerm:VAtom a, p, _ -> atom_is a p
+        ? Mir:MTerm:VPair (a * c), p, _ -> or (atom_is a p) (atom_is c p)
+        ? Mir:MTerm:VApply (a * c), p, _ -> or (atom_is a p) (atom_is c p)
+        ? Mir:MTerm:VCtor (_ * payload), p, _ ->
+            (@ ? Maybe:Nil -> Bool:False
+                ? Maybe:Val a -> atom_is a p ;) payload
+        ? Mir:MTerm:VCtorReuse (_ * _ * payload), p, _ -> atom_is payload p
+        ? Mir:MTerm:VStr _, _, _ -> Bool:False
+        ? Mir:MTerm:VFail _, _, _ -> Bool:False
+        ? Mir:MTerm:VProj _, _, _ -> Bool:False
+        ? Mir:MTerm:VField _, _, _ -> Bool:False
+        ? Mir:MTerm:VUnwrap _, _, _ -> Bool:False
+        ? Mir:MTerm:VLambda (_ * _ * free), p, _ ->
+            any_list (@ nt -> eq (fst nt) p ;) free
+        ? Mir:MTerm:VDelay (_ * free), p, _ ->
+            any_list (@ nt -> eq (fst nt) p ;) free
+        ? Mir:MTerm:VForce a, p, _ -> atom_is a p
+        ? Mir:MTerm:VWrap a, p, _ -> atom_is a p
+        ? Mir:MTerm:VMakePap (_ * args), p, _ ->
+            any_list (@ a -> atom_is a p ;) args
+        ? Mir:MTerm:VPrim (_ * args), p, _ ->
+            any_list (@ a -> atom_is a p ;) args
+        ? Mir:MTerm:VCall (func * args), p, b ->
+            call_args_use args (borrowed_for b func) p
+        ? _, _, _ -> Bool:False ;
+;
+
+let owned_use : Mir:MTerm -> String -> HashMap String (List Bool) -> Bool
+    = @ ? Mir:MTerm:ERet a, p, _ -> atom_is a p
+        ? Mir:MTerm:ECase (_ * arms), p, b ->
+            any_list (@ m -> owned_use m p b ;) arms
+        ? Mir:MTerm:MArm (_ * body), p, b -> owned_use body p b
+        ? Mir:MTerm:EDup (_ * r), p, b -> owned_use r p b
+        ? Mir:MTerm:EDrop (_ * r), p, b -> owned_use r p b
+        ? Mir:MTerm:EDropReuse (_ * _ * r), p, b -> owned_use r p b
+        ? Mir:MTerm:ETake (_ * from * _ * _ * rest), p, b ->
+            or (eq from p) (owned_use rest p b)
+        ? Mir:MTerm:ELet (_ * _ * v * rest), p, b ->
+            or (owned_use_v v p b) (owned_use rest p b)
+        ? _, _, _ -> Bool:False ;
+;
+
+let init_borrowed : Mir:Facts -> HashMap String (List Bool) -> Mir:MFunc -> List Bool
+    = @ facts, b, f ->
+        let tail = has_self_tail_call (Mir:mfunc_body f) (Mir:mfunc_name f) in
+        let allocs = allocates_ctor (Mir:mfunc_body f) in
+        map (@ pt ->
+            let p = fst pt in
+            let t = rst pt in
+            and (not tail)
+                (and (Mir:needs_rc facts t)
+                    (not (and allocs (case_on (Mir:mfunc_body f) p)))) ;)
+            (Mir:mfunc_params f) ;
+;
+
+let flags_for_go
+    : List (String * Mir:MTy) -> List Bool -> Mir:MTerm
+      -> HashMap String (List Bool) -> Int -> (List Bool * Bool)
+    = @ ? [], bs, _, _, _ -> (bs * Bool:False)
+        ? List:Cons (_ * prest), [], body, b, i ->
+            let fr = flags_for_go prest [] body b (add i 1) in
+            (List:Cons (Bool:False * fst fr) * rst fr)
+        ? List:Cons ((p * _) * prest), List:Cons (old * brest), body, b, i ->
+            let here = and old (owned_use body p b) in
+            let newb = cond here Bool:False old in
+            let fr = flags_for_go prest brest body b (add i 1) in
+            (List:Cons (newb * fst fr) * or here (rst fr)) ;
+;
+
+let flags_for : Mir:MFunc -> HashMap String (List Bool) -> (List Bool * Bool)
+    = @ f, b ->
+        flags_for_go (Mir:mfunc_params f) (borrowed_for b (Mir:mfunc_name f))
+            (Mir:mfunc_body f) b 0 ;
+;
+
+let update_func_map : Mir:MFunc -> HashMap String (List Bool) -> (HashMap String (List Bool) * Bool)
+    = @ f, b ->
+        let fr = flags_for f b in
+        (HashMap:insert (Mir:mfunc_name f) (fst fr) b * rst fr) ;
+;
+
+let borrow_pass : List Mir:MFunc -> HashMap String (List Bool) -> (HashMap String (List Bool) * Bool)
+    = @ ? [], b -> (b * Bool:False)
+        ? List:Cons (f * rest), b ->
+            let ur = update_func_map f b in
+            let rr = borrow_pass rest (fst ur) in
+            (fst rr * or (rst ur) (rst rr)) ;
+;
+
+let borrow_fix : List Mir:MFunc -> HashMap String (List Bool) -> HashMap String (List Bool)
+    = @ fs, b ->
+        let p = borrow_pass fs b in
+        cond (rst p)
+            (borrow_fix fs (fst p))
+            (fst p) ;
+;
+
+let set_func_borrows : List Mir:MFunc -> HashMap String (List Bool) -> List Mir:MFunc
+    = @ fs, b ->
+        map (@ f -> Mir:with_mfunc_borrowed (borrowed_for b (Mir:mfunc_name f)) f ;) fs ;
+;
+
+export infer_borrows
+let infer_borrows : Mir:MProgram -> Mir:MProgram
+    = @ prog ->
+        let fs = Mir:mprogram_funcs prog in
+        let b = foldl (@ m, f ->
+            HashMap:insert (Mir:mfunc_name f)
+                (init_borrowed (Mir:Facts:Facts (Mir:mprogram_datas prog)) m f) m ;)
+            HashMap:empty fs in
+        let final_b = borrow_fix fs b in
+        Mir:with_mprogram_funcs (set_func_borrows fs final_b) prog ;
+;
+
+# ---- dup / drop insertion ----
+
+let collect_tys_go : Mir:MTerm -> Tys -> Tys
+    = @ ? Mir:MTerm:ELet (x * t * v * rest), tys ->
+            let m1 = HashMap:insert x t tys in
+            let m2 : Tys = @ ? Mir:MTerm:VLambda (param * body * free) ->
+                    let ma = HashMap:insert (fst param) (rst param) m1 in
+                    let mb = foldl (@ m, nt -> HashMap:insert (fst nt) (rst nt) m ;) ma free in
+                    collect_tys_go body mb
+                ? Mir:MTerm:VDelay (body * free) ->
+                    let ma = foldl (@ m, nt -> HashMap:insert (fst nt) (rst nt) m ;) m1 free in
+                    collect_tys_go body ma
+                ? _ -> m1 ; v
+            in
+            collect_tys_go rest m2
+        ? Mir:MTerm:ECase (_ * arms), tys ->
+            foldl (@ m, a -> collect_tys_go a m ;) tys arms
+        ? Mir:MTerm:MArm (_ * body), tys -> collect_tys_go body tys
+        ? Mir:MTerm:ERet _, tys -> tys
+        ? Mir:MTerm:EDup (_ * r), tys -> collect_tys_go r tys
+        ? Mir:MTerm:EDrop (_ * r), tys -> collect_tys_go r tys
+        ? Mir:MTerm:EDropReuse (_ * _ * r), tys -> collect_tys_go r tys
+        ? Mir:MTerm:ETake (binds * _ * _ * _ * rest), tys ->
+            let m1 = foldl (@ m, bt -> HashMap:insert (fst bt) (fst (rst bt)) m ;) tys binds in
+            collect_tys_go rest m1
+        ? _, tys -> tys ;
+;
+
+let collect_tys : Mir:MFunc -> Tys
+    = @ f ->
+        let m0 = foldl (@ m, pt -> HashMap:insert (fst pt) (rst pt) m ;) HashMap:empty
+            (Mir:mfunc_params f) in
+        collect_tys_go (Mir:mfunc_body f) m0 ;
+;
+
+let maybe_needs_rc : Mir:Facts -> Maybe Mir:MTy -> Bool
+    = @ ? _, Maybe:Nil -> Bool:False
+        ? facts, Maybe:Val t -> Mir:needs_rc facts t ;
+;
+
+let rc_ty : Mir:Facts -> Tys -> String -> Bool
+    = @ facts, tys, n -> maybe_needs_rc facts (HashMap:get n tys) ;
+;
+
+let add_use : Mir:MAtom -> Bool -> List (String * Bool) -> List (String * Bool)
+    = @ ? Mir:MAtom:AVar n, o, rest -> List:Cons ((n * o) * rest)
+        ? _, _, rest -> rest ;
+;
+
+let call_uses : List Mir:MAtom -> List Bool -> List (String * Bool) -> List (String * Bool)
+    = @ ? [], _, out -> out
+        ? List:Cons (a * rest), bs, out ->
+            call_uses rest (tail_bool bs) (add_use a (not (borrow_at bs 0)) out) ;
+;
+
+let free_uses : List (String * Mir:MTy) -> List (String * Bool) -> List (String * Bool)
+    = @ ? [], out -> out
+        ? List:Cons (nt * rest), out ->
+            free_uses rest (List:Cons ((fst nt * Bool:True) * out)) ;
+;
+
+
+let args_owned_uses : List Mir:MAtom -> List (String * Bool) -> List (String * Bool)
+    = @ ? [], out -> out
+        ? List:Cons (a * rest), out -> args_owned_uses rest (add_use a Bool:True out) ;
+;
+
+let uses_v_raw
+    : Mir:Facts -> HashMap String (List Bool) -> Tys -> Mir:MTerm -> List (String * Bool)
+    = @ ? _, _, _, Mir:MTerm:VAtom a -> add_use a Bool:True []
+        ? _, _, _, Mir:MTerm:VStr _ -> []
+        ? _, _, _, Mir:MTerm:VFail _ -> []
+        ? _, _, _, Mir:MTerm:VPair (a * b) -> add_use b Bool:True (add_use a Bool:True [])
+        ? _, _, _, Mir:MTerm:VApply (a * b) -> add_use b Bool:True (add_use a Bool:True [])
+        ? _, _, _, Mir:MTerm:VCtor (_ * payload) ->
+            (@ ? Maybe:Nil -> []
+                ? Maybe:Val a -> add_use a Bool:True [] ;) payload
+        ? _, _, _, Mir:MTerm:VCtorReuse (_ * _ * payload) -> add_use payload Bool:True []
+        ? _, _, _, Mir:MTerm:VProj (a * _) -> add_use a Bool:False []
+        ? _, _, _, Mir:MTerm:VField (a * _ * _) -> add_use a Bool:False []
+        ? _, _, _, Mir:MTerm:VUnwrap (a * _) -> add_use a Bool:False []
+        ? _, _, _, Mir:MTerm:VLambda (_ * _ * free) -> free_uses free []
+        ? _, _, _, Mir:MTerm:VDelay (_ * free) -> free_uses free []
+        ? _, _, _, Mir:MTerm:VForce a -> add_use a Bool:True []
+        ? _, _, _, Mir:MTerm:VWrap a -> add_use a Bool:True []
+        ? _, borrowed, _, Mir:MTerm:VCall (func * args) ->
+            call_uses args (borrowed_for borrowed func) []
+        ? _, _, _, Mir:MTerm:VMakePap (_ * args) -> args_owned_uses args []
+        ? _, _, _, Mir:MTerm:VPrim (_ * args) -> args_owned_uses args []
+        ? _, _, _, _ -> [] ;
+;
+
+let uses_v : Mir:Facts -> HashMap String (List Bool) -> Tys -> Mir:MTerm -> List (String * Bool)
+    = @ facts, borrowed, tys, v ->
+        let raw = uses_v_raw facts borrowed tys v in
+        filter (@ nb -> rc_ty facts tys (fst nb) ;) raw ;
+;
+
+let add_count : (Int * Int) -> Bool -> (Int * Int)
+    = @ c, o ->
+        cond o
+            ((add (fst c) 1) * rst c)
+            (fst c * (add (rst c) 1)) ;
+;
+
+let counts_of : List (String * Bool) -> HashMap String (Int * Int)
+    = @ us ->
+        foldl (@ m, nb ->
+            let key = fst nb in
+            let c : Int * Int = HashMap:get_or (0 * 0) key m in
+            HashMap:insert key (add_count c (rst nb)) m ;)
+            HashMap:empty us ;
+;
+
+let make_dups_drops
+    : List String -> HashMap String (Int * Int) -> HashSet String
+      -> (List String * List String)
+    = @ ? [], _, _ -> ([] * [])
+        ? List:Cons (y * rest), counts, live ->
+            let c : Int * Int = HashMap:get_or (0 * 0) y counts in
+            let no = fst c in
+            let nb = rst c in
+            let rr = make_dups_drops rest counts live in
+            let pre0 = fst rr in
+            let post0 = rst rr in
+            cond (HashSet:member y live)
+                ((list_append (repeat_names no y) pre0) * post0)
+                (cond (gr nb 0)
+                    ((list_append (repeat_names no y) pre0)
+                        * list_append (List:Cons (y * [])) post0)
+                    ((list_append (repeat_names (cond (gre no 1) (sub no 1) 0) y) pre0)
+                        * post0)) ;
+;
+
+let add_owned_nt : Mir:Facts -> HashSet String -> (String * Mir:MTy) -> HashSet String
+    = @ facts, s, nt ->
+        cond (Mir:needs_rc facts (rst nt))
+            (HashSet:insert (fst nt) s)
+            s ;
+;
+
+let lambda_owned
+    : Mir:Facts -> (String * Mir:MTy) -> List (String * Mir:MTy) -> HashSet String
+    = @ facts, param, free ->
+        let s0 = add_owned_nt facts HashSet:empty param in
+        foldl (@ s, nt -> add_owned_nt facts s nt ;) s0 free ;
+;
+
+let GoRec : Type = HashSet String -> Mir:MTerm -> Mir:MTerm;
+
+let delay_owned : Mir:Facts -> List (String * Mir:MTy) -> HashSet String
+    = @ facts, free ->
+        foldl (@ s, nt -> add_owned_nt facts s nt ;) HashSet:empty free ;
+;
+
+let proc_value
+    : Mir:Facts -> Tys -> GoRec -> Mir:MTerm -> Mir:MTerm
+    = @ ? facts, tys, rec, Mir:MTerm:VLambda (param * body * free) ->
+            Mir:MTerm:VLambda (param * rec (lambda_owned facts param free) body * free)
+        ? facts, tys, rec, Mir:MTerm:VDelay (body * free) ->
+            Mir:MTerm:VDelay (rec (delay_owned facts free) body * free)
+        ? _, _, _, other -> other ;
+;
+
+let arm_go : GoRec -> HashSet String -> Mir:MTerm -> Mir:MTerm
+    = @ ? rec, owned, Mir:MTerm:MArm (pat * body) ->
+            Mir:MTerm:MArm (pat * rec owned body)
+        ? _, _, other -> other ;
+;
+
+let go_case
+    : GoRec -> HashSet String -> Mir:MAtom -> List Mir:MTerm -> Mir:MTerm
+    = @ rec, owned, a, arms ->
+        Mir:MTerm:ECase (a * map (@ arm -> arm_go rec owned arm ;) arms) ;
+;
+
+let go_let
+    : Mir:Facts -> HashMap String (List Bool) -> Tys -> GoRec
+      -> HashSet String -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> Mir:MTerm
+    = @ facts, borrowed, tys, rec, keep, x, ty, v, rest ->
+        let live_rest = Mir:fv_expr rest in
+        let us = filter (@ nb -> HashSet:member (fst nb) keep ;)
+            (uses_v facts borrowed tys v) in
+        let counts = counts_of us in
+        let dd = make_dups_drops (map_keys_sorted counts) counts live_rest in
+        let pre_dups = fst dd in
+        let post_drops = rst dd in
+        let x_rc = Mir:needs_rc facts ty in
+        let keep_rest = HashSet:intersection keep live_rest in
+        let owned_next = cond (and x_rc (HashSet:member x live_rest))
+            (HashSet:insert x keep_rest)
+            keep_rest in
+        let drop_x = and x_rc (not (HashSet:member x live_rest)) in
+        let v2 = proc_value facts tys rec v in
+        let rest2 = rec owned_next rest in
+        let with_drop = cond drop_x (Mir:MTerm:EDrop (x * rest2)) rest2 in
+        let inner = drops post_drops with_drop in
+        dups pre_dups (Mir:MTerm:ELet (x * ty * v2 * inner)) ;
+;
+
+let go
+    : Mir:Facts -> HashMap String (List Bool) -> Tys -> HashSet String
+      -> Mir:MTerm -> Mir:MTerm
+    = @ facts, borrowed, tys, owned, e ->
+        let live = Mir:fv_expr e in
+        let keep = HashSet:intersection owned live in
+        let dead = HashSet:difference owned live in
+        let rec : GoRec = @ o, x -> go facts borrowed tys o x ; in
+        let dispatch : Mir:MTerm -> Mir:MTerm = @
+            ? Mir:MTerm:ELet (x * ty * v * rest) ->
+                go_let facts borrowed tys rec keep x ty v rest
+            ? Mir:MTerm:ECase (a * arms) -> go_case rec keep a arms
+            ? Mir:MTerm:ERet a -> Mir:MTerm:ERet a
+            ? Mir:MTerm:EDup (n * r) -> Mir:MTerm:EDup (n * rec keep r)
+            ? Mir:MTerm:EDrop (n * r) -> Mir:MTerm:EDrop (n * rec keep r)
+            ? Mir:MTerm:EDropReuse (tok * x * r) ->
+                Mir:MTerm:EDropReuse (tok * x * rec keep r)
+            ? Mir:MTerm:ETake (binds * from * ctor * tok * rest) ->
+                Mir:MTerm:ETake (binds * from * ctor * tok * rec keep rest)
+            ? other -> other ;
+        in
+        drops (hashset_to_sorted dead) (dispatch e) ;
+;
+
+let add_params_owned
+    : Mir:Facts -> HashSet String -> List (String * Mir:MTy) -> List Bool
+      -> HashSet String
+    = @ ? facts, owned, [], _ -> owned
+        ? facts, owned, List:Cons (pt * rest), bs ->
+            let s = cond (and (Mir:needs_rc facts (rst pt)) (not (borrow_at bs 0)))
+                (HashSet:insert (fst pt) owned)
+                owned in
+            add_params_owned facts s rest (tail_bool bs) ;
+;
+
+let insert_func : Mir:Facts -> HashMap String (List Bool) -> Mir:MFunc -> Mir:MFunc
+    = @ facts, borrowed, f ->
+        let tys = collect_tys f in
+        let owned = add_params_owned facts HashSet:empty
+            (Mir:mfunc_params f) (Mir:mfunc_borrowed f) in
+        let body = go facts borrowed tys owned (Mir:mfunc_body f) in
+        Mir:with_mfunc_body body f ;
+;
+
+let insert_all : Mir:Facts -> HashMap String (List Bool) -> List Mir:MFunc -> List Mir:MFunc
+    = @ facts, borrowed, fs ->
+        map (@ f -> insert_func facts borrowed f ;) fs ;
+;
+
+# ---- unwrap / proj fusion ----
+
+let only_proj : Mir:MTerm -> String -> Bool
+    = @ ? Mir:MTerm:ELet (_ * _ * v * rest), p ->
+            let ok : Bool = @
+                ? Mir:MTerm:VProj (Mir:MAtom:AVar a * _) -> eq a p
+                ? Mir:MTerm:VLambda (_ * body * _) -> only_proj body p
+                ? Mir:MTerm:VDelay (body * _) -> only_proj body p
+                ? other -> not (HashSet:member p (Mir:fv_value other)) ; v
+            in
+            and ok (only_proj rest p)
+        ? Mir:MTerm:ECase (a * arms), p ->
+            and (not (atom_is a p))
+                (any_list (@ m -> only_proj m p ;) arms)
+        ? Mir:MTerm:MArm (_ * body), p -> only_proj body p
+        ? Mir:MTerm:ERet a, p -> not (atom_is a p)
+        ? Mir:MTerm:EDup (n * r), p -> and (neq n p) (only_proj r p)
+        ? Mir:MTerm:EDrop (n * r), p -> and (neq n p) (only_proj r p)
+        ? Mir:MTerm:EDropReuse (_ * n * r), p -> and (neq n p) (only_proj r p)
+        ? Mir:MTerm:ETake (_ * from * _ * _ * rest), p ->
+            and (neq from p) (only_proj rest p)
+        ? _, _ -> Bool:True ;
+;
+
+let maybe_has_payload : Maybe Mir:MTy -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val _ -> Bool:True ;
+;
+
+let maybe_ty_default : Mir:MTy -> Maybe Mir:MTy -> Mir:MTy
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val t -> t ;
+;
+
+let maybe_leaves_len : Maybe Mir:MTy -> Int
+    = @ ? Maybe:Nil -> 0
+        ? Maybe:Val p -> len (Mir:facts_leaves p) ;
+;
+
+let data_leaves_c : Maybe Mir:CtorDef -> Int
+    = @ ? Maybe:Nil -> 0
+        ? Maybe:Val c -> maybe_leaves_len (Mir:ctor_payload c) ;
+;
+
+let data_leaves_dd : Mir:Facts -> Int -> Maybe Mir:DataDef -> Int -> Int
+    = @ ? _, _, Maybe:Nil, _ -> 0
+        ? facts, d, Maybe:Val dd, ci ->
+            data_leaves_c (Mir:list_at (Mir:data_ctors dd) ci) ;
+;
+
+let data_leaves_ci : Mir:Facts -> Mir:DataId -> Maybe Int -> Int
+    = @ ? _, _, Maybe:Nil -> 0
+        ? facts, d, Maybe:Val ci ->
+            data_leaves_dd facts d (Mir:list_at (Mir:facts_datas facts) d) ci ;
+;
+
+let payload_leaves_inner : Mir:Facts -> Mir:MTy -> String -> Int
+    = @ ? facts, Mir:MTy:MData d, ctor ->
+            data_leaves_ci facts d
+                (maybe_tag_of (Mir:list_at (Mir:facts_datas facts) d) ctor)
+        ? _, _, _ -> 0 ;
+;
+
+let maybe_tag_of : Maybe Mir:DataDef -> String -> Maybe Int
+    = @ ? Maybe:Nil, _ -> Maybe:Nil
+        ? Maybe:Val dd, ctor -> Mir:data_tag_of dd ctor ;
+;
+
+let payload_leaves : Mir:Facts -> Maybe Mir:MTy -> String -> Int
+    = @ ? _, Maybe:Nil, _ -> 0
+        ? facts, Maybe:Val t, ctor -> payload_leaves_inner facts (Mir:mt_inner t) ctor ;
+;
+
+let free_has : String -> List (String * Mir:MTy) -> Bool
+    = @ ? _, [] -> Bool:False
+        ? n, List:Cons (nt * rest) ->
+            or (eq n (fst nt)) (free_has n rest) ;
+;
+
+let sub_free
+    : String -> String -> Maybe Mir:MTy -> List (String * Mir:MTy)
+      -> List (String * Mir:MTy)
+    = @ p, src, src_ty, free ->
+        foldl (@ out, nt ->
+            let n2 = cond (eq (fst nt) p) src (fst nt) in
+            let t2 = cond (eq (fst nt) p) (maybe_ty_default (rst nt) src_ty) (rst nt) in
+            cond (free_has n2 out) out (list_append out (List:Cons ((n2 * t2) * [])));)
+            [] free ;
+;
+
+let side_index : Ir:Side -> Int
+    = @ ? Ir:Side:Fst -> 0
+        ? Ir:Side:Rst -> 1 ;
+;
+
+let subst
+    : Mir:MTerm -> String -> String -> String -> Maybe Mir:MTy -> Mir:MTerm
+    = @ ? Mir:MTerm:ELet (y * t * v * rest), p, src, ctor, src_ty ->
+            let v2 : Mir:MTerm = @
+                ? Mir:MTerm:VProj (Mir:MAtom:AVar a * side) ->
+                    cond (eq a p)
+                        (Mir:MTerm:VField (Mir:MAtom:AVar src * ctor * side_index side))
+                        (Mir:MTerm:VProj (Mir:MAtom:AVar a * side))
+                ? Mir:MTerm:VLambda (param * body * free) ->
+                    Mir:MTerm:VLambda (param * subst body p src ctor src_ty
+                        * sub_free p src src_ty free)
+                ? Mir:MTerm:VDelay (body * free) ->
+                    Mir:MTerm:VDelay (subst body p src ctor src_ty
+                        * sub_free p src src_ty free)
+                ? other -> other ; v
+            in
+            Mir:MTerm:ELet (y * t * v2 * subst rest p src ctor src_ty)
+        ? Mir:MTerm:ECase (a * arms), p, src, ctor, src_ty ->
+            let armf : Mir:MTerm -> Mir:MTerm = @
+                ? Mir:MTerm:MArm (pat * body) ->
+                    Mir:MTerm:MArm (pat * subst body p src ctor src_ty)
+                ? other -> other ;
+            in
+            Mir:MTerm:ECase (a * map armf arms)
+        ? other, _, _, _, _ -> other ;
+;
+
+let unwrap_parts : Mir:MTerm -> Maybe (String * String)
+    = @ ? Mir:MTerm:VUnwrap (Mir:MAtom:AVar src * ctor) -> Maybe:Val (src * ctor)
+        ? _ -> Maybe:Nil ;
+;
+
+let is_prod_ty : Mir:MTy -> Bool
+    = @ ? Mir:MTy:MProd _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let fwd_plain_let : Mir:Facts -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> Tys
+    -> (Mir:MTerm -> Tys -> Mir:MTerm) -> Mir:MTerm
+    = @ facts, x, ty, v, rest, tys, rec ->
+        let tys1 = HashMap:insert x ty tys in
+        let v2 : Mir:MTerm = @
+            ? Mir:MTerm:VLambda (param * body * free) ->
+                let m1 = HashMap:insert (fst param) (rst param) tys1 in
+                let m2 = foldl (@ m, nt -> HashMap:insert (fst nt) (rst nt) m ;) m1 free in
+                Mir:MTerm:VLambda (param * rec body m2 * free)
+            ? Mir:MTerm:VDelay (body * free) ->
+                let m1 = foldl (@ m, nt -> HashMap:insert (fst nt) (rst nt) m ;) tys1 free in
+                Mir:MTerm:VDelay (rec body m1 * free)
+            ? other -> other ; v
+        in
+        Mir:MTerm:ELet (x * ty * v2 * rec rest tys1) ;
+;
+
+let fwd_case : Mir:Facts -> Mir:MAtom -> List Mir:MTerm -> Tys
+    -> (Mir:MTerm -> Tys -> Mir:MTerm) -> Mir:MTerm
+    = @ facts, a, arms, tys, rec ->
+        let armf : Mir:MTerm -> Mir:MTerm = @
+            ? Mir:MTerm:MArm (pat * body) -> Mir:MTerm:MArm (pat * rec body tys)
+            ? other -> other ;
+        in
+        Mir:MTerm:ECase (a * map armf arms) ;
+;
+
+let fwd : Mir:Facts -> Mir:MTerm -> Tys -> Mir:MTerm
+    = @ ? facts, Mir:MTerm:ELet (x * ty * Mir:MTerm:VUnwrap (Mir:MAtom:AVar src * ctor) * rest), tys ->
+            let normal = fwd_plain_let facts x ty
+                (Mir:MTerm:VUnwrap (Mir:MAtom:AVar src * ctor)) rest tys
+                (@ r, m -> fwd facts r m ;) in
+            let st : Maybe Mir:MTy = HashMap:get src tys in
+            cond (is_prod_ty ty)
+                (cond (only_proj rest x)
+                    (fwd facts (subst rest x src ctor st) tys)
+                    normal)
+                (cond (eq (payload_leaves facts st ctor) 1)
+                    (let r = fwd facts rest (HashMap:insert x ty tys) in
+                     Mir:MTerm:ELet (x * ty
+                        * Mir:MTerm:VField (Mir:MAtom:AVar src * ctor * 0) * r))
+                    normal)
+        ? facts, Mir:MTerm:ELet (x * ty * v * rest), tys ->
+            fwd_plain_let facts x ty v rest tys
+                (@ r, m -> fwd facts r m ;)
+        ? facts, Mir:MTerm:ECase (a * arms), tys ->
+            fwd_case facts a arms tys (@ r, m -> fwd facts r m ;)
+        ? _, other, _ -> other ;
+;
+
+export forward
+let forward : Mir:MProgram -> Mir:MProgram
+    = @ prog ->
+        let facts = Mir:Facts:Facts (Mir:mprogram_datas prog) in
+        let fs = map (@ f ->
+            let tys = foldl (@ m, pt -> HashMap:insert (fst pt) (rst pt) m ;)
+                HashMap:empty (Mir:mfunc_params f) in
+            Mir:with_mfunc_body (fwd facts (Mir:mfunc_body f) tys) f ;)
+            (Mir:mprogram_funcs prog) in
+        Mir:with_mprogram_funcs fs prog ;
+;
+
+# ---- reuse analysis ----
+
+let Known : Type = HashMap String (Int * String);
+
+let maybe_data_at : Mir:Facts -> Int -> Maybe Mir:DataDef
+    = @ facts, d -> Mir:list_at (Mir:facts_datas facts) d ;
+;
+
+let ctor_size_tag : Mir:Facts -> Int -> Maybe Mir:DataDef -> Maybe Int -> Maybe Int
+    = @ ? _, _, Maybe:Nil, _ -> Maybe:Nil
+        ? _, _, _, Maybe:Nil -> Maybe:Nil
+        ? facts, d, Maybe:Val dd, Maybe:Val ci ->
+            let co = Mir:list_at (Mir:data_ctors dd) ci in
+            ctor_size_co facts d ci co ;
+;
+
+let ctor_size_co : Mir:Facts -> Int -> Int -> Maybe Mir:CtorDef -> Maybe Int
+    = @ ? _, _, _, Maybe:Nil -> Maybe:Nil
+        ? facts, d, ci, Maybe:Val c ->
+            cond (maybe_has_payload (Mir:ctor_payload c))
+                (Maybe:Val (Mir:facts_obj_size facts d ci))
+                Maybe:Nil ;
+;
+
+let ctor_size_dd : Mir:Facts -> Int -> Maybe Mir:DataDef -> String -> Maybe Int
+    = @ ? _, _, Maybe:Nil, _ -> Maybe:Nil
+        ? facts, d, Maybe:Val dd, ctor ->
+            ctor_size_tag facts d (Maybe:Val dd) (Mir:data_tag_of dd ctor) ;
+;
+
+let ctor_size_d : Mir:Facts -> Int -> String -> Maybe Int
+    = @ facts, d, ctor -> ctor_size_dd facts d (maybe_data_at facts d) ctor ;
+;
+
+let ctor_size_inner : Mir:Facts -> Mir:MTy -> String -> Maybe Int
+    = @ ? facts, Mir:MTy:MData d, ctor -> ctor_size_d facts d ctor
+        ? _, _, _ -> Maybe:Nil ;
+;
+
+let ctor_size_ty : Mir:Facts -> Mir:MTy -> String -> Maybe Int
+    = @ facts, ty, ctor -> ctor_size_inner facts (Mir:mt_inner ty) ctor ;
+;
+
+let maybe_le_size : Int -> Maybe Int -> Bool
+    = @ ? _, Maybe:Nil -> Bool:False
+        ? size, Maybe:Val n -> lse n size ;
+;
+
+let reuse_wrap_let : String -> Mir:MTy -> Mir:MTerm -> Either Mir:MTerm Mir:MTerm -> Either Mir:MTerm Mir:MTerm
+    = @ ? x, ty, v, Either:Left r -> Either:Left (Mir:MTerm:ELet (x * ty * v * r))
+        ? x, ty, v, Either:Right r -> Either:Right (Mir:MTerm:ELet (x * ty * v * r)) ;
+;
+
+let reuse_wrap_dup : String -> Either Mir:MTerm Mir:MTerm -> Either Mir:MTerm Mir:MTerm
+    = @ ? n, Either:Left r -> Either:Left (Mir:MTerm:EDup (n * r))
+        ? n, Either:Right r -> Either:Right (Mir:MTerm:EDup (n * r)) ;
+;
+
+let reuse_wrap_drop : String -> Either Mir:MTerm Mir:MTerm -> Either Mir:MTerm Mir:MTerm
+    = @ ? n, Either:Left r -> Either:Left (Mir:MTerm:EDrop (n * r))
+        ? n, Either:Right r -> Either:Right (Mir:MTerm:EDrop (n * r)) ;
+;
+
+let known_drop_size : Mir:Facts -> String -> Known -> Maybe Int
+    = @ ? facts, x, known ->
+        known_drop_size_dc facts (HashMap:get x known) ;
+;
+
+let known_drop_size_dc : Mir:Facts -> Maybe (Int * String) -> Maybe Int
+    = @ ? _, Maybe:Nil -> Maybe:Nil
+        ? facts, Maybe:Val dc -> ctor_size_d facts (fst dc) (rst dc) ;
+;
+
+let try_reuse : Mir:Facts -> Mir:MTerm -> Int -> String -> Either Mir:MTerm Mir:MTerm
+    = @ ? facts, Mir:MTerm:ELet (y * ty * Mir:MTerm:VCtor (ctor * Maybe:Val p) * rest), size, token ->
+            cond (maybe_le_size size (ctor_size_ty facts ty ctor))
+                (Either:Right (Mir:MTerm:ELet (y * ty
+                    * Mir:MTerm:VCtorReuse (token * ctor * p) * rest)))
+                (reuse_wrap_let y ty (Mir:MTerm:VCtor (ctor * Maybe:Val p))
+                    (try_reuse facts rest size token))
+        ? facts, Mir:MTerm:ELet (y * ty * v * rest), size, token ->
+            reuse_wrap_let y ty v (try_reuse facts rest size token)
+        ? facts, Mir:MTerm:EDup (n * rest), size, token ->
+            reuse_wrap_dup n (try_reuse facts rest size token)
+        ? facts, Mir:MTerm:EDrop (n * rest), size, token ->
+            reuse_wrap_drop n (try_reuse facts rest size token)
+        ? _, other, _, _ -> Either:Left other ;
+;
+
+let arm_pat : Mir:MTerm -> Mir:MPat
+    = @ ? Mir:MTerm:MArm (pat * _) -> pat
+        ? _ -> Mir:MPat:PWild ;
+;
+
+let arm_body : Mir:MTerm -> Mir:MTerm
+    = @ ? Mir:MTerm:MArm (_ * body) -> body
+        ? other -> other ;
+;
+
+let known_after_arm : Tys -> Known -> Mir:MAtom -> Mir:MPat -> Known
+    = @ ? tys, known, Mir:MAtom:AVar s, Mir:MPat:PCtor c ->
+            let k : Maybe Mir:MTy = HashMap:get s tys in
+            known_add_data s c known k
+        ? _, known, _, _ -> known ;
+;
+
+let known_add_data : String -> String -> Known -> Maybe Mir:MTy -> Known
+    = @ ? s, c, known, Maybe:Val ty ->
+            known_add_inner s c known (Mir:mt_inner ty)
+        ? _, _, known, Maybe:Nil -> known ;
+;
+
+let known_add_inner : String -> String -> Known -> Mir:MTy -> Known
+    = @ ? s, c, known, Mir:MTy:MData d -> HashMap:insert s (d * c) known
+        ? _, _, known, _ -> known ;
+;
+
+let reuse_after_drop : Mir:Facts -> String -> Mir:MTerm -> Int -> Maybe Int -> (Mir:MTerm * Int)
+    = @ ? facts, x, rest, counter, Maybe:Nil ->
+            (Mir:MTerm:EDrop (x * rest) * counter)
+        ? facts, x, rest, counter, Maybe:Val size ->
+            let c = add counter 1 in
+            let tok = concat "%tok" (show c) in
+            let rr = try_reuse facts rest size tok in
+            let finish : Either Mir:MTerm Mir:MTerm -> (Mir:MTerm * Int) = @
+                ? Either:Right r -> (Mir:MTerm:EDropReuse (tok * x * r) * c)
+                ? Either:Left r -> (Mir:MTerm:EDrop (x * r) * counter) ;
+            in
+            finish rr ;
+;
+
+let walk_reuse
+    : Mir:Facts -> Tys -> Known -> String -> Int -> Mir:MTerm -> (Mir:MTerm * Int)
+    = @ ? facts, tys, known, fname, counter, Mir:MTerm:ELet (x * t * v * rest) ->
+            let vr : (Mir:MTerm * Int) = @
+                ? Mir:MTerm:VLambda (param * body * free) ->
+                    let rr = walk_reuse facts tys HashMap:empty fname counter body in
+                    (Mir:MTerm:VLambda (param * fst rr * free) * rst rr)
+                ? Mir:MTerm:VDelay (body * free) ->
+                    let rr = walk_reuse facts tys HashMap:empty fname counter body in
+                    (Mir:MTerm:VDelay (fst rr * free) * rst rr)
+                ? other -> (other * counter) ; v
+            in
+            let rr2 = walk_reuse facts tys known fname (rst vr) rest in
+            (Mir:MTerm:ELet (x * t * fst vr * fst rr2) * rst rr2)
+        ? facts, tys, known, fname, counter, Mir:MTerm:EDup (n * rest) ->
+            let rr = walk_reuse facts tys known fname counter rest in
+            (Mir:MTerm:EDup (n * fst rr) * rst rr)
+        ? facts, tys, known, fname, counter, Mir:MTerm:EDropReuse (tok * x * rest) ->
+            let rr = walk_reuse facts tys known fname counter rest in
+            (Mir:MTerm:EDropReuse (tok * x * fst rr) * rst rr)
+        ? facts, tys, known, fname, counter, Mir:MTerm:ETake (_ * _ * _ * _ * rest) ->
+            rest * counter
+        ? _, _, _, _, counter, Mir:MTerm:ERet a -> (Mir:MTerm:ERet a * counter)
+        ? facts, tys, known, fname, counter, Mir:MTerm:ECase (a * arms) ->
+            let step : (List Mir:MTerm * Int) -> Mir:MTerm -> (List Mir:MTerm * Int) =
+                @ acc, arm ->
+                    let k2 = known_after_arm tys known a (arm_pat arm) in
+                    let rr = walk_reuse facts tys k2 fname (rst acc) (arm_body arm) in
+                    (list_append (fst acc)
+                        (List:Cons (Mir:MTerm:MArm (arm_pat arm * fst rr) * []))
+                        * rst rr) ;
+            in
+            let ar = foldl step ([] * counter) arms in
+            (Mir:MTerm:ECase (a * fst ar) * rst ar)
+        ? facts, tys, known, fname, counter, Mir:MTerm:EDrop (x * rest) ->
+            let size_opt : Maybe Int = known_drop_size facts x known in
+            let rr = walk_reuse facts tys known fname counter rest in
+            reuse_after_drop facts x (fst rr) (rst rr) size_opt
+        ? _, _, _, _, counter, other -> (other * counter) ;
+;
+
+let reuse_func : Mir:Facts -> Mir:MFunc -> Mir:MFunc
+    = @ facts, f ->
+        let tys = collect_tys f in
+        let rr = walk_reuse facts tys HashMap:empty (Mir:mfunc_name f) 0 (Mir:mfunc_body f) in
+        Mir:with_mfunc_body (fst rr) f ;
+;
+
+let reuse_all : Mir:Facts -> List Mir:MFunc -> List Mir:MFunc
+    = @ facts, fs -> map (@ f -> reuse_func facts f ;) fs ;
+;
+
+# ---- dup/drop fusion (take) ----
+
+let TkItem : Type
+    = TkILet + TkIDup + TkIDrop + TkIDropReuse
+& TkILet : (String * Mir:MTy * Mir:MTerm) -> TkItem
+& TkIDup : String -> TkItem
+& TkIDrop : String -> TkItem
+& TkIDropReuse : (String * String) -> TkItem
+;
+
+let field_parts : Mir:MTerm -> Maybe (String * String * Int)
+    = @ ? Mir:MTerm:VField (Mir:MAtom:AVar x * c * i) -> Maybe:Val (x * c * i)
+        ? _ -> Maybe:Nil ;
+;
+
+let fusable
+    : Mir:MTerm -> String -> String -> HashSet Int -> Bool
+    = @ ? Mir:MTerm:EDrop (n * tail), x, c, seen ->
+            cond (eq n x) Bool:True (fusable tail x c seen)
+        ? Mir:MTerm:EDropReuse (_ * n * tail), x, c, seen ->
+            cond (eq n x) Bool:True (fusable tail x c seen)
+        ? Mir:MTerm:ELet (_ * _ * Mir:MTerm:VField (Mir:MAtom:AVar x2 * c2 * j) * r), x, c, seen ->
+            cond (eq x2 x)
+                (cond (and (eq c2 c) (not (HashSet:member j seen)))
+                    (fusable r x c (HashSet:insert j seen))
+                    Bool:False)
+                (fusable r x c seen)
+        ? Mir:MTerm:ELet (_ * _ * Mir:MTerm:VField (_ * _ * _) * r), x, c, seen ->
+            fusable r x c seen
+        ? Mir:MTerm:ELet (_ * _ * v * r), x, c, seen ->
+            cond (HashSet:member x (Mir:fv_value v))
+                Bool:False
+                (fusable r x c seen)
+        ? Mir:MTerm:EDup (n * r), x, c, seen ->
+            cond (eq n x) Bool:False (fusable r x c seen)
+        ? _, _, _, _ -> Bool:False ;
+;
+
+let fusable_start : Mir:MTerm -> String -> String -> Int -> Bool
+    = @ rest, x, c, first -> fusable rest x c (HashSet:singleton first) ;
+;
+
+let TakeScan : Type
+    = List (String * Mir:MTy * Int)
+      * List TkItem
+      * (Maybe String * Mir:MTerm);
+
+let scan_take
+    : String -> List (String * Mir:MTy * Int) -> List TkItem -> Mir:MTerm -> TakeScan
+    = @ ? x, binds, items, Mir:MTerm:EDrop (n * tail) ->
+            cond (eq n x)
+                ((reverse binds) * (reverse items) * (Maybe:Nil * tail))
+                (scan_take x binds (List:Cons (TkItem:TkIDrop n * items)) tail)
+        ? x, binds, items, Mir:MTerm:EDropReuse (tok * n * tail) ->
+            cond (eq n x)
+                ((reverse binds) * (reverse items) * (Maybe:Val tok * tail))
+                (scan_take x binds (List:Cons (TkItem:TkIDropReuse (tok * n) * items)) tail)
+        ? x, binds, items, Mir:MTerm:ELet (y * t * Mir:MTerm:VField (Mir:MAtom:AVar x2 * c2 * j) * r) ->
+            cond (eq x2 x)
+                (scan_take x (List:Cons ((y * t * j) * binds)) items r)
+                (scan_take x binds (List:Cons (TkItem:TkILet (y * t
+                    * Mir:MTerm:VField (Mir:MAtom:AVar x2 * c2 * j)) * items)) r)
+        ? x, binds, items, Mir:MTerm:ELet (y * t * v * r) ->
+            scan_take x binds (List:Cons (TkItem:TkILet (y * t * v) * items)) r
+        ? x, binds, items, Mir:MTerm:EDup (n * r) ->
+            scan_take x binds (List:Cons (TkItem:TkIDup n * items)) r
+        ? _, binds, items, tail ->
+            ((reverse binds) * (reverse items) * (Maybe:Nil * tail)) ;
+;
+
+let wrap_item : (Mir:MTerm -> Mir:MTerm) -> TkItem -> Mir:MTerm -> Mir:MTerm
+    = @ ? rec, TkItem:TkILet (x * t * v), rest ->
+            let v2 : Mir:MTerm = @
+                ? Mir:MTerm:VLambda (param * body * free) ->
+                    Mir:MTerm:VLambda (param * rec body * free)
+                ? Mir:MTerm:VDelay (body * free) -> Mir:MTerm:VDelay (rec body * free)
+                ? other -> other ; v
+            in
+            Mir:MTerm:ELet (x * t * v2 * rest)
+        ? rec, TkItem:TkIDup n, rest -> Mir:MTerm:EDup (n * rest)
+        ? rec, TkItem:TkIDrop n, rest -> Mir:MTerm:EDrop (n * rest)
+        ? rec, TkItem:TkIDropReuse (tok * n), rest -> Mir:MTerm:EDropReuse (tok * n * rest) ;
+;
+
+let tk
+    : Mir:MTerm -> Mir:MTerm
+    = @ ? Mir:MTerm:ELet (y * t * Mir:MTerm:VField (Mir:MAtom:AVar x * c * i) * rest) ->
+            cond (fusable_start rest x c i)
+                (let sc = scan_take x [] [] rest in
+                 let binds = fst sc in
+                 let items = fst (rst sc) in
+                 let mid = rst (rst sc) in
+                 let token = fst mid in
+                 let tail = rst mid in
+                 let tail2 = tk tail in
+                 let rest2 = foldl (@ acc, it -> wrap_item tk it acc ;) tail2 (reverse items) in
+                 Mir:MTerm:ETake (binds * x * c * token * rest2))
+                (Mir:MTerm:ELet (y * t
+                    * Mir:MTerm:VField (Mir:MAtom:AVar x * c * i)
+                    * tk rest))
+        ? Mir:MTerm:ELet (y * t * v * rest) ->
+            let v2 : Mir:MTerm = @
+                ? Mir:MTerm:VLambda (param * body * free) ->
+                    Mir:MTerm:VLambda (param * tk body * free)
+                ? Mir:MTerm:VDelay (body * free) -> Mir:MTerm:VDelay (tk body * free)
+                ? other -> other ; v
+            in
+            Mir:MTerm:ELet (y * t * v2 * tk rest)
+        ? Mir:MTerm:ECase (a * arms) ->
+            let armf : Mir:MTerm -> Mir:MTerm = @
+                ? Mir:MTerm:MArm (pat * body) -> Mir:MTerm:MArm (pat * tk body)
+                ? other -> other ;
+            in
+            Mir:MTerm:ECase (a * map armf arms)
+        ? Mir:MTerm:EDup (n * rest) -> Mir:MTerm:EDup (n * tk rest)
+        ? Mir:MTerm:EDrop (n * rest) -> Mir:MTerm:EDrop (n * tk rest)
+        ? Mir:MTerm:EDropReuse (tok * n * rest) -> Mir:MTerm:EDropReuse (tok * n * tk rest)
+        ? other -> other ;
+;
+
+export take
+let take : Mir:MProgram -> Mir:MProgram
+    = @ prog ->
+        let fs = map (@ f -> Mir:with_mfunc_body (tk (Mir:mfunc_body f)) f ;)
+            (Mir:mprogram_funcs prog) in
+        Mir:with_mprogram_funcs fs prog ;
+;
+
+# ---- pipeline ----
+
+export run
+let run : Mir:MProgram -> Mir:MProgram
+    = @ prog ->
+        let p0 = forward prog in
+        let p1 = Pack:run p0 in
+        let p2 = infer_borrows p1 in
+        let borrowed = foldl (@ m, f ->
+            HashMap:insert (Mir:mfunc_name f) (Mir:mfunc_borrowed f) m ;)
+            HashMap:empty (Mir:mprogram_funcs p2) in
+        let facts = Mir:Facts:Facts (Mir:mprogram_datas p2) in
+        let fs = insert_all facts borrowed (Mir:mprogram_funcs p2) in
+        let fs2 = reuse_all facts fs in
+        let p3 = Mir:with_mprogram_funcs fs2 p2 in
+        take p3 ;
+;

@@ -1,0 +1,68 @@
+module Arith |=
+
+# Compile-time integer semantics (`src/arith.rs`).
+#
+# Differences from `arith.rs`:
+#   - Type-level naturals are `Int` here (the self-hosted compiler does not have a
+#     separate `u64`), so the overflow bound is the signed 32-bit maximum.
+#   - `int_to_nat` returns `Either NatError Int`; `NatError` is a small data type.
+
+export iadd
+let iadd : Int -> Int -> Int = @ a, b -> add a b ;
+;
+
+export isub
+let isub : Int -> Int -> Int = @ a, b -> sub a b ;
+;
+
+export imul
+let imul : Int -> Int -> Int = @ a, b -> mul a b ;
+;
+
+export idiv
+let idiv : Int -> Int -> Maybe Int
+    = @ a, b -> cond (eq b 0) Maybe:Nil (Maybe:Val (div a b)) ;
+;
+
+export imod
+let imod : Int -> Int -> Maybe Int
+    = @ a, b -> cond (eq b 0) Maybe:Nil (Maybe:Val (mod a b)) ;
+;
+
+export NatError
+let NatError : Type
+    = Negative + Overflow
+& Negative : Int -> NatError
+& Overflow : NatError
+;
+
+export int_to_nat
+let int_to_nat : Int -> Either NatError Int
+    = @ i -> cond (ls i 0)
+        (Either:Left (NatError:Negative i))
+        (Either:Right i) ;
+;
+
+let max_nat : Int = 2147483647;
+
+export nat_add
+let nat_add : Int -> Int -> Either NatError Int
+    = @ a, b ->
+        cond (or (ls a 0) (or (ls b 0) (gr a (sub max_nat b))))
+            (Either:Left NatError:Overflow)
+            (Either:Right (add a b)) ;
+;
+
+export nat_mul
+let nat_mul : Int -> Int -> Either NatError Int
+    = @ a, b ->
+        cond (or (ls a 0) (or (ls b 0) (cond (eq a 0) Bool:False (gre b (div max_nat a)))))
+            (Either:Left NatError:Overflow)
+            (Either:Right (mul a b)) ;
+;
+
+# No truncated-at-zero subtraction: the caller checks `a >= b` first.
+export nat_sub
+let nat_sub : Int -> Int -> Maybe Int
+    = @ a, b -> cond (ls a b) Maybe:Nil (Maybe:Val (sub a b)) ;
+;

@@ -1,0 +1,2364 @@
+module Erase |=
+
+# Erasure: the elaborated kernel program, lowered to the typed ANF IR (`src/erase.rs`).
+#
+# The Rust module mutates `Elab` and calls the kernel directly. Here the same work runs in a
+# small state monad `R` over an `Er` record, and kernel/NBE computations run through `keval`,
+# which writes the kernel state (refinements and constraints) back into `Elab`.
+#
+# Differences from `erase.rs`:
+#   - Errors are `String`s (no `Diagnostic` module yet); `erase` returns
+#     `Either (List String) Erased`.
+#   - `Ir:Itm` is the merged value/expression type (see `ir.iota`).
+#   - `super_field` and GADT branch pruning follow the Rust structure, but without
+#     `num_bigint`: `LNat`/`LInt` are already `Int`.
+
+import ./types.iota
+import ./lang.iota
+import ./parser/ast.iota
+import ./parser/lexer.iota
+import ./elab/state.iota
+import ./elab/termutil.iota
+import ./dtt/conv.iota
+import ./dtt/check.iota
+import ./dtt/data.iota
+import ./dtt/kernel.iota
+import ./dtt/level.iota
+import ./dtt/nbe.iota
+import ./dtt/namemap.iota
+import ./dtt/term.iota
+import ./dtt/total.iota
+import ./dtt/value.iota
+import std/hashmap.iota
+import std/hashset.iota
+import std/sort.iota
+import std/str.iota
+import ./ir.iota
+
+export Erased
+let Erased : Type
+    = Erased
+& Erased : (Ir:IrProgram * Types:TypeInfo) -> Erased
+;
+
+# a closed dictionary: an instance applied to closed dictionaries
+export Dict
+let Dict : Type
+    = Dict
+& Dict : (String * List Dict) -> Dict
+;
+
+export Base
+let Base : Type
+    = BGlobal + BMethod
+& BGlobal : String -> Base
+& BMethod : (String * Int) -> Base
+;
+
+export Ent
+let Ent : Type
+    = ERt + EErased + EDict
+& ERt : String -> Ent
+& EErased : Ent
+& EDict : Dict -> Ent
+;
+
+export Local
+let Local : Type
+    = Local
+& Local : (Ent * Value * Bool) -> Local
+;
+
+export Inst
+let Inst : Type
+    = Inst
+& Inst : (Base * List Dict * String) -> Inst
+;
+
+export Bk
+let Bk : Type
+    = BkErased + BkDict + BkRt
+& BkErased : Bk
+& BkDict : Bk
+& BkRt : Bk
+;
+
+export Walk
+let Walk : Type
+    = Walk
+& Walk : (List Ir:Atom * List Types:Ty * List Dict * Value) -> Walk
+;
+
+export Binds
+let Binds : Type = List (String * Types:Ty * Ir:Itm);
+
+# (elab, lang, locals, env, fresh, queue, seen, functions, externs, extern_names, span,
+#  class_datas, selectors, super_selectors)
+export Er
+let Er : Type
+    = Er
+& Er : (ElabState:Elab * Lang:Lang * List Local * Values:Env Value * Int * List Inst
+        * HashSet String * List Ir:Function * List Ir:Extern * HashSet String
+        * Lexer:Span * HashSet String * HashMap String (String * Int)
+        * HashMap String (String * Int)
+        * Binds) -> Er
+;
+
+export R
+let R : (a : Type) -> Type
+    = R
+& R : (Er -> Either String (Er * a)) -> R a
+;
+
+let r_map_res : [a : Type] -> [b : Type] -> (a -> b) -> Either String (Er * a) -> Either String (Er * b)
+    = @ ? _, Either:Left msg -> Either:Left msg
+        ? f, Either:Right (er * x) -> Either:Right (er * f x) ;
+;
+
+let r_bind_res : [a : Type] -> [b : Type] -> (a -> R b) -> Either String (Er * a) -> Either String (Er * b)
+    = @ ? _, Either:Left msg -> Either:Left msg
+        ? f, Either:Right (er * x) ->
+            let g : R b -> Er -> Either String (Er * b)
+                = @ ? R:R p, e -> p e ; in
+            g (f x) er ;
+;
+
+instance Functor R |=
+    let map : [a : Type] -> [b : Type] -> (a -> b) -> R a -> R b
+        = @ ? f, R:R p -> R:R (@ er -> r_map_res f (p er) ;) ;
+    ;
+;
+
+instance Applicative R |=
+    let pure : [a : Type] -> a -> R a
+        = @ x -> R:R (@ er -> Either:Right (er * x) ;) ;
+    ;
+
+    let apply : [a : Type] -> [b : Type] -> R (a -> b) -> R a -> R b
+        = @ ? R:R pf, R:R px ->
+            R:R (@ er ->
+              let g : Either String (Er * (a -> b)) -> Either String (Er * b)
+                  = @ ? Either:Left m -> Either:Left m
+                      ? Either:Right (e1 * f) -> r_map_res f (px e1) ; in
+              g (pf er) ;) ;
+    ;
+;
+
+instance Monad R |=
+    let bind : [a : Type] -> [b : Type] -> (a -> R b) -> R a -> R b
+        = @ ? f, R:R p -> R:R (@ er -> r_bind_res f (p er) ;) ;
+    ;
+;
+
+let r_pure : [a : Type] -> a -> R a
+    = @ x -> R:R (@ er -> Either:Right (er * x) ;) ;
+;
+
+let r_fail : [a : Type] -> String -> R a
+    = @ msg -> R:R (@ er -> Either:Left msg ;) ;
+;
+
+let r_get : R Er
+    = R:R (@ er -> Either:Right (er * er) ;) ;
+
+let r_put : Er -> R Unit
+    = @ er -> R:R (@ ignored -> Either:Right (er * unit) ;) ;
+;
+
+let r_modify : (Er -> Er) -> R Unit
+    = @ f -> R:R (@ er -> Either:Right (f er * unit) ;) ;
+;
+
+let r_lift : [a : Type] -> (Er -> Either String a) -> R a
+    = @ f ->
+        R:R (@ er ->
+            let g = @ ? Either:Left m -> Either:Left m
+                      ? Either:Right x -> Either:Right (er * x) ; in
+            g (f er) ;) ;
+;
+
+let r_either : [a : Type] -> Either String a -> R a
+    = @ ? Either:Left msg -> r_fail msg
+        ? Either:Right x -> r_pure x ;
+;
+
+let maybe_val : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let is_nil : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let list_nth : [a : Type] -> Int -> List a -> Maybe a
+    = @ ? _, [] -> Maybe:Nil
+        ? 0, List:Cons (x * _) -> Maybe:Val x
+        ? i, List:Cons (_ * xs) -> list_nth (sub i 1) xs ;
+;
+
+let str_starts_go : String -> String -> Bool
+    = @ ? [], _ -> Bool:True
+        ? _, [] -> Bool:False
+        ? List:Cons (p * ps), List:Cons (c * cs) ->
+            cond (eq p c) (str_starts_go ps cs) Bool:False ;
+;
+let str_starts : String -> String -> Bool
+    = @ needle, s -> str_starts_go needle s ;
+;
+
+let str_find_go : String -> String -> Int -> Maybe Int
+    = @ ? _, [], _ -> Maybe:Nil
+        ? needle, List:Cons (c * cs), i ->
+            cond (str_starts needle (List:Cons (c * cs)))
+                (Maybe:Val i)
+                (str_find_go needle cs (add i 1)) ;
+;
+
+let str_split_once : String -> String -> Maybe (String * String)
+    = @ sep, s ->
+        let r = str_find_go sep s 0 in
+        let g = @ ? Maybe:Nil -> Maybe:Nil
+                  ? Maybe:Val idx ->
+                      let a = take idx s in
+                      let b = drop (add idx (len sep)) s in
+                      Maybe:Val (a * b) ; in
+        g r ;
+;
+
+let str_rfind_go : String -> String -> Int -> Maybe Int -> Maybe Int
+    = @ ? _, [], _, best -> best
+        ? sep, List:Cons (c * cs), i, best ->
+            let next = cond (str_starts sep (List:Cons (c * cs))) (Maybe:Val i) best in
+            str_rfind_go sep cs (add i 1) next ;
+;
+
+let str_rsplit_once : String -> String -> Maybe (String * String)
+    = @ sep, s ->
+        let r = str_rfind_go sep s 0 Maybe:Nil in
+        let g = @ ? Maybe:Nil -> Maybe:Nil
+                  ? Maybe:Val idx ->
+                      let a = take idx s in
+                      let b = drop (add idx (len sep)) s in
+                      Maybe:Val (a * b) ; in
+        g r ;
+;
+
+let data_v : String -> Value
+    = @ n -> Value:VData (n * [] * []) ;
+;
+
+let glob_v : String -> Value
+    = @ n -> Value:VNeutral (Head:HGlobal (n * []) * []) ;
+;
+
+let r_with_prefix : [a : Type] -> String -> R a -> R a
+    = @ ? p, R:R f ->
+        R:R (@ er ->
+            let g : Either String (Er * a) -> Either String (Er * a)
+                = @ ? Either:Left m -> Either:Left (append p m)
+                    ? Either:Right x -> Either:Right x ; in
+            g (f er) ;) ;
+;
+
+let maybe_map_r : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b
+    = @ ? _, Maybe:Nil -> Maybe:Nil
+        ? f, Maybe:Val x -> Maybe:Val (f x) ;
+;
+
+let str_list_mem : String -> List String -> Bool
+    = @ ? _, [] -> Bool:False
+        ? s, List:Cons (x * rest) -> cond (eq s x) Bool:True (str_list_mem s rest) ;
+;
+
+# ---- Er field helpers ----
+
+let er_elab : Er -> ElabState:Elab
+    = @ ? Er:Er (e * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> e ;
+;
+let er_lang : Er -> Lang:Lang
+    = @ ? Er:Er (_ * l * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> l ;
+;
+let er_locs : Er -> List Local
+    = @ ? Er:Er (_ * _ * l * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> l ;
+;
+let er_env : Er -> Values:Env Value
+    = @ ? Er:Er (_ * _ * _ * v * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> v ;
+;
+let er_fresh : Er -> Int
+    = @ ? Er:Er (_ * _ * _ * _ * f * _ * _ * _ * _ * _ * _ * _ * _ * _ * _) -> f ;
+;
+let er_queue : Er -> List Inst
+    = @ ? Er:Er (_ * _ * _ * _ * _ * q * _ * _ * _ * _ * _ * _ * _ * _ * _) -> q ;
+;
+let er_seen : Er -> HashSet String
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * s * _ * _ * _ * _ * _ * _ * _ * _) -> s ;
+;
+let er_functions : Er -> List Ir:Function
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * _ * f * _ * _ * _ * _ * _ * _ * _) -> f ;
+;
+let er_externs : Er -> List Ir:Extern
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * _ * _ * x * _ * _ * _ * _ * _ * _) -> x ;
+;
+let er_extern_names : Er -> HashSet String
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * _ * _ * _ * x * _ * _ * _ * _ * _) -> x ;
+;
+let er_span : Er -> Lexer:Span
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * s * _ * _ * _ * _) -> s ;
+;
+let er_class_datas : Er -> HashSet String
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * c * _ * _ * _) -> c ;
+;
+let er_selectors : Er -> HashMap String (String * Int)
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * m * _ * _) -> m ;
+;
+let er_super_selectors : Er -> HashMap String (String * Int)
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * m * _) -> m ;
+;
+
+let er_binds : Er -> Binds
+    = @ ? Er:Er (_ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * _ * b) -> b ;
+;
+let with_binds : Binds -> Er -> Er
+    = @ ? b, Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * _) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+
+let with_locs : List Local -> Er -> Er
+    = @ ? l, Er:Er (e * g * _ * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+let with_env : Values:Env Value -> Er -> Er
+    = @ ? v, Er:Er (e * g * l * _ * f * q * s * fn * x * xn * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+let with_fresh : Int -> Er -> Er
+    = @ ? f, Er:Er (e * g * l * v * _ * q * s * fn * x * xn * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+let with_queue : List Inst -> Er -> Er
+    = @ ? q, Er:Er (e * g * l * v * f * _ * s * fn * x * xn * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+let with_seen : HashSet String -> Er -> Er
+    = @ ? s, Er:Er (e * g * l * v * f * q * _ * fn * x * xn * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+let with_functions : List Ir:Function -> Er -> Er
+    = @ ? fn, Er:Er (e * g * l * v * f * q * s * _ * x * xn * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+let with_externs : List Ir:Extern -> Er -> Er
+    = @ ? x, Er:Er (e * g * l * v * f * q * s * fn * _ * xn * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+let with_extern_names : HashSet String -> Er -> Er
+    = @ ? xn, Er:Er (e * g * l * v * f * q * s * fn * x * _ * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+let with_elab : ElabState:Elab -> Er -> Er
+    = @ ? e, Er:Er (_ * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ->
+        Er:Er (e * g * l * v * f * q * s * fn * x * xn * sp * c * m * sm * b) ;
+;
+
+# ---- kernel access ----
+
+let er_kernel : Er -> Conv:Kernel
+    = @ er -> ElabState:elab_k (er_elab er) ;
+;
+let er_ctx : Er -> Kern:Ctx
+    = @ er -> Conv:k_ctx (er_kernel er) ;
+;
+let er_globals : Er -> Names:NameMap Kern:GlobalDef
+    = @ er -> Kern:ctx_globals (er_ctx er) ;
+;
+let er_datas : Er -> Names:NameMap Kern:DataDecl
+    = @ er -> Kern:ctx_datas (er_ctx er) ;
+;
+
+let nrun : [a : Type] -> Kern:N a -> Conv:Kernel -> Either String a
+    = @ ? action, Conv:Kernel:Kernel (ctx * _ * _ * meter * _) ->
+        let g : Kern:NResult a -> Either String a
+            = @ ? Kern:NResult:NErr (msg * _) -> Either:Left msg
+                ? Kern:NResult:NOk (x * _) -> Either:Right x ; in
+        g (Kern:run_n action ctx meter) ;
+;
+
+# run a `K` computation and keep the kernel state it reaches
+let keval : [a : Type] -> Conv:K a -> R a
+    = @ action ->
+        bind (@ er ->
+            let kr : Conv:KResult a = Conv:run_k action (er_kernel er) in
+            let g : Conv:KResult a -> R a
+                = @ ? Conv:KResult:KErr (msg * k) ->
+                        let er2 = with_elab (ElabState:with_k k (er_elab er)) er in
+                        bind (@ u -> r_fail msg ;) (r_put er2)
+                    ? Conv:KResult:KOk (x * k) ->
+                        let er2 = with_elab (ElabState:with_k k (er_elab er)) er in
+                        bind (@ u -> r_pure x ;) (r_put er2) ; in
+            g kr ;) r_get ;
+;
+
+let eval_in_env : Values:Env Value -> Terms:Term -> R Value
+    = @ env, t -> r_lift (@ er -> nrun (Nbe:eval env t) (er_kernel er) ;) ;
+;
+
+let ev : Terms:Term -> R Value
+    = @ t -> bind (@ er -> eval_in_env (er_env er) t ;) r_get ;
+;
+
+let fo : Value -> R Value
+    = @ v -> r_lift (@ er -> nrun (Nbe:force v) (er_kernel er) ;) ;
+;
+
+let inst : Values:Closure Value -> Value -> R Value
+    = @ cl, a -> r_lift (@ er -> nrun (Nbe:inst cl a) (er_kernel er) ;) ;
+;
+
+let mk_con_v : String -> Int -> List Levels:Level -> List Value -> R Value
+    = @ n, i, lv, args ->
+        r_lift (@ er -> nrun (Nbe:mk_con n i lv args) (er_kernel er) ;) ;
+;
+
+let ev_for : Values:Closure Value -> Terms:Term -> R Value
+    = @ cl, a ->
+        bind (@ uses ->
+            cond uses
+                (ev a)
+                (bind (@ er -> r_pure (Values:var (len (er_locs er))) ;) r_get) ;)
+            (keval (Check:closure_uses_arg cl)) ;
+;
+
+let er_cmp : String -> String -> Bool
+    = @ a, b -> eq a b ;
+;
+
+let str_eq : String -> String -> Bool
+    = @ a, b -> eq a b ;
+;
+
+let in_class_datas : String -> Er -> Bool
+    = @ n, er -> HashSet:member n (er_class_datas er) ;
+;
+
+let repeat_level : Int -> List Levels:Level
+    = @ ? 0 -> []
+        ? n -> List:Cons (Levels:zero * repeat_level (sub n 1)) ;
+;
+
+let empty_env : Values:Env Value
+    = Values:env_new (repeat_level 64) ;
+
+let global_sig : String -> R Value
+    = @ n ->
+        keval (Conv:lift_n Kern:refuel) > bind (@ u ->
+          bind (@ er ->
+            let res : Maybe Kern:GlobalDef -> Either String Value
+                = @ ? Maybe:Nil -> Either:Left (concat "unknown definition `" (concat n "`"))
+                    ? Maybe:Val g ->
+                        nrun (Nbe:eval empty_env (Data:global_ty g)) (er_kernel er) ; in
+            let g : Either String Value -> R Value
+                = @ ? Either:Left m -> r_fail m
+                    ? Either:Right x -> r_pure x ; in
+            let r = res (Names:get n (er_globals er)) in
+            bind (@ sigv -> r_pure sigv ;) (g r)
+          ;) r_get ;) ;
+;
+let refresh_k : Er -> Er
+    = @ er ->
+        let k = er_kernel er in
+        with_elab (ElabState:with_k k (er_elab er)) er ;
+;
+
+let fresh : String -> R String
+    = @ base ->
+        bind (@ er ->
+            let n = add (er_fresh er) 1 in
+            let text = concat (concat base "_") (show n) in
+            bind (@ u -> r_pure text ;) (r_put (with_fresh n er))
+        ;) r_get ;
+;
+let push_local : Local -> Value -> R Unit
+    = @ loc, v ->
+        bind (@ er ->
+            r_put (with_env (Values:env_push (er_env er) v)
+                    (with_locs (append (er_locs er) [loc]) er)) ;) r_get ;
+;
+
+let snd_cons : [a : Type] -> List a -> List a
+    = @ ? [] -> []
+        ? List:Cons (_ * xs) -> xs ;
+;
+
+let drop_env : Int -> Values:Env Value -> Values:Env Value
+    = @ ? 0, env -> env
+        ? n, Values:Env:Env (vals * lvls) -> drop_env (sub n 1) (Values:Env:Env (snd_cons vals * lvls)) ;
+;
+
+let pop_locals : Int -> R Unit
+    = @ n ->
+        bind (@ er ->
+            let locs = take (sub (len (er_locs er)) n) (er_locs er) in
+            let env = drop_env n (er_env er) in
+            r_put (with_locs locs (with_env env er));) r_get ;
+;
+
+let is_sort : Value -> R Bool
+    = @ v0 ->
+        bind (@ v ->
+            let m = @ ? Value:VType _ -> r_pure Bool:True
+                      ? Value:VPi (_ * _ * cl) ->
+                          bind (@ er ->
+                              let d = len (er_locs er) in
+                              bind (@ b -> is_sort b ;) (inst cl (Values:var d)) ;) r_get
+                      ? _ -> r_pure Bool:False ; in
+            m v ;) (fo v0) ;
+;
+
+let data_head : Value -> R (Maybe String)
+    = @ v0 ->
+        bind (@ v ->
+            let m = @ ? Value:VData (n * _ * _) -> r_pure (Maybe:Val n)
+                      ? _ -> r_pure Maybe:Nil ; in
+            m v ;) (fo v0) ;
+;
+
+let is_proof_ty : Value -> R Bool
+    = @ v ->
+        bind (@ dh ->
+            let m = @ ? Maybe:Nil -> r_pure Bool:False
+                      ? Maybe:Val n ->
+                          bind (@ er ->
+                              r_pure (or (eq n "Equal")
+                                  (or (eq n "Void") (Total:is_proof_family n (er_datas er)))) ;) r_get ; in
+            m dh ;) (data_head v) ;
+;
+
+let is_dict_ty : Value -> R Bool
+    = @ v ->
+        bind (@ dh ->
+            let m = @ ? Maybe:Nil -> r_pure Bool:False
+                      ? Maybe:Val n ->
+                          bind (@ er -> r_pure (HashSet:member n (er_class_datas er)) ;) r_get ; in
+            m dh ;) (data_head v) ;
+;
+
+let bk : Qty -> Value -> R Bk
+    = @ q, dom ->
+        cond (eq_qty_zero q)
+            (r_pure Bk:BkErased)
+            (bind (@ d ->
+                cond d
+                    (r_pure Bk:BkDict)
+                    (bind (@ p ->
+                        cond p
+                            (r_pure Bk:BkErased)
+                            (bind (@ s -> r_pure (cond s Bk:BkErased Bk:BkRt) ;) (is_sort dom)) ;)
+                        (is_proof_ty dom)) ;)
+                (is_dict_ty dom)) ;
+;
+
+let eq_bk : Bk -> Bk -> Bool
+    = @ ? Bk:BkErased, Bk:BkErased -> Bool:True
+        ? Bk:BkDict, Bk:BkDict -> Bool:True
+        ? Bk:BkRt, Bk:BkRt -> Bool:True
+        ? _, _ -> Bool:False ;
+;
+
+let eq_qty_zero : Qty -> Bool
+    = @ ? Qty:QZero -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let qty_erases : Qty -> Value -> R Bool
+    = @ q, ta ->
+        is_proof_ty ta > bind (@ pa ->
+          is_sort ta > bind (@ sa ->
+            r_pure (or (eq_qty_zero q) (or pa sa)) ;) ;) ;
+;
+
+let push_var : Ent -> Value -> R Unit
+    = @ ent, ty ->
+        bind (@ tk ->
+            bind (@ er ->
+                let d = len (er_locs er) in
+                push_local (Local:Local (ent * ty * tk)) (Values:var d) ;) r_get ;) (is_sort ty) ;
+;
+
+let local_type_kinded : Local -> Bool
+    = @ ? Local:Local (_ * _ * tk) -> tk ;
+;
+
+let spine_t_go : Terms:Term -> List Terms:Term -> (Terms:Term * List Terms:Term)
+    = @ ? Terms:Term:TApp (f * a), acc -> spine_t_go f (List:Cons (a * acc))
+        ? h, acc -> (h * reverse acc) ;
+;
+let spine_t : Terms:Term -> (Terms:Term * List Terms:Term)
+    = @ t -> spine_t_go t [] ;
+;
+
+let sort_like_t : Terms:Term -> Bool
+    = @ ? Terms:Term:TType _ -> Bool:True
+        ? Terms:Term:TPi (_ * _ * _ * c) -> sort_like_t c
+        ? _ -> Bool:False ;
+;
+
+let term_pis_pos : Terms:Term -> List Bool
+    = @ ? Terms:Term:TPi (_ * _ * a * b) -> List:Cons (sort_like_t a * term_pis_pos b)
+        ? _ -> [] ;
+;
+
+let data_pos : String -> Er -> List Bool
+    = @ n, er ->
+        let g = @ ? Maybe:Nil -> []
+                  ? Maybe:Val d -> term_pis_pos (Data:data_sig d) ; in
+        g (Names:get n (er_datas er)) ;
+;
+
+# ---- type translation ----
+
+let tr_pair_sum : (Value -> R Types:Ty) -> List Value -> R Types:Ty
+    = @ ? rec, List:Cons (a * List:Cons (b * _)) ->
+            bind (@ ta ->
+                bind (@ tb -> r_pure (Types:Ty:TySum (ta * tb)) ;) (rec b) ;) (rec a)
+        ? _, _ -> r_pure Types:Ty:TyUnit ;
+;
+
+let fold_ty_args : (Value -> R Types:Ty) -> Types:Ty -> List Value -> List Bool -> R Types:Ty
+    = @ ? rec, t, [], _ -> r_pure t
+        ? rec, t, List:Cons (a * rest), List:Cons (keep * ps) ->
+            bind (@ ta -> fold_ty_args rec (Types:Ty:TyApp (t * ta)) rest ps ;)
+                (cond keep (rec a) (r_pure (Types:Ty:TyLit 0)))
+        ? rec, t, List:Cons (a * rest), [] ->
+            bind (@ ta -> fold_ty_args rec (Types:Ty:TyApp (t * ta)) rest [] ;) (rec a) ;
+;
+
+let tr_spine : (Value -> R Types:Ty) -> Types:Ty -> List (Values:Elim Value) -> R Types:Ty
+    = @ ? rec, t, [] -> r_pure t
+        ? rec, t, List:Cons (Values:Elim:ElApp a * rest) ->
+            bind (@ ta -> tr_spine rec (Types:Ty:TyApp (t * ta)) rest ;) (rec a)
+        ? rec, t, List:Cons (_ * rest) -> tr_spine rec t rest ;
+;
+
+let tr_data : (Value -> R Types:Ty) -> Er -> String -> List Value -> R Types:Ty
+    = @ rec, er, n, args -> fold_ty_args rec (Types:Ty:TyNamed n) args (data_pos n er) ;
+;
+
+let tr_data_dispatch : (Value -> R Types:Ty) -> String -> List Value -> R Types:Ty
+    = @ rec, n, args ->
+        r_get > bind (@ er ->
+            cond (HashSet:member n (er_class_datas er))
+                (r_pure Types:Ty:TyUnit)
+                (tr_data rec er n args) ;) ;
+;
+
+let tr : Value -> R Types:Ty
+    = @ v0 ->
+        fo v0 > bind (@ v ->
+            let m = @ ? Value:VType _ -> r_pure Types:Ty:TyUnit
+                      ? Value:VLit (Lit:LNat n) -> r_pure (Types:Ty:TyLit n)
+                      ? Value:VLit _ -> r_pure (Types:Ty:TyLit 0)
+                      ? Value:VPi (q * a * cl) ->
+                          bk q a > bind (@ k ->
+                            tr a > bind (@ da ->
+                              r_get > bind (@ er ->
+                                let d = len (er_locs er) in
+                                push_var Ent:EErased a > bind (@ ignored ->
+                                  inst cl (Values:var d) > bind (@ body ->
+                                    tr body > bind (@ cod ->
+                                      pop_locals 1 > bind (@ ignored2 ->
+                                        r_pure (cond (eq_bk k Bk:BkRt) (Types:Ty:TyFn (da * cod)) cod) ;) ;) ;) ;) ;) ;) ;)
+                      ? Value:VSigma (q * a * cl) ->
+                          is_proof_ty a > bind (@ pa ->
+                            is_sort a > bind (@ sa ->
+                              let erased = or (eq_qty_zero q) (or pa sa) in
+                              tr a > bind (@ da ->
+                                r_get > bind (@ er ->
+                                  let d = len (er_locs er) in
+                                  push_var Ent:EErased a > bind (@ ignored ->
+                                    inst cl (Values:var d) > bind (@ body ->
+                                      tr body > bind (@ cod ->
+                                        pop_locals 1 > bind (@ ignored2 ->
+                                          r_pure (cond erased cod (Types:Ty:TyProduct (da * cod))) ;) ;) ;) ;) ;) ;) ;) ;)
+                      ? Value:VData (n * _ * args) ->
+                          cond (eq n "Nat") (r_pure Types:Ty:TyInt)
+                            (cond (or (eq n "Unit") (eq n "Equal")) (r_pure Types:Ty:TyUnit)
+                              (cond (or (eq n "Bool") (eq n "Void")) (r_pure (Types:Ty:TyNamed n))
+                                (cond (and (eq n "Sum") (eq (len args) 2))
+                                  (tr_pair_sum tr args)
+                                  (tr_data_dispatch tr n args))))
+                      ? Value:VNeutral (Head:HVar l * sp) ->
+                          r_get > bind (@ er ->
+                            let dh = list_nth l (er_locs er) in
+                            let g = @ ? Maybe:Nil -> r_pure (Types:Ty:TyLit 0)
+                                      ? Maybe:Val loc ->
+                                          cond (local_type_kinded loc)
+                                            (tr_spine tr (Types:Ty:TyVar l) sp)
+                                            (r_pure (Types:Ty:TyLit 0)) ; in
+                            g dh ;)
+                      ? Value:VNeutral (Head:HGlobal (n * _) * sp) ->
+                          cond (eq n "Int") (tr_spine tr Types:Ty:TyInt sp)
+                            (cond (eq n "Float") (tr_spine tr Types:Ty:TyFloat sp)
+                              (cond (eq n "Char") (tr_spine tr Types:Ty:TyChar sp)
+                                (cond (eq n "IO") (tr_spine tr (Types:Ty:TyNamed "IO") sp)
+                                  (r_pure Types:Ty:TyUnit))))
+                      ? _ -> r_pure (Types:Ty:TyLit 0) ; in
+            m v ;) ;
+;
+
+# ---- names and requests ----
+
+let ir_name : String -> String
+    = @ k ->
+        let k2 = Str:replace " " "_" k in
+        cond (or (Str:contains ":" k2) (or (Str:contains "@" k2) (Str:contains "#" k2)))
+            k2
+            (concat "Prelude:" k2) ;
+;
+
+let extern_alt : String -> Lang:Lang -> Maybe String
+    = @ k, lang ->
+        let g = @ ? Maybe:Val p ->
+                    let rest = rst p in
+                    let g2 = @ ? Maybe:Val p2 ->
+                                 let head = fst p2 in
+                                 let m = rst p2 in
+                                 let alt = concat head (concat ":" m) in
+                                 cond (not (is_nil (Lang:intrinsic alt lang))) (Maybe:Val alt) Maybe:Nil
+                             ? Maybe:Nil -> Maybe:Nil ; in
+                    g2 (str_rsplit_once ":" rest)
+                ? Maybe:Nil -> Maybe:Nil ; in
+        g (str_split_once "@" k) ;
+;
+
+let extern_name : String -> Lang:Lang -> String
+    = @ k, lang ->
+        let alt = extern_alt k lang in
+        maybe_val (ir_name k) alt ;
+;
+
+let find_instance : List (String * List String) -> String -> Maybe String
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons ((c * ists) * rest), inst ->
+            cond (elem inst ists) (Maybe:Val c) (find_instance rest inst) ;
+;
+
+let instance_class_pure : Er -> String -> Either String String
+    = @ er, i ->
+        let g = @ ? Maybe:Nil -> Either:Left (concat "`" (concat i "` is not an instance"))
+                  ? Maybe:Val c -> Either:Right c ; in
+        g (find_instance (HashMap:to_list (ElabState:elab_instances (er_elab er))) i) ;
+;
+
+let instance_class : String -> R String
+    = @ inst ->
+        bind (@ er -> r_either (instance_class_pure er inst) ;) r_get ;
+;
+
+let method_name : Int -> Maybe ElabState:ClassInfo -> String
+    = @ ? j, Maybe:Nil -> ""
+        ? j, Maybe:Val (ElabState:ClassInfo:ClassInfo (_ * _ * ms * _)) ->
+            let g = @ ? Maybe:Nil -> ""
+                      ? Maybe:Val (ElabState:MethodInfo:MethodInfo (_ * n * _ * _)) -> n ; in
+            g (list_nth j ms) ;
+;
+
+let dict_key : Dict -> String
+    = @ ? Dict:Dict (inst * args) ->
+        cond (is_empty args) inst
+            (concat inst (concat "(" (concat (Str:join "," (map dict_key args)) ")"))) ;
+;
+
+let count_arr : Types:Ty -> Int
+    = @ ? Types:Ty:TyFn (_ * r) -> add 1 (count_arr r)
+        ? _ -> 0 ;
+;
+
+let class_info_of : String -> Er -> Maybe ElabState:ClassInfo
+    = @ cls, er -> HashMap:get cls (ElabState:elab_classes (er_elab er)) ;
+;
+
+let request_name : Er -> Base -> Either String (String * Bool)
+    = @ ? er, Base:BGlobal n ->
+            let g : Maybe Kern:GlobalDef -> Either String (String * Bool)
+                = @ ? Maybe:Nil -> Either:Left (concat "unknown definition `" (concat n "`"))
+                    ? Maybe:Val g ->
+                        cond (is_nil (Data:global_body g))
+                            (Either:Right (extern_name n (er_lang er) * Bool:True))
+                            (Either:Right (ir_name n * Bool:False)) ; in
+            g (Names:get n (er_globals er))
+        ? er, Base:BMethod (i * j) ->
+            let g : Either String String -> Either String (String * Bool)
+                = @ ? Either:Left m -> Either:Left m
+                    ? Either:Right c ->
+                        let info = class_info_of c er in
+                        Either:Right (concat (concat (ir_name i) "#") (method_name j info) * Bool:False) ; in
+            g (instance_class_pure er i) ;
+;
+
+let request_axiom : Base -> String -> R String
+    = @ base, ir ->
+        bind (@ er2 ->
+            cond (HashSet:member ir (er_extern_names er2))
+                (r_pure ir)
+                (let g = @ ? Base:BGlobal n ->
+                                global_sig n > bind (@ sig ->
+                                    tr sig > bind (@ ty ->
+                                        let ex = Ir:Extern:Extern (ir * count_arr ty * ty * Lang:intrinsic ir (er_lang er2) * er_span er2) in
+                                        r_put (with_extern_names (HashSet:insert ir (er_extern_names er2))
+                                                (with_externs (append (er_externs er2) [ex]) er2)) > bind (@ u ->
+                                            r_pure ir ;) ;) ;)
+                            ? Base:BMethod _ -> r_pure ir ; in
+                 g base) ;) r_get ;
+;
+
+let request_func : Base -> List Dict -> String -> R String
+    = @ base, dicts, ir ->
+        bind (@ er2 ->
+            cond (HashSet:member ir (er_seen er2))
+                (r_pure ir)
+                (bind (@ u -> r_pure ir ;)
+                    (r_put (with_seen (HashSet:insert ir (er_seen er2))
+                        (with_queue (List:Cons (Inst:Inst (base * dicts * ir) * er_queue er2)) er2)))) ;) r_get ;
+;
+
+let add_extern_atom : String -> Types:Ty -> R Ir:Atom
+    = @ name, ty ->
+        bind (@ er ->
+            let ex = Ir:Extern:Extern (name * count_arr ty * ty * Lang:intrinsic name (er_lang er) * er_span er) in
+            bind (@ u -> r_pure (Ir:Atom:AGlobal (name * ty)) ;)
+                (r_put (with_extern_names (HashSet:insert name (er_extern_names er))
+                    (with_externs (append (er_externs er) [ex]) er)));) r_get ;
+;
+
+let builtin_extern : String -> Types:Ty -> R Ir:Atom
+    = @ name, ty ->
+        bind (@ er ->
+            cond (HashSet:member name (er_extern_names er))
+                (r_pure (Ir:Atom:AGlobal (name * ty)))
+                (add_extern_atom name ty);) r_get ;
+;
+
+let request : Base -> List Dict -> R String
+    = @ base, dicts ->
+        bind (@ er ->
+            let res = request_name er base in
+            let g : Either String (String * Bool) -> R String
+                = @ ? Either:Left m -> r_fail m
+                    ? Either:Right (ir * axiom) ->
+                          let ir3 = cond (is_empty dicts) ir
+                              (concat ir (concat "{" (concat (Str:replace " " "_"
+                                  (Str:join "," (map dict_key dicts))) "}"))) in
+                          cond axiom
+                              (request_axiom base ir3)
+                              (request_func base dicts ir3) ; in
+            g res;) r_get ;
+;
+
+# ---- dictionaries ----
+
+let sub_checked : Int -> Int -> Either String Int
+    = @ n, k -> cond (gre n k) (Either:Right (sub n k)) (Either:Left "bad dictionary variable") ;
+;
+
+let pop_to : Int -> R Unit
+    = @ mark ->
+        bind (@ er -> pop_locals (sub (len (er_locs er)) mark) ;) r_get ;
+;
+
+let tail_of : [a : Type] -> List a -> List a
+    = @ ? [] -> []
+        ? List:Cons (_ * xs) -> xs ;
+;
+
+let maybe_global : String -> Names:NameMap Kern:GlobalDef -> Maybe Kern:GlobalDef
+    = @ n, gs -> Names:get n gs ;
+;
+
+let method_nparams : Maybe ElabState:ClassInfo -> Int
+    = @ ? Maybe:Nil -> 0
+        ? Maybe:Val (ElabState:ClassInfo:ClassInfo (_ * n * _ * _)) -> n ;
+;
+
+let mk_ent : Bk -> List Dict -> R Ent
+    = @ k, dargs ->
+        cond (eq_bk k Bk:BkErased) (r_pure Ent:EErased)
+            (cond (eq_bk k Bk:BkDict)
+                (let g = @ ? [] -> r_fail "a dictionary argument is missing"
+                          ? List:Cons (x * _) -> r_pure (Ent:EDict x) ; in
+                 g dargs)
+                (r_fail "an instance with a run-time argument")) ;
+;
+
+let super_loop : (Terms:Term -> R Dict) -> List Dict -> Terms:Term -> Value -> Int -> Int -> R Dict
+    = @ ? rec, dargs, Terms:Term:TLam (q * _ * body), ty, np, field ->
+            fo ty > bind (@ f ->
+                let g = @ ? Value:VPi (_ * dom * cl) ->
+                            bk q dom > bind (@ k ->
+                                mk_ent k dargs > bind (@ ent ->
+                                    r_get > bind (@ er ->
+                                        let d0 = len (er_locs er) in
+                                        push_var ent dom > bind (@ u ->
+                                            inst cl (Values:var d0) > bind (@ ty2 ->
+                                                let nd = cond (eq_bk k Bk:BkDict) (tail_of dargs) dargs in
+                                                super_loop rec nd body ty2 np field ;) ;) ;) ;) ;)
+                        ? _ -> r_fail "a lambda against a non-function type" ; in
+                g f ;)
+        ? rec, dargs, term, ty, np, field ->
+            let g = @ ? Maybe:Nil -> r_fail "a superclass field is missing"
+                      ? Maybe:Val a -> rec a ; in
+            g (list_nth (add np field) (rst (spine_t term))) ;
+;
+
+let super_field_in : (Terms:Term -> R Dict) -> Dict -> Int -> R Dict
+    = @ ? rec, Dict:Dict (inst * dargs), field ->
+        r_get > bind (@ er ->
+            let mg = maybe_global inst (er_globals er) in
+            let body_opt : Maybe Kern:GlobalDef -> R (Maybe Terms:Term)
+                = @ ? Maybe:Nil -> r_pure Maybe:Nil
+                    ? Maybe:Val g -> r_pure (Data:global_body g) ; in
+            body_opt mg > bind (@ bo ->
+                let g : Maybe Terms:Term -> R Dict
+                    = @ ? Maybe:Nil -> r_fail "an instance without a body"
+                        ? Maybe:Val body ->
+                            instance_class inst > bind (@ cls ->
+                              r_get > bind (@ er_mark ->
+                                let mark = len (er_locs er_mark) in
+                                global_sig inst > bind (@ sig ->
+                                  r_get > bind (@ er2 ->
+                                    let info : Maybe ElabState:ClassInfo = class_info_of cls er2 in
+                                    let np = method_nparams info in
+                                    super_loop rec dargs body sig np field > bind (@ d ->
+                                      pop_to mark > bind (@ u -> r_pure d ;) ;) ;) ;) ;) ;) ; in
+                g bo;) ;) ;
+;
+
+let close_dict_global_args : (Terms:Term -> R Dict) -> String -> Value -> List Terms:Term -> List Dict -> R Dict
+    = @ ? rec, n, sig, [], dargs -> r_pure (Dict:Dict (n * dargs))
+        ? rec, n, sig, List:Cons (a * rest), dargs ->
+            fo sig > bind (@ f ->
+                let g = @ ? Value:VPi (q * dom * cl) ->
+                            bk q dom > bind (@ k ->
+                                cond (eq_bk k Bk:BkDict)
+                                    (rec a > bind (@ da ->
+                                        ev_for cl a > bind (@ av ->
+                                            inst cl av > bind (@ sig2 ->
+                                                close_dict_global_args rec n sig2 rest (append dargs [da]) ;) ;) ;))
+                                    (ev_for cl a > bind (@ av ->
+                                        inst cl av > bind (@ sig2 ->
+                                            close_dict_global_args rec n sig2 rest dargs ;) ;)) ;)
+                        ? _ -> r_fail (concat "dictionary `" (concat n "` applied to too many arguments")) ; in
+                g f ;) ;
+;
+
+let local_ent : Local -> Ent
+    = @ ? Local:Local (e * _ * _) -> e ;
+;
+
+let close_dict_go : (Terms:Term -> R Dict) -> Terms:Term -> List Terms:Term -> R Dict
+    = @ ? rec, Terms:Term:TVar i, args ->
+            r_get > bind (@ er ->
+                let l = sub_checked (len (er_locs er)) (add i 1) in
+                let g : Either String Int -> R Dict
+                    = @ ? Either:Left m -> r_fail m
+                        ? Either:Right l2 ->
+                            let g2 : Maybe Local -> R Dict
+                                = @ ? Maybe:Nil -> r_fail "a dictionary variable is not bound to a known instance here"
+                                    ? Maybe:Val loc ->
+                                        let h : Ent -> R Dict
+                                            = @ ? Ent:EDict d -> cond (is_empty args) (r_pure d)
+                                                      (r_fail "a dictionary variable is not bound to a known instance here")
+                                                ? _ -> r_fail "a dictionary variable is not bound to a known instance here" ; in
+                                        h (local_ent loc) ; in
+                            g2 (list_nth l2 (er_locs er)) ; in
+                g l ;)
+        ? rec, Terms:Term:TGlobal (n * _), args ->
+            r_get > bind (@ er ->
+                let sm = er_super_selectors er in
+                cond (HashMap:member n sm)
+                    (let p = maybe_val ("" * 0) (HashMap:get n sm) in
+                     let inner : Maybe Terms:Term -> R Dict
+                         = @ ? Maybe:Val x -> rec x
+                             ? Maybe:Nil -> r_fail "a superclass selector without a dictionary" ; in
+                     inner (list_nth 0 (reverse args)) > bind (@ d0 -> super_field_in rec d0 (rst p) ;))
+                    (global_sig n > bind (@ sig -> close_dict_global_args rec n sig args [] ;)) ;)
+        ? _, _, _ -> r_fail "unsupported dictionary expression" ;
+;
+
+let close_dict : Terms:Term -> R Dict
+    = @ t -> close_dict_go close_dict (fst (spine_t t)) (rst (spine_t t)) ;
+;
+
+
+# ---- helper wrappers and expression lowering ----
+
+let wrap_lets : Binds -> Ir:Itm -> Ir:Itm
+    = @ ? [], tail -> tail
+        ? List:Cons ((x * ty * v) * rest), tail ->
+            Ir:Itm:ELet (x * ty * v * wrap_lets rest tail) ;
+;
+
+let add_bind : String -> Types:Ty -> Ir:Itm -> R Unit
+    = @ x, ty, v ->
+        r_get > bind (@ er ->
+            r_put (with_binds (List:Cons ((x * ty * v) * er_binds er)) er) ;) ;
+;
+
+let super_field : Dict -> Int -> R Dict
+    = @ d0, field -> super_field_in close_dict d0 field ;
+;
+
+let nat_atom : Int -> R Ir:Atom
+    = @ n -> r_pure (Ir:Atom:ALit (Ast:Literal:LInt n)) ;
+;
+
+let unit_atom : Unit -> R Ir:Atom
+    = @ ignored -> r_get > bind (@ er ->
+        let g = Names:get "unit" (er_globals er) in
+        let is_user = @ ? Maybe:Nil -> Bool:False
+                        ? Maybe:Val gd ->
+                            let b = Data:global_body gd in
+                            let m = @ ? Maybe:Nil -> Bool:True
+                                      ? Maybe:Val t ->
+                                          let h = @ ? Terms:Term:TCon (n * _ * _) -> neq n "Unit"
+                                                    ? _ -> Bool:True ; in
+                                          h t ; in
+                            m b ; in
+        cond (is_user g)
+            (request (Base:BGlobal "unit") [] > bind (@ n ->
+                r_pure (Ir:Atom:AGlobal (n * Types:Ty:TyUnit)) ;))
+            (r_pure Ir:Atom:AUnit) ;) ;
+;
+
+let fail_expr : Maybe Value -> String -> R Ir:Itm
+    = @ exp, msg ->
+        let tr_ty = @ ? Maybe:Nil -> r_pure Types:Ty:TyUnit
+                      ? Maybe:Val e -> tr e ; in
+        tr_ty exp > bind (@ ty ->
+            fresh "fail" > bind (@ x ->
+                add_bind x ty (Ir:Itm:VFail msg) > bind (@ u ->
+                    r_pure (Ir:Itm:EHalt (Ir:Atom:AVar x)) ;) ;) ;) ;
+;
+
+let res_data_args : Value -> List Value
+    = @ ? Value:VData (_ * _ * args) -> args
+        ? _ -> [] ;
+;
+
+let data_levels : Value -> List Levels:Level
+    = @ ? Value:VData (_ * l * _) -> l
+        ? _ -> [] ;
+;
+
+let ctor_fields_loop
+    : Int -> Int -> Int -> Value -> List Value -> Int -> List (Qty * Value)
+      -> R (List (Qty * Value) * List Value)
+    = @ k, np, nf, ty, params, base, out ->
+        cond (gre k (add np nf))
+            (fo ty > bind (@ res -> r_pure (reverse out * res_data_args res) ;))
+            (fo ty > bind (@ f ->
+                let g = @ ? Value:VPi (q * dom * cl) ->
+                        let arg_v = cond (ls k np)
+                            (maybe_val (Values:var (add base k)) (list_nth k params))
+                            (Values:var (add base (sub k np))) in
+                        bind (@ next ->
+                            cond (ls k np)
+                                (ctor_fields_loop (add k 1) np nf next params base out)
+                                (ctor_fields_loop (add k 1) np nf next params base
+                                    (List:Cons ((q * dom) * out))) ;)
+                            (inst cl arg_v)
+                    ? _ -> r_fail "malformed constructor type" ; in
+                g f ;)) ;
+;
+
+let ctor_fields_res : String -> Int -> List Value -> R (List (Qty * Value) * List Value)
+    = @ data, ci, params ->
+        r_get > bind (@ er ->
+            let g = @ ? Maybe:Nil -> r_fail (concat "unknown data type `" (concat data "`"))
+                ? Maybe:Val d ->
+                    let gc = @ ? Maybe:Nil -> r_fail "unknown constructor"
+                        ? Maybe:Val cd ->
+                            let np = Data:ctor_nparams cd in
+                            let nf = Data:ctor_nfields cd in
+                            eval_in_env empty_env (Data:ctor_ty cd) > bind (@ ty ->
+                                ctor_fields_loop 0 np nf ty params (len (er_locs er)) [] ;) ; in
+                    gc (list_nth ci (Data:data_ctors d)) ; in
+            g (Names:get data (er_datas er)) ;) ;
+;
+
+let ctor_fields : String -> Int -> List Value -> R (List (Qty * Value))
+    = @ data, ci, params ->
+        ctor_fields_res data ci params > bind (@ p -> r_pure (fst p) ;) ;
+;
+
+export Lw
+let Lw : Type
+    = Lw
+& Lw : ( (Terms:Term -> Maybe Value -> R Ir:Itm)
+        * (Terms:Term -> Maybe Value -> R (Ir:Atom * Value))
+        * (String -> Ir:Atom -> Value -> Maybe Int -> List (Int * Terms:Term) -> Maybe Value -> R Ir:Itm)
+        ) -> Lw
+;
+
+let lw_body : Lw -> Terms:Term -> Maybe Value -> R Ir:Itm
+    = @ ? Lw:Lw (b * _ * _) -> b ;
+;
+let lw_atom : Lw -> Terms:Term -> Maybe Value -> R (Ir:Atom * Value)
+    = @ ? Lw:Lw (_ * a * _) -> a ;
+;
+let lw_branches : Lw -> String -> Ir:Atom -> Value -> Maybe Int -> List (Int * Terms:Term) -> Maybe Value -> R Ir:Itm
+    = @ ? Lw:Lw (_ * _ * b) -> b ;
+;
+
+let walk_atoms : Walk -> List Ir:Atom
+    = @ ? Walk:Walk (a * _ * _ * _) -> a ;
+;
+let walk_doms : Walk -> List Types:Ty
+    = @ ? Walk:Walk (_ * d * _ * _) -> d ;
+;
+let walk_dicts : Walk -> List Dict
+    = @ ? Walk:Walk (_ * _ * d * _) -> d ;
+;
+let walk_res : Walk -> Value
+    = @ ? Walk:Walk (_ * _ * _ * r) -> r ;
+;
+
+let dict_inst : Dict -> String
+    = @ ? Dict:Dict (i * _) -> i ;
+;
+let dict_args : Dict -> List Dict
+    = @ ? Dict:Dict (_ * a) -> a ;
+;
+
+let nfst : Value -> R Value
+    = @ v -> r_lift (@ er -> nrun (Nbe:val_fst v) (er_kernel er) ;) ;
+;
+
+let strip_lams : Terms:Term -> Terms:Term
+    = @ ? Terms:Term:TLam (_ * _ * body) -> strip_lams body
+        ? other -> other ;
+;
+
+let zip_short : [a : Type] -> [b : Type] -> List a -> List b -> List (a * b)
+    = @ ? [], _ -> []
+        ? _, [] -> []
+        ? List:Cons (x * xs), List:Cons (y * ys) ->
+            List:Cons ((x * y) * zip_short xs ys) ;
+;
+
+let count_range_go : Int -> Int -> List Int -> List Int
+    = @ ? i, n, acc ->
+        cond (lse n i) (reverse acc) (count_range_go (add i 1) n (List:Cons (i * acc))) ;
+;
+let count_range : Int -> List Int
+    = @ n -> count_range_go 0 n [] ;
+;
+
+let field_count_er : Er -> String -> Int -> Int
+    = @ er, d, c ->
+        cond (is_empty d) 2
+            (let md = Names:get d (er_datas er) in
+             let dc = @ ? Maybe:Nil -> Maybe:Nil
+                        ? Maybe:Val dd -> Maybe:Val (Data:data_ctors dd) ; in
+             let ct = ElabState:list_at c (maybe_val [] (dc md)) in
+             let cf = @ ? Maybe:Nil -> 0
+                        ? Maybe:Val cc -> Data:ctor_nfields cc ; in
+             cf ct) ;
+;
+
+let local_ty : Local -> Value
+    = @ ? Local:Local (_ * t * _) -> t ;
+;
+
+let is_bk_rt : Bk -> Bool
+    = @ ? Bk:BkRt -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let list_get_bk : List Bk -> Int -> Bk
+    = @ ks, i -> maybe_val Bk:BkErased (list_nth i ks) ;
+;
+
+let push_erased_fields : List (Qty * Value) -> R Unit
+    = @ ? [] -> r_pure unit
+        ? List:Cons ((_ * dom) * rest) ->
+            push_var Ent:EErased dom > bind (@ u -> push_erased_fields rest;) ;
+;
+
+let kinds_of_fields : List (Qty * Value) -> R (List Bk)
+    = @ ? [] -> r_pure []
+        ? List:Cons ((q * dom) * rest) ->
+            bk q dom > bind (@ k ->
+              kinds_of_fields rest > bind (@ ks -> r_pure (List:Cons (k * ks)););) ;
+;
+
+let rt_indices_go : List Bk -> Int -> List Int -> List Int
+    = @ ? [], _, acc -> reverse acc
+        ? List:Cons (k * ks), i, acc ->
+            rt_indices_go ks (add i 1) (cond (is_bk_rt k) (List:Cons (i * acc)) acc) ;
+;
+let rt_indices : List Bk -> List Int
+    = @ ks -> rt_indices_go ks 0 [] ;
+;
+
+let atoms_of_kinds : List (Bk * Maybe Ir:Atom) -> List Ir:Atom
+    = @ ? [] -> []
+        ? List:Cons ((_ * ma) * rest) ->
+            let h = @ ? Maybe:Nil -> atoms_of_kinds rest
+                      ? Maybe:Val a -> List:Cons (a * atoms_of_kinds rest) ; in
+            h ma ;
+;
+
+let nested_payload : List Types:Ty -> Types:Ty
+    = @ ? [] -> Types:Ty:TyUnit
+        ? List:Cons (t * []) -> t
+        ? List:Cons (t * rest) -> Types:Ty:TyProduct (t * nested_payload rest) ;
+;
+
+let payload_maybe : List Types:Ty -> Maybe Types:Ty
+    = @ ? [] -> Maybe:Nil
+        ? List:Cons (t * []) -> Maybe:Val t
+        ? List:Cons (t * rest) ->
+            let r = payload_maybe rest in
+            let g = @ ? Maybe:Nil -> Maybe:Val t
+                      ? Maybe:Val r2 -> Maybe:Val (Types:Ty:TyProduct (t * r2)) ; in
+            g r ;
+;
+
+let mk_vars_go : Int -> Int -> List Value -> List Value
+    = @ ? i, n, acc ->
+        cond (lse n i) (reverse acc) (mk_vars_go (add i 1) n (List:Cons (Values:var i * acc))) ;
+;
+let mk_vars : Int -> Int -> List Value
+    = @ base, n -> mk_vars_go base (add base n) [] ;
+;
+
+let set_local_ent : Int -> Ent -> R Unit
+    = @ idx, ent ->
+        r_get > bind (@ er ->
+          let locs = er_locs er in
+          let old = maybe_val (Local:Local (Ent:EErased * glob_v "Int" * Bool:False)) (list_nth idx locs) in
+          let upd = @ ? Local:Local (_ * ty * tk) -> Local:Local (ent * ty * tk) ; in
+          r_put (with_locs (ElabState:list_set idx (upd old) locs) er);) ;
+;
+
+let kc_refuel : R Unit
+    = keval (Conv:lift_n Kern:refuel) ;
+let kc_truncate_refinements : Int -> R Unit
+    = @ mark -> keval (Conv:k_truncate_refinements mark) ;
+;
+let kc_unify_all : Int -> List Value -> List Value -> R Conv:Unif
+    = @ lvl, xs, ys -> keval (Conv:unify_all lvl xs ys) ;
+;
+let kc_unify : Int -> Value -> Value -> R Conv:Unif
+    = @ lvl, a, b -> keval (Conv:unify lvl a b) ;
+;
+
+# ---- tail and atom lowering ----
+
+let lower_tail_w : Lw -> Terms:Term -> Maybe Value -> R Ir:Itm
+    = @ lw, t0, exp ->
+        let ml = @ ? Terms:Term:TUsing (e * _) -> lower_tail_w lw e exp
+            ? Terms:Term:TLet (_ * ty * val * body) ->
+                ev ty > bind (@ tyv ->
+                  lw_atom lw val (Maybe:Val tyv) > bind (@ ra ->
+                    let atom = fst ra in
+                    ev val > bind (@ vv ->
+                      is_sort tyv > bind (@ tk ->
+                        bk Qty:QMany tyv > bind (@ kind ->
+                          let mk_ent = cond (eq_bk kind Bk:BkRt)
+                              (let mk = @ ? Ir:Atom:AVar n -> r_pure (Ent:ERt n)
+                                          ? a -> fresh "l" > bind (@ x ->
+                                              tr tyv > bind (@ ty2 ->
+                                                add_bind x ty2 (Ir:Itm:VAtom a) > bind (@ u ->
+                                                  r_pure (Ent:ERt x);););) ; in
+                               mk atom)
+                              (r_pure Ent:EErased) in
+                          mk_ent > bind (@ ent ->
+                            push_local (Local:Local (ent * tyv * tk)) vv > bind (@ u ->
+                              lower_tail_w lw body exp > bind (@ r ->
+                                pop_locals 1 > bind (@ u2 -> r_pure r;););););););););)
+            ? Terms:Term:TSplit (data * v * branches) ->
+                r_get > bind (@ er ->
+                  let lr = sub_checked (len (er_locs er)) (add v 1) in
+                  let g = @ ? Either:Left m -> r_fail m
+                            ? Either:Right l2 ->
+                                let loc = maybe_val (Local:Local (Ent:EErased * glob_v "Int" * Bool:False))
+                                        (list_nth l2 (er_locs er)) in
+                                let atom = @ ? Ent:ERt n -> Ir:Atom:AVar n
+                                              ? _ -> Ir:Atom:ALit (Ast:Literal:LInt 0) ; in
+                                lw_branches lw data (atom (local_ent loc)) (local_ty loc)
+                                    (Maybe:Val l2) branches exp ; in
+                  g lr;)
+            ? Terms:Term:TCase (data * scrut * motive * branches) ->
+                lw_atom lw scrut Maybe:Nil > bind (@ ra ->
+                  let a = fst ra in
+                  let sty = rst ra in
+                  lw_branches lw data a sty Maybe:Nil branches exp;)
+            ? other ->
+                lw_atom lw other exp > bind (@ ra -> r_pure (Ir:Itm:EHalt (fst ra));)
+        ; in ml t0 ;
+;
+
+let lower_body_w : Lw -> Terms:Term -> Maybe Value -> R Ir:Itm
+    = @ lw, t, exp ->
+        r_get > bind (@ er ->
+          let saved = er_binds er in
+          r_put (with_binds [] er) > bind (@ u ->
+            lower_tail_w lw t exp > bind (@ body ->
+              r_get > bind (@ er2 ->
+                let out = wrap_lets (reverse (er_binds er2)) body in
+                r_put (with_binds saved er2) > bind (@ u2 -> r_pure out;););););) ;
+;
+
+let thunk_atom_w : Lw -> Terms:Term -> Maybe Value -> R (Ir:Atom * Value)
+    = @ lw, t, exp ->
+        let g = @ ? Maybe:Nil -> r_fail "cannot lower a match here without its type"
+                  ? Maybe:Val e ->
+                      tr e > bind (@ ty ->
+                        lw_body lw t (Maybe:Val e) > bind (@ body ->
+                          fresh "u" > bind (@ u ->
+                            fresh "thunk" > bind (@ lam ->
+                              let fty = Types:Ty:TyFn (Types:Ty:TyInt * ty) in
+                              add_bind lam fty (Ir:Itm:VLam (u * Types:Ty:TyInt * body)) > bind (@ x ->
+                                fresh "r" > bind (@ r ->
+                                  add_bind r ty (Ir:Itm:VApp (Ir:Atom:AVar lam *
+                                      Ir:Atom:ALit (Ast:Literal:LInt 0))) > bind (@ y ->
+                                    r_pure (Ir:Atom:AVar r * e);););););););) ; in
+        g exp ;
+;
+
+let walk_go : Lw -> Value -> List Terms:Term -> List Ir:Atom -> List Types:Ty -> List Dict -> R Walk
+    = @ ? _, fty, [], atoms, doms, dicts ->
+            r_pure (Walk:Walk (reverse atoms * reverse doms * reverse dicts * fty))
+        ? lw, fty, List:Cons (a * rest), atoms, doms, dicts ->
+            fo fty > bind (@ f ->
+              let g = @ ? Value:VPi (q * dom * cl) ->
+                  bk q dom > bind (@ kind ->
+                    cond (eq_bk kind Bk:BkErased)
+                      (ev_for cl a > bind (@ av -> inst cl av > bind (@ fty2 ->
+                          walk_go lw fty2 rest atoms doms dicts;);))
+                      (cond (eq_bk kind Bk:BkDict)
+                        (close_dict a > bind (@ d ->
+                          ev_for cl a > bind (@ av -> inst cl av > bind (@ fty2 ->
+                            walk_go lw fty2 rest atoms doms (List:Cons (d * dicts));););))
+                        (lw_atom lw a (Maybe:Val dom) > bind (@ ra ->
+                          let atom = fst ra in
+                          tr dom > bind (@ dty ->
+                            ev_for cl a > bind (@ av -> inst cl av > bind (@ fty2 ->
+                              walk_go lw fty2 rest (List:Cons (atom * atoms))
+                                  (List:Cons (dty * doms)) dicts;);););)));)
+                  ? _ -> r_fail "an argument was applied to a non-function" ; in
+              g f;) ;
+;
+let walk : Lw -> Value -> List Terms:Term -> R Walk
+    = @ lw, fty, args -> walk_go lw fty args [] [] [] ;
+;
+
+let apply_chain_go : Ir:Atom -> Value -> List Ir:Atom -> Types:Ty -> Int -> Int -> R Ir:Atom
+    = @ ? f, res, [], fty, k, n -> r_pure f
+        ? f, res, List:Cons (a * rest), fty, k, n ->
+            (let g = @ ? Types:Ty:TyFn (_ * r) -> r_pure r
+                       ? _ -> cond (eq (add k 1) n) (tr res)
+                                  (r_fail "applied a non-function") ; in
+             g fty) > bind (@ next_ty ->
+              fresh "r" > bind (@ x ->
+                add_bind x next_ty (Ir:Itm:VApp (f * a)) > bind (@ u ->
+                  apply_chain_go (Ir:Atom:AVar x) res rest next_ty (add k 1) n;););) ;
+;
+let apply_chain : Ir:Atom -> Value -> List Ir:Atom -> Types:Ty -> R Ir:Atom
+    = @ f, res, atoms, fty -> apply_chain_go f res atoms fty 0 (len atoms) ;
+;
+
+let lower_prim_w : Lw -> Prim -> List Terms:Term -> R (Ir:Atom * Value)
+    = @ ? lw, p, List:Cons (a0 * List:Cons (a1 * [])) ->
+            let info = @ ? Prim:NatAdd -> ("Int:add" * Types:Ty:TyInt * Types:Ty:TyInt * data_v "Nat" * data_v "Nat")
+                         ? Prim:NatMul -> ("Int:mul" * Types:Ty:TyInt * Types:Ty:TyInt * data_v "Nat" * data_v "Nat")
+                         ? Prim:NatSub -> ("Nat:sub" * Types:Ty:TyInt * Types:Ty:TyInt * data_v "Nat" * data_v "Nat")
+                         ? Prim:NatDiv -> ("Int:div" * Types:Ty:TyInt * Types:Ty:TyInt * data_v "Nat" * data_v "Nat")
+                         ? Prim:NatMod -> ("Prelude:mod" * Types:Ty:TyInt * Types:Ty:TyInt * data_v "Nat" * data_v "Nat")
+                         ? Prim:IntEq -> ("Int:eq" * Types:Ty:TyInt * Types:Ty:TyNamed "Bool" * data_v "Bool" * glob_v "Int")
+                         ? Prim:FloatEq -> ("Float:eq" * Types:Ty:TyFloat * Types:Ty:TyNamed "Bool" * data_v "Bool" * glob_v "Float")
+                         ? Prim:CharEq -> ("Char:eq" * Types:Ty:TyChar * Types:Ty:TyNamed "Bool" * data_v "Bool" * glob_v "Char")
+                         ; in
+            let (name * r1) = info p in
+            let (arg_ty * r2) = r1 in
+            let (res_ty * r3) = r2 in
+            let (res_v * argv) = r3 in
+            lw_atom lw a0 (Maybe:Val argv) > bind (@ ra ->
+              lw_atom lw a1 (Maybe:Val argv) > bind (@ rb ->
+                let f2 = Types:Ty:TyFn (arg_ty * res_ty) in
+                let fty = Types:Ty:TyFn (arg_ty * f2) in
+                builtin_extern name fty > bind (@ g ->
+                  fresh "pf" > bind (@ x ->
+                    add_bind x f2 (Ir:Itm:VApp (g * fst ra)) > bind (@ u ->
+                      fresh "pr" > bind (@ r ->
+                        add_bind r res_ty (Ir:Itm:VApp (Ir:Atom:AVar x * fst rb)) > bind (@ u2 ->
+                          r_pure (Ir:Atom:AVar r * res_v);););););););)
+        ? _, _, _ -> r_fail "a partially applied primitive is not supported" ;
+;
+
+let method_axiom : String -> Int -> R (Maybe String)
+    = @ inst, j ->
+        instance_class inst > bind (@ cls ->
+          r_get > bind (@ er ->
+            let info = class_info_of cls er in
+            let np = method_nparams info in
+            let gd = maybe_global inst (er_globals er) in
+            let g = @ ? Maybe:Nil -> r_fail "an instance without a body"
+                      ? Maybe:Val g1 ->
+                          let b = Data:global_body g1 in
+                          let h = @ ? Maybe:Nil -> r_fail "an instance without a body"
+                                    ? Maybe:Val t -> r_pure (strip_lams t) ; in
+                          h b ; in
+            g gd > bind (@ t ->
+              let args = rst (spine_t t) in
+              let g2 = @ ? Maybe:Nil -> r_pure Maybe:Nil
+                         ? Maybe:Val (Terms:Term:TGlobal (n * _)) ->
+                             let gd2 = maybe_global n (er_globals er) in
+                             let h = @ ? Maybe:Nil -> r_pure Maybe:Nil
+                                       ? Maybe:Val g3 ->
+                                           cond (is_nil (Data:global_body g3))
+                                               (r_pure (Maybe:Val n)) (r_pure Maybe:Nil) ; in
+                             h gd2
+                         ? _ -> r_pure Maybe:Nil ; in
+              g2 (list_nth (add np j) args);););) ;
+;
+
+let con_walk : Lw -> String -> Int -> Int -> Value -> List Terms:Term -> List (Bk * Maybe Ir:Atom)
+      -> R (List (Bk * Maybe Ir:Atom) * Value)
+    = @ ? _, _, _, k, ty, [], acc -> r_pure (reverse acc * ty)
+        ? lw, data, np, k, ty, List:Cons (a * rest), acc ->
+            fo ty > bind (@ f ->
+              let g = @ ? Value:VPi (q * dom * cl) ->
+                          cond (ls k np) (r_pure Bk:BkErased) (bk q dom) > bind (@ kind ->
+                            cond (is_bk_rt kind)
+                               (lw_atom lw a (Maybe:Val dom) > bind (@ ra -> r_pure (Maybe:Val (fst ra));))
+                               (r_pure Maybe:Nil) > bind (@ matom ->
+                              ev a > bind (@ av ->
+                                inst cl av > bind (@ ty2 ->
+                                  con_walk lw data np (add k 1) ty2 rest
+                                      (List:Cons ((kind * matom) * acc)););););)
+                      ? _ -> r_fail "malformed constructor type" ; in
+              g f;) ;
+;
+
+let pair_payload : List Ir:Atom -> R (Maybe Ir:Atom)
+    = @ ? [] -> r_pure Maybe:Nil
+        ? List:Cons (last * []) -> r_pure (Maybe:Val last)
+        ? List:Cons (x * rest) ->
+            pair_payload rest > bind (@ mr ->
+              let g = @ ? Maybe:Nil -> r_pure Maybe:Nil
+                        ? Maybe:Val cur ->
+                            fresh "cpair" > bind (@ nm ->
+                              add_bind nm Types:Ty:TyUnit (Ir:Itm:VPair (x * cur)) > bind (@ u ->
+                                r_pure (Maybe:Val (Ir:Atom:AVar nm)););) ; in
+              g mr;) ;
+;
+
+let con_walk_ty : Value -> List Terms:Term -> R Value
+    = @ ? tyv, [] -> r_pure tyv
+        ? tyv, List:Cons (a * rest) ->
+            fo tyv > bind (@ f ->
+              let h = @ ? Value:VPi (_ * _ * cl) ->
+                          ev a > bind (@ av ->
+                            inst cl av > bind (@ ty2 ->
+                              con_walk_ty ty2 rest;);)
+                      ? _ -> r_fail "malformed constructor type" ; in
+              h f;) ;
+;
+
+let con_qloop : Er -> Int -> Value -> Int -> List Qty -> R (List Qty)
+    = @ er, missing, cur, k, acc ->
+        cond (eq k missing) (r_pure (reverse acc))
+          (fo cur > bind (@ f ->
+             let h = @ ? Value:VPi (q * _ * cl) ->
+                         let d0 = len (er_locs er) in
+                         inst cl (Values:var (add d0 k)) > bind (@ next ->
+                           con_qloop er missing next (add k 1) (List:Cons (q * acc));)
+                     ? _ -> r_fail "malformed constructor type" ; in
+             h f;)) ;
+;
+
+let lower_con_w : Lw -> Terms:Term -> String -> Int -> List Terms:Term -> Maybe Value -> R (Ir:Atom * Value)
+    = @ lw, whole, data, ci, args, exp ->
+        r_get > bind (@ er ->
+          let dc = @ ? Maybe:Nil -> Maybe:Nil
+                     ? Maybe:Val dd -> Maybe:Val (Data:data_ctors dd) ; in
+          let cd = ElabState:list_at ci (maybe_val [] (dc (Names:get data (er_datas er)))) in
+          let g : Maybe Kern:CtorDecl -> R (Ir:Atom * Value)
+              = @ ? Maybe:Nil -> r_fail "unknown constructor"
+                    ? Maybe:Val c ->
+                        let np = Data:ctor_nparams c in
+                        let nf = Data:ctor_nfields c in
+                        let full = add np nf in
+                        eval_in_env empty_env (Data:ctor_ty c) > bind (@ ty0 ->
+                          cond (ls (len args) full)
+                            (let eo : Maybe Value -> R Value
+                                     = @ ? Maybe:Nil -> r_fail "a partially applied constructor needs its type"
+                                       ? Maybe:Val e -> r_pure e ; in
+                             eo exp > bind (@ e ->
+                               let missing = sub full (len args) in
+                               let fc = @ d, cc -> field_count_er er d cc ; in
+                               let shifted = map (@ a -> Terms:TermUtil:shift a missing 0 fc ;) args in
+                               con_walk_ty ty0 args > bind (@ tv ->
+                                 con_qloop er missing tv 0 [] > bind (@ qs ->
+                                   let vars = map (@ k -> Terms:Term:TVar k ;) (reverse (count_range missing)) in
+                                   let body0 = Terms:Terms:app_all (Terms:Term:TCon (data * ci * [])) (append shifted vars) in
+                                   let body1 = foldl (@ acc, q -> Terms:Term:TLam (q * "c" * acc) ;) body0 (reverse qs) in
+                                   lw_atom lw body1 (Maybe:Val e);););))
+                            (con_walk lw data np 0 ty0 args [] > bind (@ rw ->
+                               let kinds = fst rw in
+                               let res = rst rw in
+                               let rt = atoms_of_kinds kinds in
+                               tr res > bind (@ rty ->
+                                 cond (str_eq data "Nat")
+                                   (cond (eq ci 0)
+                                      (r_pure (Ir:Atom:ALit (Ast:Literal:LInt 0) * res))
+                                      (let int = Types:Ty:TyInt in
+                                       let addty = Types:Ty:TyFn (int * Types:Ty:TyFn (int * int)) in
+                                       builtin_extern "Int:add" addty > bind (@ add ->
+                                         fresh "succ_f" > bind (@ f ->
+                                           let p0 = maybe_val (Ir:Atom:ALit (Ast:Literal:LInt 0)) (list_nth 0 rt) in
+                                           add_bind f (Types:Ty:TyFn (int * int))
+                                               (Ir:Itm:VApp (add * p0)) > bind (@ u ->
+                                             fresh "succ" > bind (@ rr ->
+                                               add_bind rr int (Ir:Itm:VApp (Ir:Atom:AVar f *
+                                                   Ir:Atom:ALit (Ast:Literal:LInt 1))) > bind (@ u2 ->
+                                                 r_pure (Ir:Atom:AVar rr * res);););););)))
+                                   (cond (or (str_eq data "Unit") (str_eq data "Equal"))
+                                      (unit_atom unit > bind (@ a -> r_pure (a * res);))
+                                      (cond (or (Total:is_proof_family data (er_datas er))
+                                                (in_class_datas data er))
+                                        (unit_atom unit > bind (@ a -> r_pure (a * res);))
+                                        (let cname = cond (str_eq data "Sum")
+                                            (cond (eq ci 0)
+                                                (Lang:item Lang:LangItem:SumLeft (er_lang er))
+                                                (Lang:item Lang:LangItem:SumRight (er_lang er)))
+                                            (concat data (concat ":" (Data:ctor_name c))) in
+                                         pair_payload rt > bind (@ pay ->
+                                           fresh "ctor" > bind (@ x ->
+                                             add_bind x rty (Ir:Itm:VCtor (cname * pay)) > bind (@ u ->
+                                               r_pure (Ir:Atom:AVar x * res);););)))););));) ; in
+          g cd;) ;
+;
+
+let lower_global_app_w : Lw -> String -> List Terms:Term -> R (Ir:Atom * Value)
+    = @ lw, n, args ->
+        global_sig n > bind (@ sig ->
+          walk lw sig args > bind (@ w ->
+            tr (walk_res w) > bind (@ rt ->
+              let use_ty = foldl (@ t, d -> Types:Ty:TyFn (d * t) ;) rt (reverse (walk_doms w)) in
+              r_get > bind (@ er ->
+                let ir_r = cond (HashMap:member n (er_selectors er))
+                    (let sel = maybe_val ("" * 0) (HashMap:get n (er_selectors er)) in
+                     let j = rst sel in
+                     let g = @ ? [] -> r_fail (concat "method `" (concat n "` without a dictionary"))
+                               ? List:Cons (d0 * rest) ->
+                                   let dicts = append (dict_args d0) rest in
+                                   method_axiom (dict_inst d0) j > bind (@ ax ->
+                                     let h = @ ? Maybe:Nil ->
+                                                 request (Base:BMethod (dict_inst d0 * j)) dicts
+                                               ? Maybe:Val a ->
+                                                   cond (is_empty dicts)
+                                                       (request (Base:BGlobal a) [])
+                                                       (request (Base:BMethod (dict_inst d0 * j)) dicts) ; in
+                                     h ax;) ; in
+                     g (walk_dicts w))
+                    (request (Base:BGlobal n) (walk_dicts w)) in
+                ir_r > bind (@ ir ->
+                  let f = Ir:Atom:AGlobal (ir * use_ty) in
+                  apply_chain f (walk_res w) (walk_atoms w) use_ty > bind (@ r ->
+                    r_pure (r * walk_res w););););););) ;
+;
+
+let lower_app_w : Lw -> Terms:Term -> Maybe Value -> R (Ir:Atom * Value)
+    = @ lw, t, exp ->
+        let (h * args) = spine_t t in
+        let g = @ ? Terms:Term:TGlobal (n * _) -> lower_global_app_w lw n args
+                  ? Terms:Term:TCon (d * ci * _) -> lower_con_w lw t d ci args exp
+                  ? Terms:Term:TPrim p -> lower_prim_w lw p args
+                  ? _ ->
+                      lw_atom lw h Maybe:Nil > bind (@ ra ->
+                        let fa = fst ra in
+                        let fty = rst ra in
+                        walk lw fty args > bind (@ w ->
+                          tr fty > bind (@ fty_ir ->
+                            apply_chain fa (walk_res w) (walk_atoms w) fty_ir > bind (@ r ->
+                              r_pure (r * walk_res w););););) ; in
+        g h ;
+;
+
+let lower_atom_w : Lw -> Terms:Term -> Maybe Value -> R (Ir:Atom * Value)
+    = @ lw, t, exp ->
+        let ml = @ ? Terms:Term:TVar i ->
+                r_get > bind (@ er ->
+                  let lr = sub_checked (len (er_locs er)) (add i 1) in
+                  let g = @ ? Either:Left m -> r_fail m
+                            ? Either:Right l ->
+                                let loc = maybe_val (Local:Local (Ent:EErased * glob_v "Int" * Bool:False))
+                                        (list_nth l (er_locs er)) in
+                                let a = @ ? Ent:ERt n -> r_pure (Ir:Atom:AVar n * local_ty loc)
+                                          ? Ent:EErased -> r_fail "an erased variable is used at run time"
+                                          ? Ent:EDict _ -> r_fail "a dictionary is used as a value" ; in
+                                a (local_ent loc) ; in
+                  g lr;)
+            ? Terms:Term:TLit l ->
+                let ll = @ ? Lit:LNat n -> nat_atom n > bind (@ a -> r_pure (a * data_v "Nat");)
+                           ? Lit:LInt n -> r_pure (Ir:Atom:ALit (Ast:Literal:LInt n) * glob_v "Int")
+                           ? Lit:LFloat f -> r_pure (Ir:Atom:ALit (Ast:Literal:LFloat (float_repr f)) * glob_v "Float")
+                           ? Lit:LChar c -> r_pure (Ir:Atom:ALit (Ast:Literal:LChar c) * glob_v "Char") ; in
+                ll l
+            ? Terms:Term:TUsing (e * _) -> lower_atom_w lw e exp
+            ? Terms:Term:TLet (_ * ty * val * body) ->
+                ev ty > bind (@ tyv ->
+                  lw_atom lw val (Maybe:Val tyv) > bind (@ ra ->
+                    let atom = fst ra in
+                    ev val > bind (@ vv ->
+                      is_sort tyv > bind (@ tk ->
+                        bk Qty:QMany tyv > bind (@ kind ->
+                          let mk_ent = cond (eq_bk kind Bk:BkRt)
+                              (let mk = @ ? Ir:Atom:AVar n -> r_pure (Ent:ERt n)
+                                          ? a -> fresh "l" > bind (@ x ->
+                                              tr tyv > bind (@ ty2 ->
+                                                add_bind x ty2 (Ir:Itm:VAtom a) > bind (@ u ->
+                                                  r_pure (Ent:ERt x);););) ; in
+                               mk atom)
+                              (r_pure Ent:EErased) in
+                          mk_ent > bind (@ ent ->
+                            push_local (Local:Local (ent * tyv * tk)) vv > bind (@ u ->
+                              lw_atom lw body exp > bind (@ r ->
+                                pop_locals 1 > bind (@ u2 -> r_pure r;););););););););)
+            ? Terms:Term:TSplit _ -> thunk_atom_w lw t exp
+            ? Terms:Term:TCase _ -> thunk_atom_w lw t exp
+            ? Terms:Term:TLam (q * _ * body) ->
+                let eo : Maybe Value -> R Value
+                       = @ ? Maybe:Nil -> r_fail "cannot lower a lambda without its type"
+                           ? Maybe:Val e -> r_pure e ; in
+                eo exp > bind (@ e ->
+                  fo e > bind (@ ef ->
+                    let g : Value -> R (Ir:Atom * Value)
+                        = @ ? Value:VPi (_ * dom * cl) ->
+                                bk q dom > bind (@ kind ->
+                                  r_get > bind (@ er ->
+                                    let d = len (er_locs er) in
+                                    inst cl (Values:var d) > bind (@ cod ->
+                                      cond (eq_bk kind Bk:BkRt)
+                                        (fresh "p" > bind (@ pn ->
+                                           tr dom > bind (@ pty ->
+                                             push_var (Ent:ERt pn) dom > bind (@ u ->
+                                               lw_body lw body (Maybe:Val cod) > bind (@ b ->
+                                                 pop_locals 1 > bind (@ u2 ->
+                                                   fresh "clo" > bind (@ x ->
+                                                     tr e > bind (@ ty ->
+                                                       add_bind x ty (Ir:Itm:VLam (pn * pty * b)) > bind (@ u3 ->
+                                                         r_pure (Ir:Atom:AVar x * e););););););););))
+                                        (push_var Ent:EErased dom > bind (@ u ->
+                                           lw_atom lw body (Maybe:Val cod) > bind (@ ra ->
+                                             pop_locals 1 > bind (@ u2 ->
+                                               r_pure (fst ra * e);););));););)
+                            ? _ -> r_fail "a lambda against a non-function type" ; in
+                    g ef;);)
+            ? Terms:Term:TPair (a * b) ->
+                let eo : Maybe Value -> R Value
+                       = @ ? Maybe:Nil -> r_fail "cannot lower a pair without its type"
+                           ? Maybe:Val e -> r_pure e ; in
+                eo exp > bind (@ e ->
+                  fo e > bind (@ ef ->
+                    let g : Value -> R (Ir:Atom * Value)
+                        = @ ? Value:VSigma (q * ta * cl) ->
+                                qty_erases q ta > bind (@ erased ->
+                                cond erased
+                                  (ev a > bind (@ av ->
+                                     inst cl av > bind (@ tb ->
+                                       lw_atom lw b (Maybe:Val tb) > bind (@ rb ->
+                                         r_pure (fst rb * e);););))
+                                  (ev a > bind (@ av ->
+                                     inst cl av > bind (@ tb ->
+                                       lw_atom lw a (Maybe:Val ta) > bind (@ ra ->
+                                         lw_atom lw b (Maybe:Val tb) > bind (@ rb ->
+                                           fresh "pair" > bind (@ x ->
+                                             tr e > bind (@ ty ->
+                                               add_bind x ty (Ir:Itm:VPair (fst ra * fst rb)) > bind (@ u ->
+                                                 r_pure (Ir:Atom:AVar x * e);););););););));)
+                            ? _ -> r_fail "a pair against a non-pair type" ; in
+                    g ef;);)
+            ? Terms:Term:TFst p ->
+                lw_atom lw p Maybe:Nil > bind (@ rp ->
+                  fo (rst rp) > bind (@ pf ->
+                    let g : Value -> R (Ir:Atom * Value)
+                        = @ ? Value:VSigma (q * ta * cl) ->
+                                qty_erases q ta > bind (@ erased ->
+                                cond erased
+                                  (r_pure (fst rp * ta))
+                                  (fresh "proj" > bind (@ x ->
+                                     tr ta > bind (@ ty ->
+                                       add_bind x ty (Ir:Itm:VProj (fst rp * Ir:Side:Fst)) > bind (@ u ->
+                                         r_pure (Ir:Atom:AVar x * ta);););));)
+                            ? _ -> r_fail "a projection of a non-pair" ; in
+                    g pf;);)
+            ? Terms:Term:TSnd p ->
+                lw_atom lw p Maybe:Nil > bind (@ rp ->
+                  fo (rst rp) > bind (@ pf ->
+                    let g : Value -> R (Ir:Atom * Value)
+                        = @ ? Value:VSigma (q * ta * cl) ->
+                                qty_erases q ta > bind (@ erased ->
+                                cond erased
+                                  (ev p > bind (@ pv -> nfst pv > bind (@ f ->
+                                     inst cl f > bind (@ rt -> r_pure (fst rp * rt);););))
+                                  (ev p > bind (@ pv -> nfst pv > bind (@ f ->
+                                     inst cl f > bind (@ rt ->
+                                       fresh "proj" > bind (@ x ->
+                                         tr rt > bind (@ ty ->
+                                           add_bind x ty (Ir:Itm:VProj (fst rp * Ir:Side:Rst)) > bind (@ u ->
+                                             r_pure (Ir:Atom:AVar x * rt););););););));)
+                            ? _ -> r_fail "a projection of a non-pair" ; in
+                    g pf;);)
+            ? Terms:Term:TGlobal _ -> lower_app_w lw t exp
+            ? Terms:Term:TApp _ -> lower_app_w lw t exp
+            ? Terms:Term:TCon _ -> lower_app_w lw t exp
+            ? Terms:Term:TPrim _ -> lower_app_w lw t exp
+            ? Terms:Term:TMeta _ -> r_fail "an unsolved metavariable reached erasure"
+            ? Terms:Term:TType _ -> r_fail "a type was used at run time"
+            ? Terms:Term:TPi _ -> r_fail "a type was used at run time"
+            ? Terms:Term:TSigma _ -> r_fail "a type was used at run time"
+            ? Terms:Term:TData _ -> r_fail "a type was used at run time"
+            ? Terms:Term:TStuck m -> r_fail (concat "stuck term: " m)
+        ; in ml t ;
+;
+
+# ---- case/branch lowering ----
+
+let tr_fields_go : List (Qty * Value) -> List Int -> R (List Types:Ty)
+    = @ ? _, [] -> r_pure []
+        ? fields, List:Cons (i * rest) ->
+            let dom = rst (maybe_val (Qty:QMany * glob_v "Int") (list_nth i fields)) in
+            tr dom > bind (@ t ->
+              tr_fields_go fields rest > bind (@ ts ->
+                r_pure (List:Cons (t * ts)););) ;
+;
+
+let split_payload : List Types:Ty -> List Int -> String -> Binds -> HashMap Int String
+      -> R (Binds * HashMap Int String)
+    = @ ? _, [], _, pre, names -> r_pure (pre * names)
+        ? List:Cons (t * trest), List:Cons (i * irest), cur, pre, names ->
+            cond (is_empty irest)
+              (r_pure (pre * HashMap:insert i cur names))
+              (fresh "fld" > bind (@ f ->
+                 fresh "rest" > bind (@ rest ->
+                   let e1 = (f * t * Ir:Itm:VProj (Ir:Atom:AVar cur * Ir:Side:Fst)) in
+                   let e2 = (rest * nested_payload trest * Ir:Itm:VProj (Ir:Atom:AVar cur * Ir:Side:Rst)) in
+                   let pre1 = append pre (List:Cons (e1 * List:Cons (e2 * []))) in
+                   split_payload trest irest rest pre1 (HashMap:insert i f names););))
+        ? _, _, _, pre, names -> r_pure (pre * names) ;
+;
+
+let payload_prepare : String -> Ir:Atom -> List (Qty * Value) -> List Bk -> List Int
+      -> R (Binds * HashMap Int String)
+    = @ dname, scrut, fields, kinds, rt ->
+        let empty_names : HashMap Int String = HashMap:empty in
+        cond (eq dname "Nat")
+          (let int = Types:Ty:TyInt in
+           let subty = Types:Ty:TyFn (int * Types:Ty:TyFn (int * int)) in
+           builtin_extern "Int:sub" subty > bind (@ sub ->
+             fresh "pred_f" > bind (@ t1 ->
+               fresh "pred" > bind (@ p ->
+                 let e1 = (t1 * Types:Ty:TyFn (int * int) * Ir:Itm:VApp (sub * scrut)) in
+                 let e2 = (p * int * Ir:Itm:VApp (Ir:Atom:AVar t1 * Ir:Atom:ALit (Ast:Literal:LInt 1))) in
+                 r_pure (List:Cons (e1 * List:Cons (e2 * [])) * HashMap:insert 0 p empty_names);););))
+          (cond (is_empty rt)
+             (r_pure ([] * empty_names))
+             (tr_fields_go fields rt > bind (@ ptys ->
+                fresh "payload" > bind (@ u ->
+                  let e1 = (u * nested_payload ptys * Ir:Itm:VUnwrap scrut) in
+                  let pre1 = List:Cons (e1 * []) in
+                  cond (eq (len rt) 1)
+                    (r_pure (pre1 * HashMap:insert (maybe_val 0 (list_nth 0 rt)) u empty_names))
+                    (split_payload ptys rt u pre1 empty_names););))) ;
+;
+
+let apply_names_go : Int -> List Bk -> Int -> Int -> HashMap Int String -> R Unit
+    = @ ? base, kinds, nf, i, names ->
+        cond (gre i nf) (r_pure unit)
+          (cond (is_bk_rt (list_get_bk kinds i))
+             (let g = @ ? Maybe:Nil -> r_pure unit
+                       ? Maybe:Val x -> set_local_ent (add base i) (Ent:ERt x) ; in
+              g (HashMap:get i names) > bind (@ u ->
+                apply_names_go base kinds nf (add i 1) names;))
+             (apply_names_go base kinds nf (add i 1) names)) ;
+;
+
+let forced_apply : List (Int * String * Int) -> List Bk -> Int -> Binds -> R Binds
+    = @ ? [], kinds, base, pre -> r_pure pre
+        ? List:Cons ((fi * x * depth) * rest), kinds, base, pre ->
+            cond (is_bk_rt (list_get_bk kinds fi))
+              (forced_apply rest kinds base pre)
+              (let int = Types:Ty:TyInt in
+               let subty = Types:Ty:TyFn (int * Types:Ty:TyFn (int * int)) in
+               builtin_extern "Int:sub" subty > bind (@ sub ->
+                 fresh "pred_f" > bind (@ t1 ->
+                   fresh "forced" > bind (@ p ->
+                     let e1 = (t1 * Types:Ty:TyFn (int * int) * Ir:Itm:VApp (sub * Ir:Atom:AVar x)) in
+                     let e2 = (p * int * Ir:Itm:VApp (Ir:Atom:AVar t1 * Ir:Atom:ALit (Ast:Literal:LInt depth))) in
+                     let pre2 = append pre (List:Cons (e1 * List:Cons (e2 * []))) in
+                     set_local_ent (add base fi) (Ent:ERt p) > bind (@ u ->
+                       forced_apply rest kinds base pre2;);););)) ;
+;
+
+let strip_nat_succ : Value -> R (Int * Value)
+    = @ c0 ->
+        fo c0 > bind (@ c ->
+          let g = @ ? Value:VCon (n * 1 * _ * a) ->
+                      cond (and (eq n "Nat") (eq (len a) 1))
+                        (let inner = maybe_val (Values:var 0) (list_nth 0 a) in
+                         strip_nat_succ inner > bind (@ r ->
+                           r_pure (add 1 (fst r) * rst r);))
+                        (r_pure (0 * c))
+                    ? _ -> r_pure (0 * c) ; in
+          g c;) ;
+;
+
+let forced_entry : Value -> Value -> Int -> Int -> Int -> R (List (Int * String * Int))
+    = @ c, s, depth, base, nf ->
+        let ml = @ ? Value:VNeutral (Head:HVar f * e1), Value:VNeutral (Head:HVar sl * e2) ->
+              cond (and (is_empty e1) (and (is_empty e2)
+                  (and (gre f base) (ls f (add base nf)))))
+                (cond (gre depth 0)
+                  (r_get > bind (@ er ->
+                     let loc = list_nth sl (er_locs er) in
+                     let g = @ ? Maybe:Nil -> r_pure []
+                               ? Maybe:Val l ->
+                                   let e = @ ? Ent:ERt x -> r_pure (List:Cons ((sub f base * x * depth) * []))
+                                             ? _ -> r_pure [] ; in
+                                   e (local_ent l) ; in
+                     g loc;))
+                  (r_pure []))
+                (r_pure [])
+            ? _, _ -> r_pure [] ;
+        in ml c s ;
+;
+
+let forced_scan : List Value -> List Value -> Int -> Int -> R (List (Int * String * Int))
+    = @ ? [], _, _, _ -> r_pure []
+        ? _, [], _, _ -> r_pure []
+        ? List:Cons (c0 * cs), List:Cons (s0 * ss), base, nf ->
+            strip_nat_succ c0 > bind (@ dc ->
+              let depth = fst dc in
+              let cv = rst dc in
+              fo s0 > bind (@ sv ->
+                forced_entry cv sv depth base nf > bind (@ head ->
+                  forced_scan cs ss base nf > bind (@ tail ->
+                    r_pure (append head tail););););) ;
+;
+
+let arm_pat : String -> Int -> Lang:Lang -> List String -> Ir:CasePat
+    = @ dname, ci, lang, ctors ->
+        cond (eq dname "Nat")
+          (cond (eq ci 0) (Ir:CasePat:PLit (Ast:Literal:LInt 0)) Ir:CasePat:Wild)
+          (cond (eq dname "Sum")
+            (Ir:CasePat:PCtor (cond (eq ci 0) (Lang:item Lang:LangItem:SumLeft lang)
+                                           (Lang:item Lang:LangItem:SumRight lang)))
+            (Ir:CasePat:PCtor (concat dname (concat ":" (maybe_val "" (list_nth ci ctors)))))) ;
+;
+
+let lower_arm_go
+    : Lw -> String -> String -> Kern:DataDecl -> Ir:Atom -> Maybe Int -> Maybe Value
+      -> List Value -> List Value -> List Levels:Level -> List String
+      -> List (Int * Terms:Term) -> List Ir:Itm -> HashSet Int
+      -> R (List Ir:Itm * HashSet Int)
+    = @ ? _, _, _, _, _, _, _, _, _, _, _, [], arms, covered ->
+            r_pure (arms * covered)
+        ? lw, data, dname, dd, scrut, xlevel, exp, params, args, lv, ctors,
+          List:Cons (br * rest), arms, covered ->
+            let ci = fst br in
+            let bterm = rst br in
+            let covered1 = HashSet:insert ci covered in
+            r_get > bind (@ er ->
+              let base = len (er_locs er) in
+              let mark = len (Kern:ctx_refinements (Conv:k_ctx (er_kernel er))) in
+              ctor_fields_res data ci params > bind (@ fr ->
+                let fields = fst fr in
+                let res_args = rst fr in
+                let nf = len fields in
+                let cidx0 = rst (Check:split_args dd res_args) in
+                let sidx0 = rst (Check:split_args dd args) in
+                forced_scan cidx0 sidx0 base nf > bind (@ forced ->
+                  let is_clash = @ ? Conv:Unif:UnifClash -> Bool:True
+                                    ? _ -> Bool:False ; in
+                  kc_unify_all (add base nf) cidx0 sidx0 > bind (@ u0 ->
+                    let after_ok = @ ? Conv:Unif:UnifClash -> r_pure Bool:False
+                                      ? Conv:Unif:UnifOk ->
+                                          (let nx = @ ? Maybe:Nil -> r_pure Bool:True
+                                                      ? Maybe:Val xl ->
+                                                          let con_args = append params (mk_vars base nf) in
+                                                          mk_con_v data ci lv con_args > bind (@ con ->
+                                                            fo (Values:var xl) > bind (@ xv ->
+                                                              kc_unify (add base nf) xv con > bind (@ u1 ->
+                                                                r_pure (not (is_clash u1));););) ; in
+                                           nx xlevel)
+                                      ? Conv:Unif:UnifStuck _ -> r_pure Bool:True ; in
+                    after_ok u0 > bind (@ possible ->
+                      cond possible
+                        (push_erased_fields fields > bind (@ u ->
+                           kinds_of_fields fields > bind (@ kinds ->
+                             let rt = rt_indices kinds in
+                             payload_prepare dname scrut fields kinds rt > bind (@ pp ->
+                               let pre1 = fst pp in
+                               let names = rst pp in
+                               apply_names_go base kinds nf 0 names > bind (@ u2 ->
+                                 forced_apply forced kinds base pre1 > bind (@ pre2 ->
+                                   let pat = arm_pat dname ci (er_lang er) ctors in
+                                   lw_body lw bterm exp > bind (@ body ->
+                                     pop_locals nf > bind (@ u3 ->
+                                       kc_truncate_refinements mark > bind (@ u4 ->
+                                         let armed = Ir:Itm:Arm (pat * wrap_lets pre2 body) in
+                                         lower_arm_go lw data dname dd scrut xlevel exp params args lv ctors
+                                             rest (append arms (List:Cons (armed * []))) covered1;);););););););))
+                        (kc_truncate_refinements mark > bind (@ u ->
+                           lower_arm_go lw data dname dd scrut xlevel exp params args lv ctors
+                               rest arms covered1;));););););) ;
+;
+
+let lower_branches_w : Lw -> String -> Ir:Atom -> Value -> Maybe Int -> List (Int * Terms:Term) -> Maybe Value
+      -> R Ir:Itm
+    = @ lw, data, scrut, sty0, xlevel, branches, exp ->
+        fo sty0 > bind (@ st ->
+          r_get > bind (@ er ->
+            let dname = data in
+            let trivial = or (eq dname "Unit") (or (eq dname "Equal")
+                 (or (HashSet:member dname (er_class_datas er))
+                     (Total:is_proof_family dname (er_datas er)))) in
+            cond (or (eq dname "Void") (and (is_empty branches) (not (eq dname ""))))
+              (fail_expr exp "an impossible case was reached")
+              (cond (eq dname "")
+                (let sg : Value -> R (Qty * Value * Values:Closure Value)
+                     = @ ? Value:VSigma (q * a * cl) -> r_pure (q * a * cl)
+                         ? _ -> r_fail "a pair split on a non-pair" ; in
+                 let sigma_step : (Qty * Value * Values:Closure Value) -> R Ir:Itm
+                     = @ sv ->
+                   let q = fst sv in
+                   let sv1 = rst sv in
+                   let a = fst sv1 in
+                   let cl = rst sv1 in
+                   let bopt = list_nth 0 branches in
+                   let bg : Maybe (Int * Terms:Term) -> R Ir:Itm
+                       = @ ? Maybe:Nil -> r_fail "a pair split has no branch"
+                           ? Maybe:Val b ->
+                                  let depth = len (er_locs er) in
+                                  inst cl (Values:var depth) > bind (@ bty ->
+                                    is_proof_ty a > bind (@ pa ->
+                                      is_sort a > bind (@ sa ->
+                                        let first_rt = and (not (eq_qty_zero q)) (and (not pa) (not sa)) in
+                                        let first : R (Binds * Ent)
+                                            = cond first_rt
+                                            (fresh "fst" > bind (@ fx ->
+                                               tr a > bind (@ fty ->
+                                                 r_pure (List:Cons ((fx * fty * Ir:Itm:VProj (scrut * Ir:Side:Fst)) * []) * Ent:ERt fx););))
+                                            (r_pure ([] * Ent:EErased)) in
+                                        let first_step : (Binds * Ent) -> R Ir:Itm
+                                            = @ rf ->
+                                          let pre1 = fst rf in
+                                          let fst_ent = rst rf in
+                                          push_var fst_ent a > bind (@ u1 ->
+                                            tr bty > bind (@ bty_ir ->
+                                              bk Qty:QMany bty > bind (@ kind ->
+                                                let sndd : R (Binds * Ent)
+                                                    = cond (eq_bk kind Bk:BkRt)
+                                                    (fresh "snd" > bind (@ sx ->
+                                                       let sel = cond first_rt
+                                                           (Ir:Itm:VProj (scrut * Ir:Side:Rst))
+                                                           (Ir:Itm:VAtom scrut) in
+                                                       r_pure (append pre1 (List:Cons ((sx * bty_ir * sel) * [])) * Ent:ERt sx);))
+                                                    (r_pure (pre1 * Ent:EErased)) in
+                                                let snd_step : (Binds * Ent) -> R Ir:Itm
+                                                    = @ rs ->
+                                                  let pre2 = fst rs in
+                                                  let snd_ent = rst rs in
+                                                  push_var snd_ent bty > bind (@ u2 ->
+                                                    lw_body lw (rst b) exp > bind (@ body ->
+                                                      pop_locals 2 > bind (@ u3 ->
+                                                r_pure (wrap_lets pre2 body);););); in
+                                                sndd > bind snd_step;););); in
+                                        first > bind first_step;););); in
+                   bg bopt ; in
+                 sg st > bind sigma_step)
+                (let sty_args : Value -> R (List Value)
+                     = @ ? Value:VData (_ * _ * a) -> r_pure a
+                         ? _ -> r_fail (concat "a split on `" (concat dname "` whose type is not known")) ; in
+                 sty_args st > bind (@ args ->
+                   let dd = maybe_val (Kern:DataDecl:DataDecl (dname * 0 * Terms:Term:TType Levels:zero * [] * [] * Levels:zero))
+                              (Names:get data (er_datas er)) in
+                   let params = fst (Check:split_args dd args) in
+                   cond trivial
+                     (let bg : Maybe (Int * Terms:Term) -> R Ir:Itm
+                          = @ ? Maybe:Nil -> r_fail "an empty split"
+                              ? Maybe:Val b ->
+                                      ctor_fields data (fst b) params > bind (@ fields ->
+                                        push_erased_fields fields > bind (@ u1 ->
+                                          lw_body lw (rst b) exp > bind (@ body ->
+                                            pop_locals (len fields) > bind (@ u2 -> r_pure body;);););) ; in
+                      bg (list_nth 0 branches))
+                     (let ctors = map (@ c -> Data:ctor_name c ;) (Data:data_ctors dd) in
+                      let lv = data_levels st in
+                      lower_arm_go lw data dname dd scrut xlevel exp params args lv ctors branches [] HashSet:empty
+                        > bind (@ ra ->
+                          let arms = fst ra in
+                          let covered = rst ra in
+                          let wildp : Ir:Itm -> Bool
+                              = @ ? Ir:Itm:Arm (Ir:CasePat:Wild * _) -> Bool:True
+                                  ? _ -> Bool:False ; in
+                          cond (ls (HashSet:size covered) (len ctors))
+                            (fail_expr exp "an impossible case was reached" > bind (@ fb ->
+                               let arms2 = append arms (List:Cons (Ir:Itm:Arm (Ir:CasePat:Wild * fb) * [])) in
+                               let sorted = append (filter (@ a -> not (wildp a) ;) arms2) (filter wildp arms2) in
+                               r_pure (Ir:Itm:ECase (scrut * sorted));))
+                            (let sorted = append (filter (@ a -> not (wildp a) ;) arms) (filter wildp arms) in
+                             r_pure (Ir:Itm:ECase (scrut * sorted)));));))););) ;
+;
+
+let lw : Unit -> Lw
+    = @ ignored ->
+        let f1 : Terms:Term -> Maybe Value -> R Ir:Itm
+            = @ t, e -> lower_body_w (lw unit) t e ; in
+        let f2 : Terms:Term -> Maybe Value -> R (Ir:Atom * Value)
+            = @ t, e -> lower_atom_w (lw unit) t e ; in
+        let f3 : String -> Ir:Atom -> Value -> Maybe Int -> List (Int * Terms:Term) -> Maybe Value -> R Ir:Itm
+            = @ d, a, sty, xl, bs, e -> lower_branches_w (lw unit) d a sty xl bs e ; in
+        Lw:Lw (f1 * f2 * f3) ;
+;
+
+let lower_body_top : Terms:Term -> Maybe Value -> R Ir:Itm
+    = @ t, e -> lower_body_w (lw unit) t e ;
+;
+
+let inst_ir : Inst -> String
+    = @ ? Inst:Inst (_ * _ * x) -> x ;
+;
+
+let take_dict : List Dict -> List (String * Types:Ty)
+      -> R (Ent * List Dict * List (String * Types:Ty))
+    = @ ? [], params -> r_fail "a dictionary argument is missing"
+        ? List:Cons (x * rest), params -> r_pure (Ent:EDict x * rest * params) ;
+;
+
+let maybe_term : Maybe Terms:Term -> R Terms:Term
+    = @ ? Maybe:Nil -> r_fail "a method field is missing"
+        ? Maybe:Val x -> r_pure x ;
+;
+
+let eval_instance_tf : Value -> Terms:Term -> R Value
+    = @ ? Value:VData (_ * lv * dargs), field ->
+          let env = foldl (@ en, a -> Values:env_push en a ;) (Values:env_new lv) dargs in
+          eval_in_env env field
+      ? _, _ -> r_fail "an instance whose type is not a class" ;
+;
+
+let gen_loop
+    : List Dict -> Terms:Term -> Value -> Maybe (String * Int)
+      -> List (String * Types:Ty) -> R (Terms:Term * Value * List (String * Types:Ty))
+    = @ ? dicts, Terms:Term:TLam (q * _ * body), ty, phase, params ->
+          fo ty > bind (@ f ->
+            let g : Value -> R (Terms:Term * Value * List (String * Types:Ty))
+                = @ ? Value:VPi (_ * dom * cl) ->
+                r_get > bind (@ er ->
+                  let d = len (er_locs er) in
+                  bk q dom > bind (@ kind ->
+                    let mk = cond (eq_bk kind Bk:BkRt)
+                        (fresh "a" > bind (@ p ->
+                           tr dom > bind (@ pty ->
+                             r_pure (Ent:ERt p * dicts * List:Cons ((p * pty) * params)););))
+                        (cond (eq_bk kind Bk:BkDict)
+                          (take_dict dicts params)
+                          (r_pure (Ent:EErased * dicts * params))) in
+                    mk > bind (@ r ->
+                      let ent = fst r in
+                      let r2 = rst r in
+                      let dicts2 = fst r2 in
+                      let params2 = rst r2 in
+                      push_var ent dom > bind (@ u ->
+                        inst cl (Values:var d) > bind (@ ty2 ->
+                          gen_loop dicts2 body ty2 phase params2;););););)
+                ? _ -> r_fail "a lambda against a non-function type" ; in
+            g f;)
+        ? dicts, other, ty, phase, params ->
+            let ph : Maybe (String * Int) -> R (Terms:Term * Value * List (String * Types:Ty))
+                = @ ? Maybe:Nil -> r_pure (other * ty * params)
+                    ? Maybe:Val p ->
+                           let pr : (String * Int) = p in
+                           let i = fst pr in
+                           let j = rst pr in
+                           r_get > bind (@ er ->
+                             instance_class i > bind (@ cls ->
+                               let info = class_info_of cls er in
+                               let np = method_nparams info in
+                               let mf : Maybe ElabState:ClassInfo -> R Terms:Term
+                                   = @ ? Maybe:Nil -> r_fail "a method field is missing"
+                                          ? Maybe:Val (ElabState:ClassInfo:ClassInfo (_ * _ * ms * _)) ->
+                                              let mm = list_nth j ms in
+                                              let h : Maybe ElabState:MethodInfo -> R Terms:Term
+                                                  = @ ? Maybe:Nil -> r_fail "a method field is missing"
+                                                        ? Maybe:Val (ElabState:MethodInfo:MethodInfo (_ * _ * f * _)) -> r_pure f ; in
+                                              h mm ; in
+                               mf info > bind (@ field ->
+                                 let args = rst (spine_t other) in
+                                 let mn : Maybe Terms:Term = list_nth (add np j) args in
+                                 maybe_term mn > bind (@ ft ->
+                                   fo ty > bind (@ tf ->
+                                     eval_instance_tf tf field > bind (@ ty2 ->
+                                       gen_loop dicts ft ty2 Maybe:Nil params;);););););) ; in
+            ph phase ;
+;
+
+let inst_base : Inst -> Base
+    = @ ? Inst:Inst (b * _ * _) -> b ;
+;
+let inst_dicts : Inst -> List Dict
+    = @ ? Inst:Inst (_ * d * _) -> d ;
+;
+
+let gen_start : Er -> Base -> R (Terms:Term * (Value * Maybe (String * Int)))
+    = @ ? er0, Base:BGlobal n ->
+            let gd = maybe_global n (er_globals er0) in
+            let g : Maybe Kern:GlobalDef -> R (Maybe Terms:Term)
+                = @ ? Maybe:Nil -> r_fail "unknown definition"
+                    ? Maybe:Val g1 -> r_pure (Data:global_body g1) ; in
+            g gd > bind (@ bo ->
+              let h : Maybe Terms:Term -> R Terms:Term
+                  = @ ? Maybe:Nil -> r_fail "an axiom has no body"
+                      ? Maybe:Val t -> r_pure t ; in
+              h bo > bind (@ t ->
+                global_sig n > bind (@ sig -> r_pure (t * sig * Maybe:Nil);););)
+        ? er0, Base:BMethod (i * j) ->
+            let gd = maybe_global i (er_globals er0) in
+            let g : Maybe Kern:GlobalDef -> R (Maybe Terms:Term)
+                = @ ? Maybe:Nil -> r_fail "unknown instance"
+                    ? Maybe:Val g1 -> r_pure (Data:global_body g1) ; in
+            g gd > bind (@ bo ->
+              let h : Maybe Terms:Term -> R Terms:Term
+                  = @ ? Maybe:Nil -> r_fail "an instance without a body"
+                      ? Maybe:Val t -> r_pure t ; in
+              h bo > bind (@ t ->
+                global_sig i > bind (@ sig -> r_pure (t * sig * Maybe:Val (i * j));););) ;
+;
+
+let gen_function : Inst -> R Ir:Function
+    = @ inst ->
+        let dicts0 = inst_dicts inst in
+        let ir_name = inst_ir inst in
+        r_get > bind (@ er0 ->
+          r_put (with_locs [] (with_env empty_env (with_binds [] er0))) > bind (@ u ->
+            kc_truncate_refinements 0 > bind (@ u2 ->
+              gen_start er0 (inst_base inst) > bind (@ st ->
+                let term = fst st in
+                let r1 = rst st in
+                let ty = fst r1 in
+                let phase = rst r1 in
+                gen_loop dicts0 term ty phase [] > bind (@ r2 ->
+                  let term2 = fst r2 in
+                  let r3 = rst r2 in
+                  let ty2 = fst r3 in
+                  let params = reverse (rst r3) in
+                  tr ty2 > bind (@ ret ->
+                    lower_body_top term2 (Maybe:Val ty2) > bind (@ body ->
+                      let fty = Ir:fn_chain params ret in
+                      r_pure (Ir:Function:Function (ir_name * params * ret * fty * body * (er_span er0)));););););););) ;
+;
+
+let run_loop_items_go : List Inst -> R Unit
+    = @ ? [] -> r_pure unit
+        ? List:Cons (inst * rest) ->
+            r_get > bind (@ er ->
+              r_put (with_queue rest er) > bind (@ u1 ->
+                r_with_prefix (append "in `" (append (inst_ir inst) "`: "))
+                  (gen_function inst) > bind (@ f ->
+                    r_get > bind (@ er2 ->
+                      r_put (with_functions (append (er_functions er2) [f]) er2) > bind (@ u2 ->
+                        run_loop_items_go rest;););););) ;
+;
+
+let run_loop_go : Unit -> R Unit
+    = @ u ->
+        r_get > bind (@ er -> run_loop_items_go (er_queue er);) ;
+;
+
+let run_loop : Unit -> R Unit
+    = @ ignored -> run_loop_go unit ;
+;
+
+# ---- TypeInfo ----
+
+let ti_loop : Int -> Int -> Int -> Value -> List Types:Ty -> R (List Types:Ty * Value)
+    = @ ? k, np, nf, ty, tys ->
+          cond (gre k (add np nf))
+            (r_pure (reverse tys * ty))
+            (r_get > bind (@ er ->
+               let d0 = len (er_locs er) in
+               fo ty > bind (@ f ->
+                 let g : Value -> R (List Types:Ty * Value)
+                     = @ ? Value:VPi (q * dom * cl) ->
+                     bk q dom > bind (@ kind ->
+                       cond (and (gre k np) (is_bk_rt kind))
+                         (tr dom > bind (@ dt -> r_pure (Maybe:Val dt);))
+                         (r_pure Maybe:Nil) > bind (@ mdt ->
+                           push_var Ent:EErased dom > bind (@ u ->
+                             inst cl (Values:var d0) > bind (@ ty2 ->
+                               let tys2 = @ ? Maybe:Nil -> tys
+                                            ? Maybe:Val dt -> List:Cons (dt * tys) ; in
+                               ti_loop (add k 1) np nf ty2 (tys2 mdt););););)
+                   ? _ -> r_fail "malformed constructor type" ; in
+                 g f;);)) ;
+;
+
+let ti_ctor_ty : String -> Kern:CtorDecl -> R (String * Types:Ty)
+    = @ dname, c ->
+        r_get > bind (@ er ->
+          r_put (with_locs [] (with_env empty_env er)) > bind (@ u ->
+            eval_in_env empty_env (Data:ctor_ty c) > bind (@ ty0 ->
+              let np = Data:ctor_nparams c in
+              let nf = Data:ctor_nfields c in
+              ti_loop 0 np nf ty0 [] > bind (@ r ->
+                let tys = fst r in
+                let ty = rst r in
+                tr ty > bind (@ res ->
+                  let pay = payload_maybe tys in
+                  let sty = @ ? Maybe:Nil -> res
+                              ? Maybe:Val p -> Types:Ty:TyFn (p * res) ; in
+                  r_pure (Data:ctor_name c * sty pay);););););) ;
+;
+
+let ti_skips : Er -> String -> Bool
+    = @ er, n ->
+        or (eq n "Nat") (or (eq n "Unit") (or (eq n "Equal") (or (eq n "Sum")
+            (or (HashSet:member n (er_class_datas er))
+                (Total:is_proof_family n (er_datas er)))))) ;
+;
+
+let type_info_ctors_go : String -> List Kern:CtorDecl
+      -> List (String * Types:Ty)
+      -> R (List (String * Types:Ty))
+    = @ ? _, [], acc -> r_pure (reverse acc)
+        ? n, List:Cons (c * rest), acc ->
+            ti_ctor_ty n c > bind (@ p ->
+              type_info_ctors_go n rest (List:Cons (p * acc));) ;
+;
+
+let type_info_one : Er -> String -> R (Maybe (String * Int * List String * List (String * Types:Ty)))
+    = @ er, n ->
+        cond (ti_skips er n)
+          (r_pure Maybe:Nil)
+          (let dummy = Kern:DataDecl:DataDecl (n * 0 * Terms:Term:TType Levels:zero * [] * [] * Levels:zero) in
+           let dd = maybe_val dummy (Names:get n (er_datas er)) in
+           let ar = len (Data:data_mask dd) in
+           let ctors = Data:data_ctors dd in
+           type_info_ctors_go n ctors [] > bind (@ pairs ->
+             let cs = Sort:sort_unique (map (@ p -> fst p ;) pairs) in
+             r_pure (Maybe:Val (n * ar * cs * pairs));)) ;
+;
+
+let type_info_go : Er -> List String -> HashMap String Types:Ty -> HashMap String (List String)
+      -> HashMap String Int -> R Types:TypeInfo
+    = @ er, names, ctor_ty, type_ctors, type_arity ->
+        (let g = @ ? [] ->
+                      r_pure (Types:TypeInfo:TypeInfo (ctor_ty * type_ctors * type_arity * HashMap:empty))
+                    ? List:Cons (n * rest) ->
+                        type_info_one er n > bind (@ mr ->
+                          let add : Maybe (String * Int * List String * List (String * Types:Ty))
+                                  -> R (HashMap String Types:Ty * (HashMap String (List String) * HashMap String Int))
+                              = @ ? Maybe:Nil -> r_pure (ctor_ty * (type_ctors * type_arity))
+                                  ? Maybe:Val (dn * ar * cs * pairs) ->
+                                      let ct1 = foldl (@ m, p -> HashMap:insert (concat dn (concat ":" (fst p))) (rst p) m ;)
+                                          ctor_ty pairs in
+                                      r_pure (ct1 * (HashMap:insert dn cs type_ctors * HashMap:insert dn ar type_arity)) ; in
+                          add mr > bind (@ r ->
+                            let ct1 = fst r in
+                            let r1 = rst r in
+                            type_info_go er rest ct1 (fst r1) (rst r1););) ; in
+         g names) ;
+;
+
+let type_info : Unit -> R Types:TypeInfo
+    = @ ignored ->
+        r_get > bind (@ er ->
+          let names = Names:keys (er_datas er) in
+          type_info_go er names HashMap:empty HashMap:empty HashMap:empty;) ;
+;
+
+# ---- entry point ----
+
+let add_methods_sel : String -> List ElabState:MethodInfo -> Int
+      -> HashMap String (String * Int) -> HashMap String (String * Int)
+    = @ ? _, [], _, m -> m
+        ? c, List:Cons (mi * rest), j, m ->
+            let g = @ ? ElabState:MethodInfo:MethodInfo (_ * sel * _ * _) -> HashMap:insert sel (c * j) m ; in
+            add_methods_sel c rest (add j 1) (g mi) ;
+;
+
+let add_supers_sel : String -> List ElabState:SuperInfo
+      -> HashMap String (String * Int) -> HashMap String (String * Int)
+    = @ ? _, [], m -> m
+        ? c, List:Cons (si * rest), m ->
+            let g = @ ? ElabState:SuperInfo:SuperInfo (_ * sel * field) -> HashMap:insert sel (c * field) m ; in
+            add_supers_sel c rest (g si) ;
+;
+
+let add_class_sel : String -> ElabState:ClassInfo
+      -> (HashMap String (String * Int) * HashMap String (String * Int))
+      -> (HashMap String (String * Int) * HashMap String (String * Int))
+    = @ cls, info, acc ->
+        let g = @ ? ElabState:ClassInfo:ClassInfo (_ * _ * ms * ss) ->
+                   (add_methods_sel cls ms 0 (fst acc) * add_supers_sel cls ss (rst acc)) ; in
+        g info ;
+;
+
+let empty_sel_pair : (HashMap String (String * Int) * HashMap String (String * Int))
+    = (HashMap:empty * HashMap:empty) ;
+
+let build_selectors : ElabState:Elab -> (HashMap String (String * Int) * HashMap String (String * Int))
+    = @ e -> foldl (@ acc, kv -> add_class_sel (fst kv) (rst kv) acc ;)
+        empty_sel_pair (HashMap:to_list (ElabState:elab_classes e)) ;
+;
+
+let request_roots_go : List String -> R Unit
+    = @ ? [] -> r_pure unit
+        ? List:Cons (r * rest) ->
+            r_get > bind (@ er ->
+              cond (Names:member r (er_globals er))
+                (request (Base:BGlobal r) [] > bind (@ ir -> request_roots_go rest;))
+                (request_roots_go rest);) ;
+;
+
+let request_roots : String -> List String -> R Unit
+    = @ entry, roots -> request_roots_go (List:Cons (entry * roots)) ;
+;
+
+export erase
+let erase
+    : ElabState:Elab -> Lang:Lang -> String -> List String -> Lexer:Span
+      -> Either (List String) Erased
+    = @ e, lang, entry, roots, span ->
+        let k = ElabState:elab_k e in
+        let globals = Kern:ctx_globals (Conv:k_ctx k) in
+        cond (not (Names:member entry globals))
+            (Either:Left [concat "the entry point `" (concat entry "` is not defined")])
+            (let class_datas = HashSet:from_list (HashMap:keys (ElabState:elab_classes e)) in
+             let sels = build_selectors e in
+             let er0 = Er:Er (e * lang * [] * empty_env * 0 * [] * HashSet:empty * [] * [] *
+                 HashSet:empty * span * class_datas * fst sels * rst sels * []) in
+             let go0 = kc_refuel > bind (@ u0 ->
+                 request_roots entry roots > bind (@ u1 ->
+                   run_loop unit > bind (@ u2 ->
+                     type_info unit > bind (@ ti ->
+                       r_get > bind (@ erf -> r_pure (erf * ti);););););) in
+             let go = r_with_prefix "could not lower to IR: " go0 in
+             let done : R (Er * Types:TypeInfo) -> Either (List String) Erased
+                 = @ ? R:R p ->
+                     let res = p er0 in
+                     let out : Either String (Er * (Er * Types:TypeInfo)) -> Either (List String) Erased
+                         = @ ? Either:Left msg -> Either:Left [msg]
+                             ? Either:Right (erf * inner) ->
+                                 Either:Right (Erased:Erased (Ir:IrProgram:IrProgram
+                                     (er_functions erf * er_externs erf) * rst inner)) ; in
+                     out res ; in
+             done go) ;
+;

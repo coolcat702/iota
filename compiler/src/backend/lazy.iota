@@ -1,0 +1,796 @@
+module Lazy |=
+
+# Lazy evaluation with a strictness analysis (`src/backend/lazy.rs`).
+#
+# Differences from `lazy.rs`:
+#   - Functions thread a small `LzState` (type environment, forced map, fresh counter) and
+#     an explicit `Pre` list instead of mutating an `Lz` object.
+#   - `run` returns the updated `Mir:MProgram` instead of mutating it in place.
+#   - Reference-counted forms (`Dup`/`Drop`/`Take`) pass through unchanged here; reference
+#     counting runs after lazification (Rust uses `unreachable!`).
+
+import ./mir.iota
+import ../ir.iota
+import ../lang.iota
+import std/hashmap.iota
+import std/hashset.iota
+import std/sort.iota
+import std/str.iota
+
+let Sig : Type = HashMap String (List Bool);
+let Pre : Type = List (String * Mir:MTy * Mir:MTerm);
+
+let maybe_or : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let repeat_list : [a : Type] -> Int -> a -> List a
+    = @ ? n, x -> cond (lse n 0) [] (List:Cons (x * repeat_list (sub n 1) x)) ;
+;
+
+
+# ---- demand sets ----
+
+let Dem : Type
+    = DemBot + DemSet
+& DemBot : Dem
+& DemSet : HashSet String -> Dem
+;
+
+let dem_one : Mir:MAtom -> Dem
+    = @ ? Mir:MAtom:AVar n -> Dem:DemSet (HashSet:singleton n)
+        ? _ -> Dem:DemSet HashSet:empty ;
+;
+
+let dem_contains : Dem -> String -> Bool
+    = @ ? Dem:DemBot, _ -> Bool:True
+        ? Dem:DemSet s, x -> HashSet:member x s ;
+;
+
+let dem_seq : Dem -> Dem -> Dem
+    = @ ? Dem:DemBot, _ -> Dem:DemBot
+        ? _, Dem:DemBot -> Dem:DemBot
+        ? Dem:DemSet a, Dem:DemSet b -> Dem:DemSet (HashSet:union a b) ;
+;
+
+let dem_alt : Dem -> Dem -> Dem
+    = @ ? Dem:DemBot, x -> x
+        ? x, Dem:DemBot -> x
+        ? Dem:DemSet a, Dem:DemSet b -> Dem:DemSet (HashSet:intersection a b) ;
+;
+
+let dem_without : Dem -> String -> Dem
+    = @ ? Dem:DemBot, _ -> Dem:DemBot
+        ? Dem:DemSet s, x -> Dem:DemSet (HashSet:remove x s) ;
+;
+
+let dem_from_maybe : Maybe Dem -> Dem
+    = @ ? Maybe:Nil -> Dem:DemBot
+        ? Maybe:Val d -> d ;
+;
+
+let dem_merge : Maybe Dem -> Dem -> Maybe Dem
+    = @ ? Maybe:Nil, d -> Maybe:Val d
+        ? Maybe:Val a, d -> Maybe:Val (dem_alt a d) ;
+;
+
+let arm_body : Mir:MTerm -> Mir:MTerm
+    = @ ? Mir:MTerm:MArm (_ * body) -> body
+        ? other -> other ;
+;
+
+let is_value_form : Mir:MTerm -> Bool
+    = @ ? Mir:MTerm:VLambda _ -> Bool:True
+        ? Mir:MTerm:VPair _ -> Bool:True
+        ? Mir:MTerm:VStr _ -> Bool:True
+        ? Mir:MTerm:VMakePap _ -> Bool:True
+        ? Mir:MTerm:VCtor _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let call_demand : List Bool -> List Mir:MAtom -> Dem -> Dem
+    = @ ? [], _, d -> d
+        ? _, [], d -> d
+        ? List:Cons (b * bs), List:Cons (a * args), d ->
+            call_demand bs args (cond b (dem_seq d (dem_one a)) d) ;
+;
+
+let prim_demand : List Mir:MAtom -> Dem -> Dem
+    = @ ? [], d -> d
+        ? List:Cons (a * args), d -> prim_demand args (dem_seq d (dem_one a)) ;
+;
+
+let no_dem : Maybe Dem = Maybe:Nil;
+let empty_strict : HashSet String = HashSet:empty;
+
+let analyze_acc
+    : Sig -> (Sig -> HashSet String -> Mir:MTerm -> (Dem * HashSet String))
+    -> (Maybe Dem * HashSet String) -> Mir:MTerm -> (Maybe Dem * HashSet String)
+    = @ sig, rec, acc, arm ->
+        let r = rec sig (rst acc) (arm_body arm) in
+        (dem_merge (fst acc) (fst r) * rst r) ;
+;
+
+# Shared by `value_demand` and `expr` in Rust.
+let analyze_term : Sig -> HashSet String -> Mir:MTerm -> (Dem * HashSet String)
+    = @ ? sig, st, Mir:MTerm:VAtom a -> (dem_one a * st)
+        ? _, st, Mir:MTerm:VProj (a * _) -> (dem_one a * st)
+        ? _, st, Mir:MTerm:VField (a * _ * _) -> (dem_one a * st)
+        ? _, st, Mir:MTerm:VUnwrap (a * _) -> (dem_one a * st)
+        ? sig, st, Mir:MTerm:VCall (func * args) ->
+            let flags = maybe_or [] (HashMap:get func sig) in
+            (call_demand flags args (Dem:DemSet empty_strict) * st)
+        ? _, st, Mir:MTerm:VPrim (_ * args) ->
+            (prim_demand args (Dem:DemSet empty_strict) * st)
+        ? _, st, Mir:MTerm:VApply (f * _) -> (dem_one f * st)
+        ? _, st, Mir:MTerm:VFail _ -> (Dem:DemBot * st)
+        ? sig, st, Mir:MTerm:VLambda (_ * body * _) ->
+            let r = analyze_term sig st body in
+            (Dem:DemSet empty_strict * rst r)
+        ? sig, st, Mir:MTerm:VDelay (body * _) ->
+            let r = analyze_term sig st body in
+            (Dem:DemSet empty_strict * rst r)
+        ? _, st, Mir:MTerm:ERet a -> (dem_one a * st)
+        ? sig, st, Mir:MTerm:ECase (a * arms) ->
+            let acc = foldl (analyze_acc sig analyze_term) (no_dem * st) arms in
+            (dem_seq (dem_one a) (dem_from_maybe (fst acc)) * rst acc)
+        ? sig, st, Mir:MTerm:ELet (x * _ * v * rest) ->
+            let rr = analyze_term sig st rest in
+            let dr = fst rr in
+            let sr = rst rr in
+            let rv = analyze_term sig sr v in
+            let dv = fst rv in
+            let sv = rst rv in
+            cond (and (not (is_value_form v)) (dem_contains dr x))
+                (dem_seq dv (dem_without dr x) * HashSet:insert x sv)
+                (dem_without dr x * sv)
+        ? sig, st, Mir:MTerm:EDup (_ * r) -> analyze_term sig st r
+        ? sig, st, Mir:MTerm:EDrop (_ * r) -> analyze_term sig st r
+        ? sig, st, Mir:MTerm:EDropReuse (_ * _ * r) -> analyze_term sig st r
+        ? sig, st, Mir:MTerm:ETake (_ * _ * _ * _ * rest) -> analyze_term sig st rest
+        ? sig, st, Mir:MTerm:MArm (_ * body) -> analyze_term sig st body
+        ? _, st, _ -> (Dem:DemSet empty_strict * st) ;
+;
+
+let param_flags : Dem -> List (String * Mir:MTy) -> List Bool
+    = @ ? _, [] -> []
+        ? d, List:Cons ((p * _) * rest) ->
+            cond (dem_contains d p)
+                (List:Cons (Bool:True * param_flags d rest))
+                (List:Cons (Bool:False * param_flags d rest)) ;
+;
+
+let process_func : Sig -> Mir:MFunc -> (List Bool * HashSet String)
+    = @ sig, f ->
+        let r : (Dem * HashSet String) = analyze_term sig empty_strict (Mir:mfunc_body f) in
+        let d = fst r in
+        let strict = rst r in
+        let flags = param_flags d (Mir:mfunc_params f) in
+        (flags * strict) ;
+;
+
+let analyze_funcs
+    : List Mir:MFunc -> Sig -> Sig -> HashMap String (HashSet String) -> Bool
+    -> (Sig * HashMap String (HashSet String) * Bool)
+    = @ ? [], _, new, sl, ch -> (new * sl * ch)
+        ? List:Cons (f * rest), sig, new, sl, ch ->
+            let r = process_func sig f in
+            let newFlags = fst r in
+            let strictSet = rst r in
+            let name = Mir:mfunc_name f in
+            let oldFlags = maybe_or [] (HashMap:get name sig) in
+            let ch2 = cond (eq oldFlags newFlags) ch Bool:True in
+            analyze_funcs rest sig
+                (HashMap:insert name newFlags new)
+                (HashMap:insert name strictSet sl)
+                ch2 ;
+;
+
+let strictness_go : Mir:MProgram -> Sig -> (Sig * HashMap String (HashSet String))
+    = @ prog, sig ->
+        let funcs = Mir:mprogram_funcs prog in
+        let r = analyze_funcs funcs sig sig HashMap:empty Bool:False in
+        let newSig = fst r in
+        let sl = fst (rst r) in
+        let ch = rst (rst r) in
+        cond ch (strictness_go prog newSig) (newSig * sl) ;
+;
+
+let init_sig : List Mir:MFunc -> Sig
+    = @ ? [] -> HashMap:empty
+        ? List:Cons (f * rest) ->
+            HashMap:insert (Mir:mfunc_name f)
+                (repeat_list (len (Mir:mfunc_params f)) Bool:True)
+                (init_sig rest) ;
+;
+
+let strictness : Mir:MProgram -> (Sig * HashMap String (HashSet String))
+    = @ prog -> strictness_go prog (init_sig (Mir:mprogram_funcs prog)) ;
+;
+
+# ---- lazification state ----
+
+let LzState : Type
+    = LzState
+& LzState : (HashMap String Mir:MTy * HashMap String String * Int) -> LzState
+;
+
+let lz_tys : LzState -> HashMap String Mir:MTy
+    = @ ? LzState:LzState (t * _ * _) -> t ;
+;
+
+let lz_forced : LzState -> HashMap String String
+    = @ ? LzState:LzState (_ * f * _) -> f ;
+;
+
+let lz_n : LzState -> Int
+    = @ ? LzState:LzState (_ * _ * n) -> n ;
+;
+
+let lz_add_ty : String -> Mir:MTy -> LzState -> LzState
+    = @ ? n, t, LzState:LzState (tys * f * k) ->
+        LzState:LzState (HashMap:insert n t tys * f * k) ;
+;
+
+let lz_add_forced : String -> String -> LzState -> LzState
+    = @ ? x, v, LzState:LzState (tys * f * k) ->
+        LzState:LzState (tys * HashMap:insert x v f * k) ;
+;
+
+let lz_set_n : Int -> LzState -> LzState
+    = @ ? n, LzState:LzState (tys * f * _) -> LzState:LzState (tys * f * n) ;
+;
+
+let lz_fresh : String -> LzState -> (String * LzState)
+    = @ hint, st ->
+        let n2 = add (lz_n st) 1 in
+        let name = concat "%" (concat hint (show n2)) in
+        (name * lz_set_n n2 st) ;
+;
+
+let atom_ty : Mir:MAtom -> LzState -> Mir:MTy
+    = @ ? Mir:MAtom:AVar n, st ->
+            maybe_or Mir:MTy:MUnit (HashMap:get n (lz_tys st))
+        ? Mir:MAtom:AUnit, _ -> Mir:MTy:MUnit
+        ? Mir:MAtom:AInt _, _ -> Mir:MTy:MInt
+        ? Mir:MAtom:AFloat _, _ -> Mir:MTy:MFloat
+        ? Mir:MAtom:AChar _, _ -> Mir:MTy:MChar ;
+;
+
+let is_val : Mir:MAtom -> LzState -> Bool
+    = @ ? Mir:MAtom:AVar n, st ->
+            let t = maybe_or Mir:MTy:MUnit (HashMap:get n (lz_tys st)) in
+            cond (Mir:mt_is_susp t) (HashMap:member n (lz_forced st)) Bool:True
+        ? _, _ -> Bool:True ;
+;
+
+let a_forced : Mir:MAtom -> LzState -> Maybe String
+    = @ ? Mir:MAtom:AVar n, st -> HashMap:get n (lz_forced st)
+        ? _, _ -> Maybe:Nil ;
+;
+
+let pre_push : String -> Mir:MTy -> Mir:MTerm -> Pre -> Pre
+    = @ n, t, v, pre -> append pre [n * t * v] ;
+;
+
+let wrap_pre : Pre -> Mir:MTerm -> Mir:MTerm
+    = @ ? [], tail -> tail
+        ? List:Cons ((n * t * v) * rest), tail ->
+            Mir:MTerm:ELet (n * t * v * wrap_pre rest tail) ;
+;
+
+let match_payload_ctor : Maybe Mir:CtorDef -> Maybe Mir:MTy
+    = @ ? Maybe:Nil -> Maybe:Nil
+        ? Maybe:Val cd -> Mir:ctor_payload cd ;
+;
+
+let match_payload_at : Mir:DataDef -> Int -> Maybe Mir:MTy
+    = @ ? dd, ci ->
+        match_payload_ctor (Mir:list_at (Mir:data_ctors dd) ci) ;
+;
+
+let match_data_payload : List Mir:DataDef -> Mir:MTy -> String -> Maybe Mir:MTy
+    = @ ? datas, Mir:MTy:MData d, ctor ->
+            let dd = maybe_or (Mir:DataDef:DataDef ("" * [])) (Mir:list_at datas d) in
+            match_payload_opt datas dd ctor (Mir:data_tag_of dd ctor)
+        ? _, _, _ -> Maybe:Nil ;
+;
+
+let match_payload_opt
+    : List Mir:DataDef -> Mir:DataDef -> String -> Maybe Int -> Maybe Mir:MTy
+    = @ ? _, dd, ci0, Maybe:Val ci -> match_payload_at dd ci
+        ? _, _, _, Maybe:Nil -> Maybe:Nil ;
+;
+
+let payload_of : List Mir:DataDef -> Mir:MTy -> String -> Maybe Mir:MTy
+    = @ datas, ty, ctor -> match_data_payload datas (Mir:mt_inner ty) ctor ;
+;
+
+let match_atom_payload : Maybe Mir:MTy -> List Mir:DataDef -> String -> Maybe Mir:MTy
+    = @ ? Maybe:Nil, _, _ -> Maybe:Nil
+        ? Maybe:Val t, datas, ctor -> payload_of datas t ctor ;
+;
+
+let payload_of_atom
+    : Mir:MAtom -> LzState -> List Mir:DataDef -> String -> Maybe Mir:MTy
+    = @ ? Mir:MAtom:AVar n, st, datas, ctor ->
+            match_atom_payload (HashMap:get n (lz_tys st)) datas ctor
+        ? _, _, _, _ -> Maybe:Nil ;
+;
+
+let match_forced
+    : String -> Mir:MTy -> LzState -> Pre -> Maybe String
+    -> (Mir:MAtom * LzState * Pre)
+    = @ ? x, inner, st, pre, Maybe:Val v -> (Mir:MAtom:AVar v * st * pre)
+        ? x, inner, st, pre, Maybe:Nil ->
+            let fr = lz_fresh "v" st in
+            let v = fst fr in
+            let st2 = rst fr in
+            let st3 = lz_add_forced x v (lz_add_ty v inner st2) in
+            (Mir:MAtom:AVar v * st3 *
+                pre_push v inner (Mir:MTerm:VForce (Mir:MAtom:AVar x)) pre) ;
+;
+
+let match_lz_val_ty
+    : String -> Mir:MTy -> LzState -> Pre -> (Mir:MAtom * LzState * Pre)
+    = @ ? x, Mir:MTy:MSusp inner, st, pre ->
+            match_forced x inner st pre (HashMap:get x (lz_forced st))
+        ? x, _, st, pre -> (Mir:MAtom:AVar x * st * pre) ;
+;
+
+let lz_val : Mir:MAtom -> LzState -> Pre -> (Mir:MAtom * LzState * Pre)
+    = @ ? Mir:MAtom:AVar x, st, pre ->
+            let t = maybe_or Mir:MTy:MUnit (HashMap:get x (lz_tys st)) in
+            match_lz_val_ty x t st pre
+        ? a, st, pre -> (a * st * pre) ;
+;
+
+let lz_susp : Mir:MAtom -> LzState -> Pre -> (Mir:MAtom * LzState * Pre)
+    = @ a, st, pre ->
+        let t = atom_ty a st in
+        cond (Mir:mt_is_susp t)
+            (a * st * pre)
+            (let fr = lz_fresh "w" st in
+             let w = fst fr in
+             let st2 = rst fr in
+             let wt = Mir:mt_susp t in
+             let st3 = lz_add_ty w wt st2 in
+             (Mir:MAtom:AVar w * st3 *
+                pre_push w wt (Mir:MTerm:VWrap a) pre)) ;
+;
+
+let map_val_atoms
+    : List Mir:MAtom -> LzState -> Pre -> (List Mir:MAtom * LzState * Pre)
+    = @ ? [], st, pre -> ([] * st * pre)
+        ? List:Cons (a * rest), st, pre ->
+            let r = lz_val a st pre in
+            let rr = map_val_atoms rest (fst (rst r)) (rst (rst r)) in
+            (List:Cons (fst r * fst rr) * fst (rst rr) * rst (rst rr)) ;
+;
+
+let map_susp_atoms
+    : List Mir:MAtom -> LzState -> Pre -> (List Mir:MAtom * LzState * Pre)
+    = @ ? [], st, pre -> ([] * st * pre)
+        ? List:Cons (a * rest), st, pre ->
+            let r = lz_susp a st pre in
+            let rr = map_susp_atoms rest (fst (rst r)) (rst (rst r)) in
+            (List:Cons (fst r * fst rr) * fst (rst rr) * rst (rst rr)) ;
+;
+
+let map_call_args
+    : List Bool -> List Mir:MAtom -> LzState -> Pre
+    -> (List Mir:MAtom * LzState * Pre)
+    = @ ? _, [], st, pre -> ([] * st * pre)
+        ? [], List:Cons (a * rest), st, pre ->
+            let r = lz_susp a st pre in
+            let rr = map_call_args [] rest (fst (rst r)) (rst (rst r)) in
+            (List:Cons (fst r * fst rr) * fst (rst rr) * rst (rst rr))
+        ? List:Cons (b * bs), List:Cons (a * rest), st, pre ->
+            let r = cond b (lz_val a st pre) (lz_susp a st pre) in
+            let rr = map_call_args bs rest (fst (rst r)) (rst (rst r)) in
+            (List:Cons (fst r * fst rr) * fst (rst rr) * rst (rst rr)) ;
+;
+
+let is_prod_mty : Maybe Mir:MTy -> Bool
+    = @ ? Maybe:Val (Mir:MTy:MProd _) -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let build_op
+    : List Mir:DataDef -> Sig -> Mir:MTerm -> Mir:MTy -> LzState -> Pre
+    -> (Mir:MTerm * Bool * LzState * Pre)
+    = @ ? datas, sig, Mir:MTerm:VCall (func * args), ty, st, pre ->
+            let flags = maybe_or [] (HashMap:get func sig) in
+            let r = map_call_args flags args st pre in
+            (Mir:MTerm:VCall (func * fst r) * Bool:False * fst (rst r) * rst (rst r))
+        ? _, _, Mir:MTerm:VApply (f * a), _, st, pre ->
+            let rf = lz_val f st pre in
+            let ra = lz_susp a (fst (rst rf)) (rst (rst rf)) in
+            (Mir:MTerm:VApply (fst rf * fst ra) * Bool:False *
+                fst (rst ra) * rst (rst ra))
+        ? _, _, Mir:MTerm:VPrim (op * args), _, st, pre ->
+            let r = map_val_atoms args st pre in
+            (Mir:MTerm:VPrim (op * fst r) * Bool:False * fst (rst r) * rst (rst r))
+        ? _, _, Mir:MTerm:VProj (a * side), _, st, pre ->
+            let r = lz_val a st pre in
+            (Mir:MTerm:VProj (fst r * side) * Bool:True * fst (rst r) * rst (rst r))
+        ? datas, _, Mir:MTerm:VUnwrap (a * ctor), _, st, pre ->
+            let pty = payload_of_atom a st datas ctor in
+            let r = lz_val a st pre in
+            (Mir:MTerm:VUnwrap (fst r * ctor) * not (is_prod_mty pty) *
+                fst (rst r) * rst (rst r))
+        ? _, _, Mir:MTerm:VCtor (ctor * Maybe:Val p), _, st, pre ->
+            let r = lz_val p st pre in
+            (Mir:MTerm:VCtor (ctor * Maybe:Val (fst r)) * Bool:False *
+                fst (rst r) * rst (rst r))
+        ? _, _, Mir:MTerm:VFail m, _, st, pre ->
+            (Mir:MTerm:VFail m * Bool:False * st * pre)
+        ? _, _, v, _, st, pre -> (v * Bool:False * st * pre) ;
+;
+
+let all_atoms_val : List Mir:MAtom -> LzState -> Bool
+    = @ ? [], _ -> Bool:True
+        ? List:Cons (a * rest), st ->
+            cond (is_val a st) (all_atoms_val rest st) Bool:False ;
+;
+
+let is_cheap_op : Mir:MTerm -> LzState -> Bool
+    = @ ? Mir:MTerm:VPrim (op * args), st ->
+            and (Lang:is_cheap op) (all_atoms_val args st)
+        ? _, _ -> Bool:False ;
+;
+
+# ---- direct value bindings ----
+
+let finish_direct
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> String -> Mir:MTy -> Pre -> Mir:MTerm -> Mir:MTerm -> LzState
+    -> Maybe (Mir:MTerm * LzState)
+    = @ rec, x, ty, pre, fv, rest, st ->
+        let st2 = lz_add_ty x ty st in
+        let r = rec rest st2 in
+        Maybe:Val (wrap_pre pre (Mir:MTerm:ELet (x * ty * fv * fst r)) * rst r) ;
+;
+
+let free_of
+    : String -> Mir:MTerm -> LzState -> List (String * Mir:MTy)
+    = @ param, body, st ->
+        let names = HashSet:remove param (Mir:fv_expr body) in
+        let names2 = Sort:sort (HashSet:to_list names) in
+        map (@ n ->
+            (n * maybe_or Mir:MTy:MUnit (HashMap:get n (lz_tys st))) ;) names2 ;
+;
+
+let match_atom_forced_opt : Mir:MAtom -> LzState -> Maybe String -> LzState
+    = @ ? Mir:MAtom:AVar x, st, Maybe:Val f -> lz_add_forced x f st
+        ? _, st, _ -> st ;
+;
+
+let match_atom_forced : Mir:MAtom -> LzState -> LzState
+    = @ a, st -> match_atom_forced_opt a st (a_forced a st) ;
+;
+
+let unwrap_direct
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> String -> Mir:MTy -> Mir:MAtom -> String -> Mir:MTerm -> LzState
+    -> Maybe (Mir:MTerm * LzState)
+    = @ rec, datas, x, ty, a, ctor, rest, st ->
+        let pty = payload_of_atom a st datas ctor in
+        let ra = lz_val a st [] in
+        let ty2 = cond (is_prod_mty pty) ty (Mir:mt_susp ty) in
+        let st2 = lz_add_ty x ty2 (fst (rst ra)) in
+        let r = rec rest st2 in
+        Maybe:Val (wrap_pre (rst (rst ra))
+            (Mir:MTerm:ELet (x * ty2 *
+                Mir:MTerm:VUnwrap (fst ra * ctor) * fst r)) * rst r) ;
+;
+
+let ctor_prod_val
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> String -> Mir:MTy -> String -> Mir:MAtom -> Mir:MTerm -> LzState
+    -> Maybe (Mir:MTerm * LzState)
+    = @ rec, datas, x, ty, ctor, p, rest, st ->
+        let rp = lz_val p st [] in
+        let st2 = lz_add_ty x ty (fst (rst rp)) in
+        let r = rec rest st2 in
+        Maybe:Val (wrap_pre (rst (rst rp))
+            (Mir:MTerm:ELet (x * ty *
+                Mir:MTerm:VCtor (ctor * Maybe:Val (fst rp)) * fst r)) * rst r) ;
+;
+
+let ctor_prod_lazy
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> String -> Mir:MTy -> String -> Mir:MAtom -> Mir:MTerm -> LzState
+    -> Mir:MTy -> Mir:MTy -> Maybe (Mir:MTerm * LzState)
+    = @ rec, datas, x, ty, ctor, p, rest, st, ta, tb ->
+        let r1 = lz_fresh "fa" st in
+        let fa = fst r1 in
+        let r2 = lz_fresh "fb" (rst r1) in
+        let fb = fst r2 in
+        let r3 = lz_fresh "pp" (rst r2) in
+        let pp = fst r3 in
+        let rebuilt = Mir:MTerm:ELet (fa * ta *
+            Mir:MTerm:VProj (p * Ir:Side:Fst) *
+            Mir:MTerm:ELet (fb * tb *
+                Mir:MTerm:VProj (p * Ir:Side:Rst) *
+                Mir:MTerm:ELet (pp * Mir:MTy:MProd (ta * tb) *
+                    Mir:MTerm:VPair (Mir:MAtom:AVar fa * Mir:MAtom:AVar fb) *
+                    Mir:MTerm:ELet (x * ty *
+                        Mir:MTerm:VCtor (ctor * Maybe:Val (Mir:MAtom:AVar pp)) *
+                        rest)))) in
+        let r = rec rebuilt (rst r3) in
+        Maybe:Val r ;
+;
+
+let ctor_direct_pty
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> String -> Mir:MTy -> String -> Mir:MAtom -> Mir:MTerm -> LzState
+    -> Maybe Mir:MTy -> Maybe (Mir:MTerm * LzState)
+    = @ ? rec, datas, x, ty, ctor, p, rest, st, Maybe:Val (Mir:MTy:MProd (ta * tb)) ->
+            cond (is_val p st) (ctor_prod_val rec datas x ty ctor p rest st)
+                (ctor_prod_lazy rec datas x ty ctor p rest st ta tb)
+        ? rec, datas, x, ty, ctor, p, rest, st, _ ->
+            let rp = lz_susp p st [] in
+            let st2 = lz_add_ty x ty (fst (rst rp)) in
+            let r = rec rest st2 in
+            Maybe:Val (wrap_pre (rst (rst rp))
+                (Mir:MTerm:ELet (x * ty *
+                    Mir:MTerm:VCtor (ctor * Maybe:Val (fst rp)) * fst r)) * rst r) ;
+;
+
+let ctor_direct
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> String -> Mir:MTy -> String -> Mir:MAtom -> Mir:MTerm -> LzState
+    -> Maybe (Mir:MTerm * LzState)
+    = @ rec, datas, x, ty, ctor, p, rest, st ->
+        ctor_direct_pty rec datas x ty ctor p rest st (payload_of datas ty ctor) ;
+;
+
+let match_direct
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
+    -> Mir:MTerm -> Maybe (Mir:MTerm * LzState)
+    = @ ? rec, datas, x, ty, v, rest, st, Mir:MTerm:VAtom a ->
+            let t = atom_ty a st in
+            let st2 = lz_add_ty x t (match_atom_forced a st) in
+            let r = rec rest st2 in
+            Maybe:Val (Mir:MTerm:ELet (x * t * Mir:MTerm:VAtom a * fst r) * rst r)
+        ? rec, _, x, ty, v, rest, st, Mir:MTerm:VStr s ->
+            finish_direct rec x ty [] (Mir:MTerm:VStr s) rest st
+        ? rec, _, x, ty, _, rest, st, Mir:MTerm:VPair (a * b) ->
+            let ra = lz_susp a st [] in
+            let rb = lz_susp b (fst (rst ra)) (rst (rst ra)) in
+            let st2 = lz_add_ty x ty (fst (rst rb)) in
+            let r = rec rest st2 in
+            Maybe:Val (wrap_pre (rst (rst rb))
+                (Mir:MTerm:ELet (x * ty *
+                    Mir:MTerm:VPair (fst ra * fst rb) * fst r)) * rst r)
+        ? rec, _, x, ty, _, rest, st, Mir:MTerm:VMakePap (func * args) ->
+            let ra = map_susp_atoms args st [] in
+            let st2 = lz_add_ty x ty (fst (rst ra)) in
+            let r = rec rest st2 in
+            Maybe:Val (wrap_pre (rst (rst ra))
+                (Mir:MTerm:ELet (x * ty *
+                    Mir:MTerm:VMakePap (func * fst ra) * fst r)) * rst r)
+        ? rec, datas, x, ty, _, rest, st, Mir:MTerm:VLambda (param * body * _) ->
+            let pn = fst param in
+            let pt = Mir:mt_susp (rst param) in
+            let inner = LzState:LzState (lz_tys st * HashMap:empty * lz_n st) in
+            let inner2 = lz_add_ty pn pt inner in
+            let rb = rec body inner2 in
+            let nb = fst rb in
+            let nAfter = lz_n (rst rb) in
+            let free = free_of pn nb st in
+            finish_direct rec x ty [] (Mir:MTerm:VLambda ((pn * pt) * nb * free))
+                rest (lz_set_n nAfter st)
+        ? rec, datas, x, ty, _, rest, st, Mir:MTerm:VUnwrap (a * ctor) ->
+            cond (is_val a st)
+                (unwrap_direct rec datas x ty a ctor rest st)
+                Maybe:Nil
+        ? rec, datas, x, ty, _, rest, st, Mir:MTerm:VCtor (ctor * Maybe:Val p) ->
+            ctor_direct rec datas x ty ctor p rest st
+        ? rec, _, x, ty, _, rest, st, Mir:MTerm:VCtor (ctor * Maybe:Nil) ->
+            finish_direct rec x ty [] (Mir:MTerm:VCtor (ctor * Maybe:Nil)) rest st
+        ? rec, _, x, ty, _, rest, st, Mir:MTerm:VProj (a * side) ->
+            cond (is_val a st)
+                (let ra = lz_val a st [] in
+                 let ty2 = Mir:mt_susp ty in
+                 let st2 = lz_add_ty x ty2 (fst (rst ra)) in
+                 let r = rec rest st2 in
+                 Maybe:Val (wrap_pre (rst (rst ra))
+                    (Mir:MTerm:ELet (x * ty2 *
+                        Mir:MTerm:VProj (fst ra * side) * fst r)) * rst r))
+                Maybe:Nil
+        ? _, _, _, _, _, _, _, _ -> Maybe:Nil ;
+;
+
+let lz_direct
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
+    -> Maybe (Mir:MTerm * LzState)
+    = @ rec, datas, x, ty, v, rest, st ->
+        match_direct rec datas x ty v rest st v ;
+;
+
+# ---- let bindings ----
+
+let lz_let_strict
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> Sig -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
+    -> (Mir:MTerm * LzState)
+    = @ rec, datas, sig, x, ty, v, rest, st ->
+        let rb = build_op datas sig v ty st [] in
+        let nv = fst rb in
+        let force_after = fst (rst rb) in
+        let st2 = fst (rst (rst rb)) in
+        let pre2 = rst (rst (rst rb)) in
+        cond force_after
+            (let fr = lz_fresh "c" st2 in
+             let c = fst fr in
+             let st3 = rst fr in
+             let pre3 = pre_push c (Mir:mt_susp ty) nv pre2 in
+             let st4 = lz_add_ty c (Mir:mt_susp ty) (lz_add_ty x ty st3) in
+             let r = rec rest st4 in
+             (wrap_pre pre3 (Mir:MTerm:ELet (x * ty *
+                 Mir:MTerm:VForce (Mir:MAtom:AVar c) * fst r)) * rst r))
+            (let r = rec rest (lz_add_ty x ty st2) in
+             (wrap_pre pre2 (Mir:MTerm:ELet (x * ty * nv * fst r)) * rst r)) ;
+;
+
+let lz_let_lazy
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> Sig -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
+    -> (Mir:MTerm * LzState)
+    = @ rec, datas, sig, x, ty, v, rest, st ->
+        let env_t = LzState:LzState (lz_tys st * HashMap:empty * lz_n st) in
+        let rb = build_op datas sig v ty env_t [] in
+        let nv = fst rb in
+        let force_after = fst (rst rb) in
+        let st_t1 = fst (rst (rst rb)) in
+        let tpre = rst (rst (rst rb)) in
+        let fr = lz_fresh "r" st_t1 in
+        let rn = fst fr in
+        let st_t2 = rst fr in
+        let fbody = cond force_after
+            (let fc = lz_fresh "c" st_t2 in
+             let c = fst fc in
+             let st_t3 = rst fc in
+             (wrap_pre tpre
+                (Mir:MTerm:ELet (c * Mir:mt_susp ty * nv *
+                    Mir:MTerm:ELet (rn * ty *
+                        Mir:MTerm:VForce (Mir:MAtom:AVar c) *
+                        Mir:MTerm:ERet (Mir:MAtom:AVar rn)))) * st_t3))
+            (wrap_pre tpre
+                (Mir:MTerm:ELet (rn * ty * nv *
+                    Mir:MTerm:ERet (Mir:MAtom:AVar rn))) * st_t2) in
+        let body = fst fbody in
+        let nAfter = lz_n (rst fbody) in
+        let free = free_of "" body st in
+        let st2 = lz_set_n nAfter (lz_add_ty x (Mir:mt_susp ty) st) in
+        let r = rec rest st2 in
+        (Mir:MTerm:ELet (x * Mir:mt_susp ty *
+            Mir:MTerm:VDelay (body * free) * fst r) * rst r) ;
+;
+
+let lz_let_maybe
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> Sig -> HashSet String
+    -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState
+    -> Maybe (Mir:MTerm * LzState) -> (Mir:MTerm * LzState)
+    = @ ? rec, datas, sig, strict, x, ty, v, rest, st, Maybe:Val result -> result
+        ? rec, datas, sig, strict, x, ty, v, rest, st, Maybe:Nil ->
+            let strict_x = HashSet:member x strict in
+            let cheap = is_cheap_op v st in
+            cond (or strict_x cheap)
+                (lz_let_strict rec datas sig x ty v rest st)
+                (lz_let_lazy rec datas sig x ty v rest st) ;
+;
+
+let lz_let
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> Sig -> HashSet String
+    -> String -> Mir:MTy -> Mir:MTerm -> Mir:MTerm -> LzState -> (Mir:MTerm * LzState)
+    = @ rec, datas, sig, strict, x, ty, v, rest, st ->
+        lz_let_maybe rec datas sig strict x ty v rest st
+            (lz_direct rec datas x ty v rest st) ;
+;
+
+# ---- expressions ----
+
+let arm_pat_body : Mir:MTerm -> (Mir:MPat * Mir:MTerm)
+    = @ ? Mir:MTerm:MArm (pat * body) -> (pat * body)
+        ? other -> (Mir:MPat:PWild * other) ;
+;
+
+let lz_arms
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> Sig -> HashSet String -> List Mir:MTerm -> LzState
+    -> (List Mir:MTerm * LzState)
+    = @ ? _, _, _, _, [], base -> ([] * base)
+        ? rec, datas, sig, strict, List:Cons (arm * rest), base ->
+            let r0 = arm_pat_body arm in
+            let pat = fst r0 in
+            let body = rst r0 in
+            let armSt = LzState:LzState (lz_tys base * lz_forced base * lz_n base) in
+            let rb = rec body armSt in
+            let base2 = lz_set_n (lz_n (rst rb)) base in
+            let rr = lz_arms rec datas sig strict rest base2 in
+            (List:Cons (Mir:MTerm:MArm (pat * fst rb) * fst rr) * rst rr) ;
+;
+
+let match_lz_expr
+    : (Mir:MTerm -> LzState -> (Mir:MTerm * LzState))
+    -> List Mir:DataDef -> Sig -> HashSet String -> Mir:MTerm -> LzState
+    -> (Mir:MTerm * LzState)
+    = @ ? rec, datas, sig, strict, Mir:MTerm:ERet a, st ->
+            let r = lz_val a st [] in
+            (wrap_pre (rst (rst r)) (Mir:MTerm:ERet (fst r)) * fst (rst r))
+        ? rec, datas, sig, strict, Mir:MTerm:ECase (a * arms), st ->
+            let r = lz_val a st [] in
+            let ra = lz_arms rec datas sig strict arms (fst (rst r)) in
+            (wrap_pre (rst (rst r)) (Mir:MTerm:ECase (fst r * fst ra)) * rst ra)
+        ? rec, datas, sig, strict, Mir:MTerm:ELet (x * ty * v * rest), st ->
+            lz_let rec datas sig strict x ty v rest st
+        ? _, _, _, _, e, st -> (e * st) ;
+;
+
+let lz_expr
+    : List Mir:DataDef -> Sig -> HashSet String -> Mir:MTerm -> LzState
+    -> (Mir:MTerm * LzState)
+    = @ datas, sig, strict, e, st ->
+        let rec = @ e2, st2 -> lz_expr datas sig strict e2 st2 ; in
+        match_lz_expr rec datas sig strict e st ;
+;
+
+# ---- driver ----
+
+let lz_params
+    : List (String * Mir:MTy) -> List Bool -> LzState
+    -> (List (String * Mir:MTy) * LzState)
+    = @ ? [], _, st -> ([] * st)
+        ? List:Cons ((p * t) * rest), [], st ->
+            let ft = Mir:mt_susp t in
+            let st2 = lz_add_ty p ft st in
+            let rr = lz_params rest [] st2 in
+            (List:Cons ((p * ft) * fst rr) * rst rr)
+        ? List:Cons ((p * t) * rest), List:Cons (b * bs), st ->
+            let ft = cond b t (Mir:mt_susp t) in
+            let st2 = lz_add_ty p ft st in
+            let rr = lz_params rest bs st2 in
+            (List:Cons ((p * ft) * fst rr) * rst rr) ;
+;
+
+let lz_func
+    : List Mir:DataDef -> Sig -> HashMap String (HashSet String) -> Mir:MFunc -> Mir:MFunc
+    = @ datas, sig, strictLets, f ->
+        let name = Mir:mfunc_name f in
+        let strict = maybe_or HashSet:empty (HashMap:get name strictLets) in
+        let flags = maybe_or [] (HashMap:get name sig) in
+        let st0 = LzState:LzState (HashMap:empty * HashMap:empty * 0) in
+        let rp = lz_params (Mir:mfunc_params f) flags st0 in
+        let params2 = fst rp in
+        let rb = lz_expr datas sig strict (Mir:mfunc_body f) (rst rp) in
+        let body2 = Mir:dce (fst rb) Bool:True in
+        Mir:MFunc:MFunc (name * params2 * Mir:mfunc_borrowed f *
+            Mir:mfunc_ret f * Mir:mfunc_caf f * body2 * Mir:mfunc_span f) ;
+;
+
+let lz_funcs
+    : List Mir:DataDef -> Sig -> HashMap String (HashSet String) -> List Mir:MFunc
+    -> List Mir:MFunc
+    = @ ? _, _, _, [] -> []
+        ? datas, sig, sl, List:Cons (f * rest) ->
+            List:Cons (lz_func datas sig sl f * lz_funcs datas sig sl rest) ;
+;
+
+export run
+let run : Mir:MProgram -> Mir:MProgram
+    = @ prog ->
+        let rs = strictness prog in
+        let sig = fst rs in
+        let sl = rst rs in
+        let datas = Mir:mprogram_datas prog in
+        let funcs2 = lz_funcs datas sig sl (Mir:mprogram_funcs prog) in
+        Mir:with_mprogram_funcs funcs2 prog ;
+;

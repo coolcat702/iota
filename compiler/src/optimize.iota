@@ -1,0 +1,2229 @@
+module Optimize |=
+
+# Optimization and partial evaluation of ANF IR (`src/optimize.rs` and `src/lift_spec.rs`).
+#
+# `lift_spec.rs` is merged into this module because `optimize.rs` imports `lift_spec` and
+# `lift_spec.rs` imports optimize helpers; Iota modules cannot form an import cycle. There is
+# no `lift_spec.iota`.
+#
+# Differences from the Rust files:
+#   - Diagnostics are plain strings (`Either String Unit` from `check_entry`), because there is
+#     no `diag.iota` module yet.
+#   - Counters and budgets are passed explicitly instead of `Cell`/`RefCell`.
+#   - `optimize` returns the new program; it does not print `IOTA_OPT_STATS` and does not read
+#     `IOTA_OPT_DISABLE`.
+#   - Standard simplification covers constant folding of integer/char/string/float primitives
+#     (including float literals with an exponent), copy propagation, CSE, known-case reduction,
+#     dead-code elimination and fact folding for `fst`/`rst`/`unwrap`. Aggressive mode also
+#     runs arity raising, beta/inline partial evaluation for small or single-site non-recursive
+#     calls, tail-style inlining of small functions ending in a case, a case-of-case step that
+#     pushes outer case arms into the leaves of an inlined case tree, lambda lifting and HOF
+#     specialization, then arity raising again.
+#   - `can_reduce` filters partial evaluation to calls whose result has no remaining unknown
+#     case scrutinee.
+#   - `lambda_lift` and `specialize_hof` follow `lift_spec.rs` (free-variable closure lifting
+#     with re-established `unwrap` matches, and static-parameter specialization of recursive
+#     higher-order functions).
+#   - Case-of-case currently duplicates small outer arms instead of introducing join-point
+#     bindings; the join-point form from `optimize.rs` is still a possible improvement.
+
+import std/hashmap.iota
+import std/hashset.iota
+import std/str.iota
+import std/sort.iota
+import ./types.iota
+import ./ir.iota
+import ./lang.iota
+import ./arith.iota
+import ./parser/ast.iota
+import ./parser/lexer.iota
+
+export OptimizeMode
+let OptimizeMode : Type
+    = Off + Standard + Aggressive
+& Off : OptimizeMode
+& Standard : OptimizeMode
+& Aggressive : OptimizeMode
+;
+
+export Fact
+let Fact : Type
+    = FLit + FCtor + FTag + FPair + FPap
+& FLit : Ast:Literal -> Fact
+& FCtor : (String * Maybe Ir:Atom) -> Fact
+& FTag : String -> Fact
+& FPair : (Ir:Atom * Ir:Atom) -> Fact
+& FPap : (String * List Ir:Atom) -> Fact
+;
+
+export Folded
+let Folded : Type
+    = FoldLit + FoldCtor + FoldStr
+& FoldLit : Ast:Literal -> Folded
+& FoldCtor : String -> Folded
+& FoldStr : String -> Folded
+;
+
+export Binds
+let Binds : Type = List (String * Types:Ty * Ir:Itm);
+
+let SubstMap : Type = HashMap String Ir:Atom;
+let FactMap : Type = HashMap String Fact;
+let CseMap : Type = HashMap String (List (String * Types:Ty * Ir:Itm));
+
+# Static context shared by the optimizer.
+export OptCtx
+let OptCtx : Type = OptCtx
+& OptCtx : (HashMap String Ir:Function * HashMap String (Int * Maybe Lang:Intrinsic) * Lang:Lang * HashSet String * HashSet String * Bool) -> OptCtx
+;
+
+let ctx_funcs : OptCtx -> HashMap String Ir:Function
+    = @ ? OptCtx:OptCtx (m * _ * _ * _ * _ * _) -> m ;
+;
+let ctx_externs : OptCtx -> HashMap String (Int * Maybe Lang:Intrinsic)
+    = @ ? OptCtx:OptCtx (_ * m * _ * _ * _ * _) -> m ;
+;
+let ctx_lang : OptCtx -> Lang:Lang
+    = @ ? OptCtx:OptCtx (_ * _ * m * _ * _ * _) -> m ;
+;
+let ctx_single : OptCtx -> HashSet String
+    = @ ? OptCtx:OptCtx (_ * _ * _ * _ * m * _) -> m ;
+;
+
+let ctx_recursive : OptCtx -> HashSet String
+    = @ ? OptCtx:OptCtx (_ * _ * _ * m * _ * _) -> m ;
+;
+
+let ctx_inline : OptCtx -> Bool
+    = @ ? OptCtx:OptCtx (_ * _ * _ * _ * _ * m) -> m ;
+;
+
+# Working state for one `simplify` call: substitution, facts, emitted lets (forward order),
+# CSE table, and whether anything changed.
+let Sim : Type = Sim
+& Sim : (SubstMap * FactMap * Binds * CseMap * Bool * OptCtx) -> Sim
+;
+
+let sim_subst : Sim -> SubstMap
+    = @ ? Sim:Sim (m * _ * _ * _ * _ * _) -> m ;
+;
+let sim_facts : Sim -> FactMap
+    = @ ? Sim:Sim (_ * m * _ * _ * _ * _) -> m ;
+;
+let sim_out : Sim -> Binds
+    = @ ? Sim:Sim (_ * _ * m * _ * _ * _) -> m ;
+;
+let sim_cse : Sim -> CseMap
+    = @ ? Sim:Sim (_ * _ * _ * m * _ * _) -> m ;
+;
+let sim_changed : Sim -> Bool
+    = @ ? Sim:Sim (_ * _ * _ * _ * m * _) -> m ;
+;
+let with_sim_subst : SubstMap -> Sim -> Sim
+    = @ ? m, Sim:Sim (_ * b * c * d * e * f) -> Sim:Sim (m * b * c * d * e * f) ;
+;
+let with_sim_facts : FactMap -> Sim -> Sim
+    = @ ? m, Sim:Sim (a * _ * c * d * e * f) -> Sim:Sim (a * m * c * d * e * f) ;
+;
+let with_sim_out : Binds -> Sim -> Sim
+    = @ ? m, Sim:Sim (a * b * _ * d * e * f) -> Sim:Sim (a * b * m * d * e * f) ;
+;
+let with_sim_cse : CseMap -> Sim -> Sim
+    = @ ? m, Sim:Sim (a * b * c * _ * e * f) -> Sim:Sim (a * b * c * m * e * f) ;
+;
+let with_sim_changed : Bool -> Sim -> Sim
+    = @ ? m, Sim:Sim (a * b * c * d * _ * f) -> Sim:Sim (a * b * c * d * m * f) ;
+;
+
+let ap : [a : Type] -> [b : Type] -> (a -> b) -> a -> b
+    = @ f, x -> f x ;
+;
+
+let fst3 : [a : Type] -> [b : Type] -> [c : Type] -> (a * b * c) -> a
+    = @ ? (a * _ * _) -> a ;
+;
+let snd3 : [a : Type] -> [b : Type] -> [c : Type] -> (a * b * c) -> b
+    = @ ? (_ * b * _) -> b ;
+;
+let thd3 : [a : Type] -> [b : Type] -> [c : Type] -> (a * b * c) -> c
+    = @ ? (_ * _ * c) -> c ;
+;
+
+# ---- basic helpers ----
+
+let fresh : Int -> String -> (Int * String)
+    = @ n, base ->
+        let stem = or_else base (head (Str:split '~' base)) in
+        let n2 = add n 1 in
+        (n2 * concat stem (concat "~" (show n2))) ;
+;
+
+let lit_eq : Ast:Literal -> Ast:Literal -> Bool
+    = @ ? Ast:Literal:LInt a, Ast:Literal:LInt b -> eq a b
+        ? Ast:Literal:LFloat a, Ast:Literal:LFloat b -> eq a b
+        ? Ast:Literal:LChar a, Ast:Literal:LChar b -> eq a b
+        ? _, _ -> Bool:False ;
+;
+
+let ty_same : Types:Ty -> Types:Ty -> Bool
+    = @ ? Types:Ty:TyUnit, Types:Ty:TyUnit -> Bool:True
+        ? Types:Ty:TyInt, Types:Ty:TyInt -> Bool:True
+        ? Types:Ty:TyFloat, Types:Ty:TyFloat -> Bool:True
+        ? Types:Ty:TyChar, Types:Ty:TyChar -> Bool:True
+        ? Types:Ty:TyVar a, Types:Ty:TyVar b -> eq a b
+        ? Types:Ty:TyNamed a, Types:Ty:TyNamed b -> eq a b
+        ? Types:Ty:TyLit a, Types:Ty:TyLit b -> eq a b
+        ? Types:Ty:TyApp (a1 * b1), Types:Ty:TyApp (a2 * b2) ->
+            and (ty_same a1 a2) (ty_same b1 b2)
+        ? Types:Ty:TyFn (a1 * b1), Types:Ty:TyFn (a2 * b2) ->
+            and (ty_same a1 a2) (ty_same b1 b2)
+        ? Types:Ty:TyProduct (a1 * b1), Types:Ty:TyProduct (a2 * b2) ->
+            and (ty_same a1 a2) (ty_same b1 b2)
+        ? Types:Ty:TySum (a1 * b1), Types:Ty:TySum (a2 * b2) ->
+            and (ty_same a1 a2) (ty_same b1 b2)
+        ? _, _ -> Bool:False ;
+;
+
+let atom_eq : Ir:Atom -> Ir:Atom -> Bool
+    = @ ? Ir:Atom:AVar a, Ir:Atom:AVar b -> eq a b
+        ? Ir:Atom:ALit a, Ir:Atom:ALit b -> lit_eq a b
+        ? Ir:Atom:AUnit, Ir:Atom:AUnit -> Bool:True
+        ? Ir:Atom:AGlobal (n1 * t1), Ir:Atom:AGlobal (n2 * t2) ->
+            and (eq n1 n2) (ty_same t1 t2)
+        ? _, _ -> Bool:False ;
+;
+
+let maybe_atom_eq : Maybe Ir:Atom -> Maybe Ir:Atom -> Bool
+    = @ ? Maybe:Nil, Maybe:Nil -> Bool:True
+        ? Maybe:Val a, Maybe:Val b -> atom_eq a b
+        ? _, _ -> Bool:False ;
+;
+
+let side_eq : Ir:Side -> Ir:Side -> Bool
+    = @ ? Ir:Side:Fst, Ir:Side:Fst -> Bool:True
+        ? Ir:Side:Rst, Ir:Side:Rst -> Bool:True
+        ? _, _ -> Bool:False ;
+;
+
+# Structural equality for the value forms the CSE table compares.
+let val_eq : Ir:Itm -> Ir:Itm -> Bool
+    = @ ? Ir:Itm:VAtom a, Ir:Itm:VAtom b -> atom_eq a b
+        ? Ir:Itm:VApp (f1 * a1), Ir:Itm:VApp (f2 * a2) ->
+            and (atom_eq f1 f2) (atom_eq a1 a2)
+        ? Ir:Itm:VPair (a1 * b1), Ir:Itm:VPair (a2 * b2) ->
+            and (atom_eq a1 a2) (atom_eq b1 b2)
+        ? Ir:Itm:VCtor (t1 * p1), Ir:Itm:VCtor (t2 * p2) ->
+            and (eq t1 t2) (maybe_atom_eq p1 p2)
+        ? Ir:Itm:VProj (a1 * s1), Ir:Itm:VProj (a2 * s2) ->
+            and (atom_eq a1 a2) (side_eq s1 s2)
+        ? Ir:Itm:VUnwrap a, Ir:Itm:VUnwrap b -> atom_eq a b
+        ? Ir:Itm:VStr a, Ir:Itm:VStr b -> eq a b
+        ? Ir:Itm:VFail a, Ir:Itm:VFail b -> eq a b
+        ? _, _ -> Bool:False ;
+;
+
+let resolve : SubstMap -> Ir:Atom -> Ir:Atom
+    = @ ? m, Ir:Atom:AVar n ->
+            ap (@ ? Maybe:Nil -> Ir:Atom:AVar n
+                ? Maybe:Val a -> a ;) (HashMap:get n m)
+        ? _, a -> a ;
+;
+
+let atom_vars : Ir:Atom -> HashSet String -> HashSet String
+    = @ ? Ir:Atom:AVar n, s -> HashSet:insert n s
+        ? _, s -> s ;
+;
+
+let maybe_atom_vars : Maybe Ir:Atom -> HashSet String -> HashSet String
+    = @ ? Maybe:Nil, s -> s
+        ? Maybe:Val a, s -> atom_vars a s ;
+;
+
+# Free variables of any IR tree (value, expression or arm).
+export expr_vars
+let expr_vars : Ir:Itm -> HashSet String
+    = @ ? Ir:Itm:VLam (p * _ * body) -> HashSet:remove p (expr_vars body)
+        ? Ir:Itm:VAtom a -> atom_vars a HashSet:empty
+        ? Ir:Itm:VApp (a * b) ->
+            atom_vars b (atom_vars a HashSet:empty)
+        ? Ir:Itm:VPair (a * b) ->
+            atom_vars b (atom_vars a HashSet:empty)
+        ? Ir:Itm:VCtor (_ * p) ->
+            maybe_atom_vars p HashSet:empty
+        ? Ir:Itm:VProj (a * _) -> atom_vars a HashSet:empty
+        ? Ir:Itm:VUnwrap a -> atom_vars a HashSet:empty
+        ? Ir:Itm:VStr _ -> HashSet:empty
+        ? Ir:Itm:VFail _ -> HashSet:empty
+        ? Ir:Itm:EHalt a -> atom_vars a HashSet:empty
+        ? Ir:Itm:ECase (s * arms) ->
+            foldl (@ acc, arm ->
+                ap (@ ? Ir:Itm:Arm (_ * body) -> HashSet:union acc (expr_vars body) ? _ -> acc ;) arm
+            ;) (atom_vars s HashSet:empty) arms
+        ? Ir:Itm:ELet (x * _ * v * rest) ->
+            HashSet:union (HashSet:remove x (expr_vars rest)) (expr_vars v)
+        ? Ir:Itm:Arm (_ * body) -> expr_vars body ;
+;
+
+export value_vars
+let value_vars : Ir:Itm -> HashSet String = @ v -> expr_vars v ;
+;
+
+let atom_globals : Ir:Atom -> HashSet String -> HashSet String
+    = @ ? Ir:Atom:AGlobal (n * _), s -> HashSet:insert n s
+        ? _, s -> s ;
+;
+
+let maybe_atom_globals : Maybe Ir:Atom -> HashSet String -> HashSet String
+    = @ ? Maybe:Nil, s -> s
+        ? Maybe:Val a, s -> atom_globals a s ;
+;
+
+export referenced_globals
+let referenced_globals : Ir:Itm -> HashSet String
+    = @ ? Ir:Itm:VLam (_ * _ * body) -> referenced_globals body
+        ? Ir:Itm:VAtom a -> atom_globals a HashSet:empty
+        ? Ir:Itm:VApp (a * b) -> atom_globals b (atom_globals a HashSet:empty)
+        ? Ir:Itm:VPair (a * b) -> atom_globals b (atom_globals a HashSet:empty)
+        ? Ir:Itm:VCtor (_ * p) -> maybe_atom_globals p HashSet:empty
+        ? Ir:Itm:VProj (a * _) -> atom_globals a HashSet:empty
+        ? Ir:Itm:VUnwrap a -> atom_globals a HashSet:empty
+        ? Ir:Itm:VStr _ -> HashSet:empty
+        ? Ir:Itm:VFail _ -> HashSet:empty
+        ? Ir:Itm:EHalt a -> atom_globals a HashSet:empty
+        ? Ir:Itm:ECase (s * arms) ->
+            foldl (@ acc, arm ->
+                ap (@ ? Ir:Itm:Arm (_ * body) -> HashSet:union acc (referenced_globals body) ? _ -> acc ;) arm
+            ;) (atom_globals s HashSet:empty) arms
+        ? Ir:Itm:ELet (_ * _ * v * rest) ->
+            HashSet:union (referenced_globals v) (referenced_globals rest)
+        ? Ir:Itm:Arm (_ * body) -> referenced_globals body ;
+;
+
+export expr_size
+let expr_size : Ir:Itm -> Int
+    = @ ? Ir:Itm:VLam (_ * _ * body) -> expr_size body
+        ? Ir:Itm:ELet (_ * _ * v * rest) -> add 1 (add (expr_size v) (expr_size rest))
+        ? Ir:Itm:ECase (_ * arms) ->
+            add 1 (foldl (@ n, arm ->
+                ap (@ ? Ir:Itm:Arm (_ * body) -> add n (expr_size body) ? _ -> n ;) arm
+            ;) 0 arms)
+        ? Ir:Itm:EHalt _ -> 0
+        ? _ -> 0 ;
+;
+
+let flatten_go : Ir:Itm -> Binds -> (Binds * Ir:Itm)
+    = @ ? Ir:Itm:ELet (x * t * v * rest), acc ->
+            flatten_go rest (List:Cons ((x * t * v) * acc))
+        ? tail, acc -> (reverse acc * tail) ;
+;
+
+export flatten
+let flatten : Ir:Itm -> (Binds * Ir:Itm)
+    = @ e -> flatten_go e [] ;
+;
+
+export rebuild
+let rebuild : Binds -> Ir:Itm -> Ir:Itm
+    = @ ? [], tail -> tail
+        ? List:Cons ((x * t * v) * rest), tail ->
+            Ir:Itm:ELet (x * t * v * rebuild rest tail) ;
+;
+
+# Type of every parameter and let/lambda binder in `f`.
+let collect_tys_expr : Ir:Itm -> HashMap String Types:Ty -> HashMap String Types:Ty
+    = @ ? Ir:Itm:EHalt _, m -> m
+        ? Ir:Itm:ECase (_ * arms), m ->
+            foldl (@ acc, arm ->
+                ap (@ ? Ir:Itm:Arm (_ * body) -> collect_tys_expr body acc ? _ -> acc ;) arm
+            ;) m arms
+        ? Ir:Itm:ELet (x * t * v * rest), m ->
+            let m1 = HashMap:insert x t m in
+            let m2 = ap (@ ? Ir:Itm:VLam (p * pt * body) ->
+                              collect_tys_expr body (HashMap:insert p pt m1)
+                          ? _ -> m1 ;) v in
+            collect_tys_expr rest m2
+        ? _, m -> m ;
+;
+
+export collect_fn_tys
+let collect_fn_tys : Ir:Function -> HashMap String Types:Ty
+    = @ f ->
+        collect_tys_expr (Ir:function_body f)
+            (foldl (@ acc, p -> HashMap:insert (fst p) (rst p) acc ;)
+                HashMap:empty (Ir:function_params f)) ;
+;
+
+let maybe_bind : [a : Type] -> [b : Type] -> Maybe a -> (a -> Maybe b) -> Maybe b
+    = @ ? Maybe:Nil, _ -> Maybe:Nil
+        ? Maybe:Val x, f -> f x ;
+;
+
+let maybe_map : [a : Type] -> [b : Type] -> (a -> b) -> Maybe a -> Maybe b
+    = @ ? f, Maybe:Nil -> Maybe:Nil
+        ? f, Maybe:Val x -> Maybe:Val (f x) ;
+;
+
+let maybe_or : [a : Type] -> a -> Maybe a -> a
+    = @ ? d, Maybe:Nil -> d
+        ? _, Maybe:Val x -> x ;
+;
+
+let maybe_elim : [a : Type] -> [b : Type] -> b -> (a -> b) -> Maybe a -> b
+    = @ ? d, _, Maybe:Nil -> d
+        ? _, f, Maybe:Val x -> f x ;
+;
+
+let is_just : [a : Type] -> Maybe a -> Bool
+    = @ ? Maybe:Nil -> Bool:False
+        ? Maybe:Val _ -> Bool:True ;
+;
+
+let lit_int : Ir:Atom -> Maybe Int
+    = @ ? Ir:Atom:ALit (Ast:Literal:LInt n) -> Maybe:Val n
+        ? _ -> Maybe:Nil ;
+;
+
+let lit_char : Ir:Atom -> Maybe Char
+    = @ ? Ir:Atom:ALit (Ast:Literal:LChar c) -> Maybe:Val c
+        ? _ -> Maybe:Nil ;
+;
+
+let fact_of_atom : Ir:Atom -> FactMap -> Maybe Fact
+    = @ ? Ir:Atom:ALit l, _ -> Maybe:Val (Fact:FLit l)
+        ? Ir:Atom:AVar n, facts -> HashMap:get n facts
+        ? _, _ -> Maybe:Nil ;
+;
+
+let record_fact : String -> Ir:Itm -> FactMap -> FactMap
+    = @ ? x, Ir:Itm:VCtor (tag * p), facts -> HashMap:insert x (Fact:FCtor (tag * p)) facts
+        ? x, Ir:Itm:VPair (a * b), facts -> HashMap:insert x (Fact:FPair (a * b)) facts
+        ? x, Ir:Itm:VAtom (Ir:Atom:ALit l), facts -> HashMap:insert x (Fact:FLit l) facts
+        ? _, _, facts -> facts ;
+;
+
+let maybe_lit_hit : Maybe Ast:Literal -> Ast:Literal -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val k, l -> lit_eq k l ;
+;
+
+let maybe_tag_hit : Maybe String -> String -> Bool
+    = @ ? Maybe:Nil, _ -> Bool:False
+        ? Maybe:Val k, t -> eq k t ;
+;
+
+let pick_arm : Maybe Ast:Literal -> Maybe String -> List Ir:Itm -> Maybe Ir:Itm
+    = @ ? kl, kt, [] -> Maybe:Nil
+        ? kl, kt, List:Cons (arm * rest) ->
+            ap (@ ? Ir:Itm:Arm (Ir:CasePat:Wild * body) -> Maybe:Val body
+                 ? Ir:Itm:Arm (Ir:CasePat:PLit l * body) ->
+                     cond (maybe_lit_hit kl l) (Maybe:Val body) (pick_arm kl kt rest)
+                 ? Ir:Itm:Arm (Ir:CasePat:PCtor t * body) ->
+                     cond (maybe_tag_hit kt t) (Maybe:Val body) (pick_arm kl kt rest)
+                 ? _ -> pick_arm kl kt rest ;) arm ;
+;
+
+let go_arm_idx : Maybe Ast:Literal -> Maybe String -> List Ir:Itm -> Int -> Maybe Int
+    = @ ? kl, kt, [], _ -> Maybe:Nil
+        ? kl, kt, List:Cons (arm * rest), i ->
+            ap (@ ? Ir:Itm:Arm (Ir:CasePat:Wild * _) -> Maybe:Val i
+                 ? Ir:Itm:Arm (Ir:CasePat:PLit l * _) ->
+                     cond (maybe_lit_hit kl l) (Maybe:Val i) (go_arm_idx kl kt rest (add i 1))
+                 ? Ir:Itm:Arm (Ir:CasePat:PCtor t * _) ->
+                     cond (maybe_tag_hit kt t) (Maybe:Val i) (go_arm_idx kl kt rest (add i 1))
+                 ? _ -> go_arm_idx kl kt rest (add i 1) ;) arm ;
+;
+
+let pick_arm_idx : Maybe Ast:Literal -> Maybe String -> List Ir:Itm -> Maybe Int
+    = @ kl, kt, arms -> go_arm_idx kl kt arms 0 ;
+;
+
+# ---- constant folding ----
+
+let fold_bool : Lang:Lang -> Bool -> Folded
+    = @ lang, b -> Folded:FoldCtor (Lang:bool_ctor b lang) ;
+;
+
+let fold_bin_int : (Int -> Int -> Int) -> List Ir:Atom -> Maybe Folded
+    = @ ? f, List:Cons (a * List:Cons (c * _)) ->
+            maybe_bind (lit_int a) (@ x ->
+                maybe_bind (lit_int c) (@ y ->
+                    Maybe:Val (Folded:FoldLit (Ast:Literal:LInt (f x y))) ;) ;)
+        ? _, _ -> Maybe:Nil ;
+;
+
+let fold_cmp_int : (Int -> Int -> Bool) -> Lang:Lang -> List Ir:Atom -> Maybe Folded
+    = @ ? f, lang, List:Cons (a * List:Cons (c * _)) ->
+            maybe_bind (lit_int a) (@ x ->
+                maybe_bind (lit_int c) (@ y ->
+                    Maybe:Val (fold_bool lang (f x y)) ;) ;)
+        ? _, _, _ -> Maybe:Nil ;
+;
+
+let fold_cmp_char : (Char -> Char -> Bool) -> Lang:Lang -> List Ir:Atom -> Maybe Folded
+    = @ ? f, lang, List:Cons (a * List:Cons (c * _)) ->
+            maybe_bind (lit_char a) (@ x ->
+                maybe_bind (lit_char c) (@ y ->
+                    Maybe:Val (fold_bool lang (f x y)) ;) ;)
+        ? _, _, _ -> Maybe:Nil ;
+;
+
+let int_cmp : String -> Int -> Int -> Bool
+    = @ key, a, b ->
+        cond (eq key "ieq") (eq a b)
+        (cond (eq key "ineq") (neq a b)
+        (cond (eq key "igr") (gr a b)
+        (cond (eq key "igre") (gre a b)
+        (cond (eq key "ils") (ls a b) (lse a b))))) ;
+;
+
+let char_cmp : String -> Char -> Char -> Bool
+    = @ key, a, b ->
+        cond (eq key "ieq") (eq a b)
+        (cond (eq key "ineq") (neq a b)
+        (cond (eq key "igr") (gr a b)
+        (cond (eq key "igre") (gre a b)
+        (cond (eq key "ils") (ls a b) (lse a b))))) ;
+;
+
+let fold_compare : String -> List Ir:Atom -> Lang:Lang -> Maybe Folded
+    = @ key, args, lang ->
+        cond (is_just (lit_int (head_or args (Ir:Atom:AUnit))))
+            (fold_cmp_int (int_cmp key) lang args)
+            (fold_cmp_char (char_cmp key) lang args) ;
+;
+
+let float_pow10 : Int -> Float
+    = @ n -> cond (lse n 0) 1.0 (mul 10.0 (float_pow10 (sub n 1))) ;
+;
+
+let pf_loop : Float -> List Char -> Bool -> Int -> Float
+    = @ ? acc, [], dot, frac -> div acc (float_pow10 frac)
+        ? acc, List:Cons (c * rest), dot, frac ->
+            cond (eq c '.')
+                (pf_loop acc rest Bool:True frac)
+                (let d = sub (ord c) 48 in
+                 cond (and (gre d 0) (lse d 9))
+                    (pf_loop (add (mul acc 10.0) (int_to_float d)) rest dot frac)
+                    (pf_loop acc rest dot frac)) ;
+;
+
+let chars_to_str : List Char -> String
+    = @ cs -> foldl (@ acc, c -> concat acc (Str:from_char c) ;) "" cs ;
+;
+
+let split_exp_go : List Char -> List Char -> (String * Maybe String)
+    = @ ? [], acc -> (chars_to_str (reverse acc) * Maybe:Nil)
+        ? List:Cons (c * rest), acc ->
+            cond (or (eq c 'e') (eq c 'E'))
+                (chars_to_str (reverse acc) * Maybe:Val (chars_to_str rest))
+                (split_exp_go rest (List:Cons (c * acc))) ;
+;
+
+let parse_exp_digits : String -> Maybe Int
+    = @ s ->
+        let p = Str:strip_prefix "-" s in
+        let neg = is_just p in
+        let body = maybe_or s p in
+        let p2 = Str:strip_prefix "+" body in
+        let body2 = maybe_or body p2 in
+        let go = @ chars -> foldl (@ acc, c ->
+            let d = sub (ord c) 48 in
+            cond (and (gre d 0) (lse d 9)) (add (mul acc 10) d) acc ;) 0 chars ; in
+        let v = go body2 in
+        Maybe:Val (cond neg (sub 0 v) v) ;
+;
+
+let parse_float_lit : String -> Maybe Float
+    = @ s ->
+        let p = Str:strip_prefix "-" s in
+        let neg = is_just p in
+        let body = maybe_or s p in
+        let p2 = Str:strip_prefix "+" body in
+        let body2 = maybe_or body p2 in
+        let (mant * ex) = split_exp_go body2 [] in
+        let v0 = pf_loop 0.0 mant Bool:False 0 in
+        maybe_bind ex (@ e ->
+            maybe_bind (parse_exp_digits e) (@ n ->
+                let scale = float_pow10 (cond (ls n 0) (sub 0 n) n) in
+                let v = cond (ls n 0) (div v0 scale) (mul v0 scale) in
+                Maybe:Val (cond neg (sub 0.0 v) v) ;) ;) ;
+;
+
+let lit_float : Ir:Atom -> Maybe Float
+    = @ ? Ir:Atom:ALit (Ast:Literal:LFloat s) -> parse_float_lit s
+        ? _ -> Maybe:Nil ;
+;
+
+let fold_bin_float : (Float -> Float -> Float) -> List Ir:Atom -> Maybe Folded
+    = @ ? f, List:Cons (a * List:Cons (b * _)) ->
+            maybe_bind (lit_float a) (@ x ->
+                maybe_bind (lit_float b) (@ y ->
+                    Maybe:Val (Folded:FoldLit (Ast:Literal:LFloat (float_repr (f x y)))) ;) ;)
+        ? _, _ -> Maybe:Nil ;
+;
+
+let fold_cmp_float : (Float -> Float -> Bool) -> Lang:Lang -> List Ir:Atom -> Maybe Folded
+    = @ ? f, lang, List:Cons (a * List:Cons (b * _)) ->
+            maybe_bind (lit_float a) (@ x ->
+                maybe_bind (lit_float b) (@ y ->
+                    Maybe:Val (fold_bool lang (f x y)) ;) ;)
+        ? _, _, _ -> Maybe:Nil ;
+;
+
+let fold_compare_float : String -> List Ir:Atom -> Lang:Lang -> Maybe Folded
+    = @ key, args, lang ->
+        cond (eq key "feq") (fold_cmp_float (@ a, b -> eq a b ;) lang args)
+        (cond (eq key "fneq") (fold_cmp_float (@ a, b -> neq a b ;) lang args)
+        (cond (eq key "fgr") (fold_cmp_float (@ a, b -> gr a b ;) lang args)
+        (cond (eq key "fgre") (fold_cmp_float (@ a, b -> gre a b ;) lang args)
+        (cond (eq key "fls") (fold_cmp_float (@ a, b -> ls a b ;) lang args)
+        (cond (eq key "flse") (fold_cmp_float (@ a, b -> lse a b ;) lang args)
+            Maybe:Nil))))) ;
+;
+
+let fold_intrinsic : String -> List Ir:Atom -> Lang:Lang -> Maybe Folded
+    = @ key, args, lang ->
+        cond (eq key "iadd") (fold_bin_int (@ a, b -> Arith:iadd a b ;) args)
+        (cond (eq key "isub") (fold_bin_int (@ a, b -> Arith:isub a b ;) args)
+        (cond (eq key "imul") (fold_bin_int (@ a, b -> Arith:imul a b ;) args)
+        (cond (eq key "nsub")
+            (fold_bin_int (@ a, b -> cond (ls a b) 0 (Arith:isub a b) ;) args)
+        (cond (eq key "idiv")
+            (maybe_bind (lit_int (head_or args (Ir:Atom:AUnit))) (@ x ->
+             maybe_bind (lit_int (second_or args (Ir:Atom:AUnit))) (@ y ->
+                maybe_map (@ n -> Folded:FoldLit (Ast:Literal:LInt n) ;) (Arith:idiv x y) ;) ;))
+        (cond (eq key "imod")
+            (maybe_bind (lit_int (head_or args (Ir:Atom:AUnit))) (@ x ->
+             maybe_bind (lit_int (second_or args (Ir:Atom:AUnit))) (@ y ->
+                maybe_map (@ n -> Folded:FoldLit (Ast:Literal:LInt n) ;) (Arith:imod x y) ;) ;))
+        (cond (eq key "show_int")
+            (maybe_bind (lit_int (head_or args (Ir:Atom:AUnit)))
+                (@ n -> Maybe:Val (Folded:FoldStr (show n)) ;))
+        (cond (or (eq key "ieq") (or (eq key "ineq") (or (eq key "igr")
+               (or (eq key "igre") (or (eq key "ils") (eq key "ilse"))))))
+            (fold_compare key args lang)
+            (cond (eq key "fadd") (fold_bin_float (@ a, b -> add a b ;) args)
+            (cond (eq key "fsub") (fold_bin_float (@ a, b -> sub a b ;) args)
+            (cond (eq key "fmul") (fold_bin_float (@ a, b -> mul a b ;) args)
+            (cond (eq key "fdiv") (fold_bin_float (@ a, b -> div a b ;) args)
+            (cond (eq key "show_float")
+                (maybe_bind (lit_float (head_or args (Ir:Atom:AUnit)))
+                    (@ x -> Maybe:Val (Folded:FoldStr (show x)) ;))
+            (cond (or (eq key "feq") (or (eq key "fneq") (or (eq key "fgr")
+                   (or (eq key "fgre") (or (eq key "fls") (eq key "flse"))))))
+                (fold_compare_float key args lang)
+                Maybe:Nil))))))))))))) ;
+;
+
+let head_or : [a : Type] -> List a -> a -> a
+    = @ ? [], d -> d
+        ? List:Cons (x * _), _ -> x ;
+;
+let second_or : [a : Type] -> List a -> a -> a
+    = @ ? List:Cons (_ * List:Cons (x * _)), _ -> x
+        ? _, d -> d ;
+;
+
+# ---- CSE keys ----
+
+let cse_atom : Ir:Atom -> String
+    = @ ? Ir:Atom:AVar n -> concat "v" n
+        ? Ir:Atom:AGlobal (n * _) -> concat "g" n
+        ? Ir:Atom:ALit l -> concat "#" (Ir:display_literal l)
+        ? Ir:Atom:AUnit -> "()" ;
+;
+
+let cse_bucket : Ir:Itm -> Maybe String
+    = @ ? Ir:Itm:VAtom a -> Maybe:Val (concat "a" (cse_atom a))
+        ? Ir:Itm:VApp (f * x) -> Maybe:Val (concat "p" (concat (cse_atom f) (concat "|" (cse_atom x))))
+        ? Ir:Itm:VPair (x * y) -> Maybe:Val (concat "P" (concat (cse_atom x) (concat "|" (cse_atom y))))
+        ? Ir:Itm:VCtor (t * p) ->
+            ap (@ ? Maybe:Nil -> Maybe:Val (concat "C" (concat t "|"))
+                ? Maybe:Val a -> Maybe:Val (concat "C" (concat t (concat "|" (cse_atom a)))) ;) p
+        ? Ir:Itm:VProj (x * s) ->
+            let side = ap (@ ? Ir:Side:Fst -> "f" ? Ir:Side:Rst -> "s" ;) s in
+            Maybe:Val (concat side (cse_atom x))
+        ? Ir:Itm:VUnwrap x -> Maybe:Val (concat "u" (cse_atom x))
+        ? Ir:Itm:VStr s -> Maybe:Val (concat "S" s)
+        ? _ -> Maybe:Nil ;
+;
+
+let cse_find : String -> Types:Ty -> Ir:Itm -> List (String * Types:Ty * Ir:Itm) -> Maybe String
+    = @ ? key, ty, v, [] -> Maybe:Nil
+        ? key, ty, v, List:Cons ((y * t2 * v2) * rest) ->
+            cond (and (ty_same t2 ty) (val_eq v2 v))
+                (Maybe:Val y)
+                (cse_find key ty v rest) ;
+;
+
+# ---- one binding step ----
+
+let fun_arity : String -> OptCtx -> Maybe Int
+    = @ name, ctx ->
+        ap (@ ? Maybe:Val f -> Maybe:Val (len (Ir:function_params f))
+            ? Maybe:Nil ->
+                ap (@ ? Maybe:Val (a * _) -> Maybe:Val a
+                    ? Maybe:Nil -> Maybe:Nil ;) (HashMap:get name (ctx_externs ctx)) ;) (HashMap:get name (ctx_funcs ctx)) ;
+;
+
+let pap_of_atom : Ir:Atom -> FactMap -> Maybe (String * List Ir:Atom)
+    = @ ? Ir:Atom:AGlobal (n * _), _ -> Maybe:Val (n * [])
+        ? Ir:Atom:AVar v, facts ->
+            ap (@ ? Maybe:Val (Fact:FPap (n * args)) -> Maybe:Val (n * args)
+                ? _ -> Maybe:Nil ;) (HashMap:get v facts)
+        ? _, _ -> Maybe:Nil ;
+;
+
+let cse_push : String -> String -> Types:Ty -> Ir:Itm -> CseMap -> CseMap
+    = @ key, x, ty, v, cse ->
+        let old = maybe_or [] (HashMap:get key cse) in
+        HashMap:insert key (List:Cons ((x * ty * v) * old)) cse ;
+;
+
+let facts_add_opt : String -> Maybe Fact -> FactMap -> FactMap
+    = @ x, m, facts -> maybe_elim facts (@ f -> HashMap:insert x f facts ;) m ;
+;
+
+let step_push : String -> Types:Ty -> Ir:Itm -> Sim -> Sim
+    = @ x, ty, v, sim ->
+        let sim1 = with_sim_facts (record_fact x v (sim_facts sim)) sim in
+        let sim2 = with_sim_out (append (sim_out sim1) [(x * ty * v)]) sim1 in
+        maybe_elim sim2 (@ key ->
+            let entries = maybe_or [] (HashMap:get key (sim_cse sim2)) in
+            maybe_elim (with_sim_cse (cse_push key x ty v (sim_cse sim2)) sim2) (@ y ->
+                let facts = facts_add_opt x (HashMap:get y (sim_facts sim2)) (sim_facts sim2) in
+                with_sim_changed Bool:True
+                  (with_sim_subst (HashMap:insert x (Ir:Atom:AVar y) (sim_subst sim2))
+                    (with_sim_facts facts sim2)) ;)
+              (cse_find key ty v entries) ;)
+          (cse_bucket v) ;
+;
+
+let sim_ctx : Sim -> OptCtx
+    = @ ? Sim:Sim (_ * _ * _ * _ * _ * c) -> c ;
+;
+
+let apply_fold : String -> String -> Types:Ty -> Sim -> Folded -> Sim
+    = @ x, name, ty, sim, fd ->
+        ap (@ ? Folded:FoldLit l ->
+              with_sim_changed Bool:True
+                (with_sim_facts (HashMap:insert x (Fact:FLit l) (sim_facts sim))
+                  (with_sim_subst (HashMap:insert x (Ir:Atom:ALit l) (sim_subst sim)) sim))
+            ? Folded:FoldCtor tag ->
+                with_sim_changed Bool:True
+                  (with_sim_out (append (sim_out sim) [(x * ty * Ir:Itm:VCtor (tag * Maybe:Nil))])
+                    (with_sim_facts (HashMap:insert x (Fact:FCtor (tag * Maybe:Nil)) (sim_facts sim)) sim))
+            ? Folded:FoldStr str ->
+                with_sim_changed Bool:True
+                  (with_sim_out (append (sim_out sim) [(x * ty * Ir:Itm:VStr str)]) sim) ;) fd ;
+;
+
+let fold_saturated : String -> String -> Types:Ty -> List Ir:Atom -> Sim -> Maybe Sim
+    = @ x, name, ty, args, sim ->
+        let op = maybe_elim Maybe:Nil (@ p -> rst p ;)
+            (HashMap:get name (ctx_externs (sim_ctx sim))) in
+        let fold_i = @ i ->
+            let key = Lang:intrinsic_key i in
+            let folded = fold_intrinsic key args (ctx_lang (sim_ctx sim)) in
+            maybe_elim Maybe:Nil (@ fd -> Maybe:Val (apply_fold x name ty sim fd) ;) folded ; in
+        maybe_elim Maybe:Nil fold_i op ;
+;
+
+let step_app : String -> Types:Ty -> Ir:Atom -> Ir:Atom -> Sim -> (Sim * Bool)
+    = @ x, ty, f, a, sim ->
+        maybe_elim (sim * Bool:False) (@ pap ->
+            let name = fst pap in
+            let args0 = rst pap in
+            maybe_elim (sim * Bool:False) (@ arity ->
+                let args = append args0 [a] in
+                let n = len args in
+                cond (ls n arity)
+                    (let facts = HashMap:insert x (Fact:FPap (name * args)) (sim_facts sim) in
+                     (with_sim_facts facts sim * Bool:False))
+                    (cond (gr n arity)
+                        (sim * Bool:False)
+                        (maybe_elim (sim * Bool:False)
+                            (@ sim2 -> (sim2 * Bool:True) ;)
+                            (fold_saturated x name ty args sim))) ;)
+                (fun_arity name (sim_ctx sim)) ;)
+            (pap_of_atom f (sim_facts sim)) ;
+;
+
+let pick_pair : Ir:Side -> (Ir:Atom * Ir:Atom) -> Ir:Atom
+    = @ ? Ir:Side:Fst, pr -> fst pr
+        ? Ir:Side:Rst, pr -> rst pr ;
+;
+
+let add_fact_opt : String -> Maybe Fact -> FactMap -> FactMap
+    = @ ? x, Maybe:Nil, facts -> facts
+        ? x, Maybe:Val f, facts -> HashMap:insert x f facts ;
+;
+
+let step : String -> Types:Ty -> Ir:Itm -> Sim -> Sim
+    = @ x, ty, v, sim ->
+        ap (@ ? Ir:Itm:VAtom a ->
+              let a2 = resolve (sim_subst sim) a in
+              let facts = add_fact_opt x (fact_of_atom a2 (sim_facts sim)) (sim_facts sim) in
+              with_sim_changed Bool:True
+                (with_sim_subst (HashMap:insert x a2 (sim_subst sim))
+                  (with_sim_facts facts sim))
+           ? Ir:Itm:VProj (Ir:Atom:AVar n * side) ->
+              maybe_elim (step_push x ty v sim) (@ pr ->
+                  let picked_atom = pick_pair side pr in
+                  let facts = add_fact_opt x (fact_of_atom picked_atom (sim_facts sim)) (sim_facts sim) in
+                  with_sim_changed Bool:True
+                    (with_sim_subst (HashMap:insert x picked_atom (sim_subst sim))
+                      (with_sim_facts facts sim)) ;)
+                (ap (@ ? Maybe:Val (Fact:FPair (l * r)) -> Maybe:Val (l * r)
+                     ? _ -> Maybe:Nil ;) (HashMap:get n (sim_facts sim)))
+           ? Ir:Itm:VUnwrap (Ir:Atom:AVar n) ->
+              maybe_elim (step_push x ty v sim) (@ p ->
+                  let facts = add_fact_opt x (fact_of_atom p (sim_facts sim)) (sim_facts sim) in
+                  with_sim_changed Bool:True
+                    (with_sim_subst (HashMap:insert x p (sim_subst sim))
+                      (with_sim_facts facts sim)) ;)
+                (ap (@ ? Maybe:Val (Fact:FCtor (_ * Maybe:Val p)) -> Maybe:Val p
+                     ? _ -> Maybe:Nil ;) (HashMap:get n (sim_facts sim)))
+           ? Ir:Itm:VApp (f * a) ->
+              let (sim1 * handled) = step_app x ty f a sim in
+              cond handled sim1 (step_push x ty v sim1)
+           ? _ -> step_push x ty v sim ;) v ;
+;
+
+# ---- simplification ----
+
+let subst_value : Ir:Itm -> SubstMap -> Ir:Itm
+    = @ ? Ir:Itm:VAtom a, m -> Ir:Itm:VAtom (resolve m a)
+        ? Ir:Itm:VApp (f * a), m -> Ir:Itm:VApp (resolve m f * resolve m a)
+        ? Ir:Itm:VPair (a * b), m -> Ir:Itm:VPair (resolve m a * resolve m b)
+        ? Ir:Itm:VCtor (t * p), m -> Ir:Itm:VCtor (t * maybe_map (@ a -> resolve m a ;) p)
+        ? Ir:Itm:VProj (a * s), m -> Ir:Itm:VProj (resolve m a * s)
+        ? Ir:Itm:VUnwrap a, m -> Ir:Itm:VUnwrap (resolve m a)
+        ? other, _ -> other ;
+;
+
+let dce_loop : Binds -> HashSet String -> Binds -> Bool -> (Binds * Bool)
+    = @ ? [], _, acc, ch -> (acc * ch)
+        ? List:Cons ((x * t * v) * rest), live, acc, ch ->
+            cond (HashSet:member x live)
+                (dce_loop rest (HashSet:union live (expr_vars v))
+                    (List:Cons ((x * t * v) * acc)) ch)
+                (dce_loop rest live acc Bool:True) ;
+;
+
+let known_scrut : Ir:Atom -> FactMap -> (Maybe Ast:Literal * Maybe String)
+    = @ ? Ir:Atom:ALit l, _ -> (Maybe:Val l * Maybe:Nil)
+        ? Ir:Atom:AVar n, facts ->
+            ap (@ ? Maybe:Val (Fact:FLit l) -> (Maybe:Val l * Maybe:Nil)
+                ? Maybe:Val (Fact:FCtor (t * _)) -> (Maybe:Nil * Maybe:Val t)
+                ? Maybe:Val (Fact:FTag t) -> (Maybe:Nil * Maybe:Val t)
+                ? _ -> (Maybe:Nil * Maybe:Nil) ;) (HashMap:get n facts)
+        ? _, _ -> (Maybe:Nil * Maybe:Nil) ;
+;
+
+let refine_facts : Ir:Atom -> Ir:CasePat -> FactMap -> FactMap
+    = @ ? Ir:Atom:AVar n, pat, facts ->
+            ap (@ ? Ir:CasePat:PCtor t ->
+                    ap (@ ? Maybe:Val (Fact:FCtor (_ * _)) -> facts
+                        ? _ -> HashMap:insert n (Fact:FTag t) facts ;) (HashMap:get n facts)
+                ? Ir:CasePat:PLit l -> HashMap:insert n (Fact:FLit l) facts
+                ? _ -> facts ;) pat
+        ? _, _, facts -> facts ;
+;
+
+let map_arms : (Ir:Itm -> SubstMap -> FactMap -> (Ir:Itm * Bool)) -> Ir:Atom -> SubstMap -> FactMap -> List Ir:Itm -> (List Ir:Itm * Bool)
+    = @ ? rec, scrut, subst, facts, [] -> ([] * Bool:False)
+        ? rec, scrut, subst, facts, List:Cons (arm * rest) ->
+            let (arm2 * ch1) = ap (@ ? Ir:Itm:Arm (pat * body) ->
+                    let f2 = refine_facts scrut pat facts in
+                    let (b2 * ch2) = rec body subst f2 in
+                    (Ir:Itm:Arm (pat * b2) * ch2)
+                ? other -> (other * Bool:False) ;) arm in
+            let (rest2 * ch3) = map_arms rec scrut subst facts rest in
+            (List:Cons (arm2 * rest2) * or ch1 ch3) ;
+;
+
+let simplify : Ir:Itm -> SubstMap -> FactMap -> OptCtx -> (Ir:Itm * Bool)
+    = @ e, subst0, facts0, ctx ->
+        let (binds * tail) = flatten e in
+        let sim0 = Sim:Sim (subst0 * facts0 * [] * HashMap:empty * Bool:False * ctx) in
+        # process the let chain, simplifying nested lambda bodies
+        let sim1 = foldl (@ sim, bind ->
+            let x = fst3 bind in
+            let ty = snd3 bind in
+            let v0 = thd3 bind in
+            let v1 = subst_value v0 (sim_subst sim) in
+            let (v2 * nested_ch) = ap (@ ? Ir:Itm:VLam (p * pt * b) ->
+                    let (b2 * ch) = simplify b (sim_subst sim) (sim_facts sim) ctx in
+                    (Ir:Itm:VLam (p * pt * b2) * ch)
+                ? other -> (other * Bool:False) ;) v1 in
+            let sim2 = cond nested_ch (with_sim_changed Bool:True sim) sim in
+            step x ty v2 sim2
+        ;) sim0 binds in
+        let subst1 = sim_subst sim1 in
+        let facts1 = sim_facts sim1 in
+        let (tail2 * tail_ch) = ap (@ ? Ir:Itm:EHalt a -> (Ir:Itm:EHalt (resolve subst1 a) * Bool:False)
+            ? Ir:Itm:ECase (scrut * arms) ->
+                let s1 = resolve subst1 scrut in
+                let (kl * kt) = known_scrut s1 facts1 in
+                let rec = @ e0, s0, f0 -> simplify e0 s0 f0 ctx ; in
+                cond (or (is_just kl) (is_just kt))
+                    (ap (@ ? Maybe:Val chosen ->
+                          let (r * ch) = simplify chosen subst1 facts1 ctx in
+                          (r * Bool:True)
+                      ? Maybe:Nil ->
+                          let (arms2 * ch) = map_arms rec s1 subst1 facts1 arms in
+                          (Ir:Itm:ECase (s1 * arms2) * ch) ;) (pick_arm kl kt arms))
+                    (let (arms2 * ch) = map_arms rec s1 subst1 facts1 arms in
+                     (Ir:Itm:ECase (s1 * arms2) * ch))
+            ? other -> (other * Bool:False) ;) tail in
+        let try_live = expr_vars tail2 in
+        let (kept * dce_ch) = dce_loop (reverse (sim_out sim1)) try_live [] Bool:False in
+        let ch = or (or (sim_changed sim1) tail_ch) dce_ch in
+        (rebuild kept tail2 * ch) ;
+;
+
+# ---- driver ----
+
+let reaches : String -> List String -> HashSet String -> HashMap String (HashSet String) -> Bool
+    = @ ? name, [], _, _ -> Bool:False
+        ? name, List:Cons (n * rest), seen, calls ->
+            cond (eq n name)
+              Bool:True
+              (cond (HashSet:member n seen)
+                (reaches name rest seen calls)
+                (reaches name (append rest (HashSet:to_list (maybe_or HashSet:empty (HashMap:get n calls))))
+                  (HashSet:insert n seen) calls)) ;
+;
+
+let rec_set : Ir:IrProgram -> HashSet String
+    = @ prog ->
+        let funcs = foldl (@ m, f -> HashMap:insert (Ir:function_name f) f m ;) HashMap:empty (Ir:program_functions prog) in
+        let calls = HashMap:map_values (@ f -> referenced_globals (Ir:function_body f) ;) funcs in
+        foldl (@ s, f ->
+            let n = Ir:function_name f in
+            cond (reaches n (HashSet:to_list (maybe_or HashSet:empty (HashMap:get n calls))) HashSet:empty calls)
+                (HashSet:insert n s) s ;) HashSet:empty (Ir:program_functions prog) ;
+;
+
+let count_refs_term : Ir:Itm -> HashMap String Int -> HashMap String Int
+    = @ e, counts ->
+        let bump = @ a, c ->
+            ap (@ ? Ir:Atom:AGlobal (n * _) ->
+                    HashMap:insert n (add 1 (maybe_or 0 (HashMap:get n c))) c
+                ? _ -> c ;) a ; in
+        ap (@ ? Ir:Itm:EHalt a -> bump a counts
+            ? Ir:Itm:ECase (s * arms) ->
+                foldl (@ acc, arm ->
+                    ap (@ ? Ir:Itm:Arm (_ * body) -> count_refs_term body acc ? _ -> acc ;) arm
+                ;) (bump s counts) arms
+            ? Ir:Itm:ELet (_ * _ * v * rest) ->
+                let c1 = ap (@ ? Ir:Itm:VAtom a -> bump a counts
+                    ? Ir:Itm:VApp (a * b) -> bump b (bump a counts)
+                    ? Ir:Itm:VPair (a * b) -> bump b (bump a counts)
+                    ? Ir:Itm:VCtor (_ * p) ->
+                        ap (@ ? Maybe:Val a -> bump a counts ? Maybe:Nil -> counts ;) p
+                    ? Ir:Itm:VProj (a * _) -> bump a counts
+                    ? Ir:Itm:VUnwrap a -> bump a counts
+                    ? Ir:Itm:VLam (_ * _ * body) -> count_refs_term body counts
+                    ? _ -> counts ;) v in
+                count_refs_term rest c1
+            ? _ -> counts ;) e ;
+;
+
+let single_add : HashSet String -> String -> Int -> HashSet String -> HashSet String
+    = @ s, n, c, recursive ->
+        cond (and (eq c 1) (and (not (HashSet:member n recursive))
+                (not (Str:contains n "$lam"))))
+            (HashSet:insert n s) s ;
+;
+
+let single_site_set : Ir:IrProgram -> HashSet String -> HashSet String
+    = @ prog, recursive ->
+        let counts = foldl (@ c, f ->
+            count_refs_term (Ir:function_body f) c ;) HashMap:empty (Ir:program_functions prog) in
+        HashMap:fold (@ s, n, c -> single_add s n c recursive ;) HashSet:empty counts ;
+;
+
+let make_ctx : Ir:IrProgram -> Lang:Lang -> Bool -> OptCtx
+    = @ prog, lang, inline ->
+        let funcs = foldl (@ m, f -> HashMap:insert (Ir:function_name f) f m ;)
+            HashMap:empty (Ir:program_functions prog) in
+        let externs = foldl (@ m, e ->
+            HashMap:insert (Ir:extern_name e) (Ir:extern_arity e * Ir:extern_intrinsic e) m ;)
+            HashMap:empty (Ir:program_externs prog) in
+        let rec = rec_set prog in
+        let single = single_site_set prog rec in
+        OptCtx:OptCtx (funcs * externs * lang * rec * single * inline) ;
+;
+
+let simplify_functions : Ir:IrProgram -> OptCtx -> Ir:IrProgram
+    = @ prog, ctx ->
+        let fs = map (@ f ->
+            let (body2 * _) = simplify (Ir:function_body f) HashMap:empty HashMap:empty ctx in
+            Ir:with_function_body body2 f ;) (Ir:program_functions prog) in
+        Ir:with_program_functions fs prog ;
+;
+
+# ---- arity raising ----
+
+let pap_of_lite : Ir:Atom -> HashMap String (String * Int) -> Maybe (String * Int)
+    = @ ? Ir:Atom:AGlobal (g * _), _ -> Maybe:Val (g * 0)
+        ? Ir:Atom:AVar v, paps -> HashMap:get v paps
+        ? _, _ -> Maybe:Nil ;
+;
+
+let cheap_tail : Ir:Itm -> HashMap String Int -> HashMap String (String * Int) -> (Bool * HashMap String (String * Int))
+    = @ ? Ir:Itm:EHalt _, ar, paps -> (Bool:True * paps)
+        ? Ir:Itm:ECase (_ * arms), ar, paps ->
+            foldl (@ acc, arm ->
+                let ok0 = fst acc in
+                let ok1 = ap (@ ? Ir:Itm:Arm (_ * body) ->
+                                   fst (cheap_tail body ar paps)
+                               ? _ -> Bool:False ;) arm in
+                (and ok0 ok1 * paps) ;) (Bool:True * paps) arms
+        ? Ir:Itm:ELet (x * _ * v * rest), ar, paps ->
+            ap (@ ? Ir:Itm:VAtom a ->
+                    let paps1 = maybe_elim paps (@ p -> HashMap:insert x p paps ;)
+                        (pap_of_lite a paps) in
+                    cheap_tail rest ar paps1
+                ? Ir:Itm:VApp (f * _) ->
+                    maybe_elim (Bool:False * paps) (@ p ->
+                        let g = fst p in
+                        let n = rst p in
+                        maybe_elim (Bool:False * paps) (@ arity ->
+                            cond (ls (add n 1) arity)
+                                (cheap_tail rest ar (HashMap:insert x (g * add n 1) paps))
+                                (Bool:False * paps) ;)
+                            (HashMap:get g ar) ;) (pap_of_lite f paps)
+                ? Ir:Itm:VLam _ -> cheap_tail rest ar paps
+                ? Ir:Itm:VPair _ -> cheap_tail rest ar paps
+                ? Ir:Itm:VCtor _ -> cheap_tail rest ar paps
+                ? Ir:Itm:VProj _ -> cheap_tail rest ar paps
+                ? Ir:Itm:VUnwrap _ -> cheap_tail rest ar paps
+                ? Ir:Itm:VFail _ -> cheap_tail rest ar paps
+                ? _ -> (Bool:False * paps) ;) v
+        ? _, _, paps -> (Bool:False * paps) ;
+;
+
+let add_tail_apps : Ir:Atom -> Types:Ty -> List (String * Types:Ty) -> Int ->
+        (Binds * Ir:Atom * Int)
+    = @ ? a, _, [], ctr -> ([] * a * ctr)
+        ? a, fn_ty, List:Cons ((name * _) * rest), ctr ->
+            let (ctr1 * nm) = fresh ctr "eta" in
+            let res_ty = ap (@ ? Types:Ty:TyFn (_ * r) -> r
+                               ? other -> other ;) fn_ty in
+            let (rest_binds * last * ctr2) =
+                add_tail_apps (Ir:Atom:AVar nm) res_ty rest ctr1 in
+            (List:Cons ((nm * res_ty * Ir:Itm:VApp (a * Ir:Atom:AVar name)) * rest_binds) * last * ctr2) ;
+;
+
+let apply_tail_apps : Ir:Itm -> List (String * Types:Ty) -> Types:Ty -> Int -> (Ir:Itm * Int)
+    = @ e, args, fn_ty, ctr ->
+        let (binds * tail) = flatten e in
+        let r = ap (@ ? Ir:Itm:EHalt a ->
+                        let (apps * last * ctr1) = add_tail_apps a fn_ty args ctr in
+                        (rebuild apps (Ir:Itm:EHalt last) * ctr1)
+                    ? Ir:Itm:ECase (sc * arms) ->
+                        let (rev * ctr1) = foldl (@ acc, arm ->
+                            let a0 = fst acc in
+                            let c0 = rst acc in
+                            ap (@ ? Ir:Itm:Arm (pat * body) ->
+                                    let (b2 * c1) = apply_tail_apps body args fn_ty c0 in
+                                    (List:Cons (Ir:Itm:Arm (pat * b2) * a0) * c1)
+                                ? other -> (List:Cons (other * a0) * c0) ;) arm
+                        ;) ([] * ctr) arms in
+                        (Ir:Itm:ECase (sc * reverse rev) * ctr1)
+                    ? other -> (other * ctr) ;) tail in
+        (rebuild binds (fst r) * rst r) ;
+;
+
+let gen_eta : List Types:Ty -> Int -> (List (String * Types:Ty) * Int)
+    = @ ? [], ctr -> ([] * ctr)
+        ? List:Cons (t * rest), ctr ->
+            let (c1 * nm) = fresh ctr "eta" in
+            let (r * c2) = gen_eta rest c1 in
+            (List:Cons ((nm * t) * r) * c2) ;
+;
+
+let eta_expand_fn : Ir:Function -> Int -> Int -> (Ir:Function * Int)
+    = @ f, k, ctr ->
+        let ret = Ir:function_ret f in
+        let (arg_tys * new_ret) = Ir:peel_fn ret k in
+        let (extra * ctr1) = gen_eta arg_tys ctr in
+        let (body2 * ctr2) = apply_tail_apps (Ir:function_body f) extra ret ctr1 in
+        let f2 = Ir:Function:Function (Ir:function_name f *
+            append (Ir:function_params f) extra * new_ret * Ir:function_ty f *
+            body2 * Ir:function_span f) in
+        (f2 * ctr2) ;
+;
+
+let arity_map_add : HashMap String Int -> List Ir:Function -> HashMap String Int
+    = @ ext, funcs ->
+        foldl (@ m, f -> HashMap:insert (Ir:function_name f) (len (Ir:function_params f)) m ;)
+            ext funcs ;
+;
+
+let raise_funcs : List Ir:Function -> HashMap String Int ->
+        List Ir:Function -> Int -> Bool -> (List Ir:Function * Int * Bool)
+    = @ ? [], _, rev, c, ch -> (reverse rev * c * ch)
+        ? List:Cons (f * rest), ar, rev, c0, ch0 ->
+            let k = Ir:count_arrows (Ir:function_ret f) in
+            let ok = cond (eq k 0)
+                Bool:False
+                (fst (cheap_tail (Ir:function_body f) ar HashMap:empty)) in
+            cond ok
+                (let (f2 * c1) = eta_expand_fn f k c0 in
+                 raise_funcs rest ar (List:Cons (f2 * rev)) c1 Bool:True)
+                (raise_funcs rest ar (List:Cons (f * rev)) c0 ch0) ;
+;
+
+let raise_arity_loop : Ir:IrProgram -> HashMap String Int -> Int -> (Ir:IrProgram * Int)
+    = @ prog, ext_ar, ctr ->
+        let ar = arity_map_add ext_ar (Ir:program_functions prog) in
+        let (fs2 * ctr1 * changed) =
+            raise_funcs (Ir:program_functions prog) ar [] ctr Bool:False in
+        cond changed
+            (raise_arity_loop (Ir:with_program_functions fs2 prog) ext_ar ctr1)
+            (Ir:with_program_functions fs2 prog * ctr1) ;
+;
+
+let extern_arity_map : List Ir:Extern -> HashMap String Int -> HashMap String Int
+    = @ ? [], m -> m
+        ? List:Cons (e * rest), m ->
+            extern_arity_map rest
+                (HashMap:insert (Ir:extern_name e) (Ir:extern_arity e) m) ;
+;
+
+let raise_arity : Ir:IrProgram -> HashMap String Int -> Int -> (Ir:IrProgram * Int)
+    = @ prog, ext_ar, ctr -> raise_arity_loop prog ext_ar ctr ;
+;
+
+let ends_in_case : Ir:Itm -> Bool
+    = @ ? Ir:Itm:ELet (_ * _ * _ * rest) -> ends_in_case rest
+        ? Ir:Itm:ECase _ -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+let has_known_leaf : Ir:Itm -> Bool
+    = @ ? Ir:Itm:EHalt (Ir:Atom:ALit _) -> Bool:True
+        ? Ir:Itm:ELet (_ * _ * Ir:Itm:VCtor _ * rest) -> has_known_leaf rest
+        ? Ir:Itm:ELet (_ * _ * Ir:Itm:VAtom (Ir:Atom:ALit _) * rest) -> has_known_leaf rest
+        ? Ir:Itm:ECase (_ * arms) ->
+            foldl (@ acc, arm -> or acc (ap (@ ? Ir:Itm:Arm (_ * body) -> has_known_leaf body ? _ -> Bool:False ;) arm) ;) Bool:False arms
+        ? _ -> Bool:False ;
+;
+
+let can_reduce_unknown : List (String * Types:Ty) -> List Ir:Atom -> HashSet String -> HashSet String
+    = @ ? [], _, unk -> unk
+        ? List:Cons ((p * _) * prest), List:Cons (a * arest), unk ->
+            let unk1 = cond (is_just (fact_of_atom a HashMap:empty)) unk (HashSet:insert p unk) in
+            can_reduce_unknown prest arest unk1
+        ? _, _, unk -> unk ;
+;
+
+let hs_add_s : String -> HashSet String -> HashSet String
+    = @ s, h -> HashSet:insert s h ;
+;
+
+let hs_remove_s : String -> HashSet String -> HashSet String
+    = @ s, h -> HashSet:remove s h ;
+;
+
+let can_reduce_body : Ir:Itm -> HashSet String -> Bool
+    = @ ? Ir:Itm:ELet (x * _ * v * rest), unk ->
+            let derived : Bool = ap (@ ? Ir:Itm:VAtom (Ir:Atom:AVar n) -> HashSet:member n unk
+                ? Ir:Itm:VProj (Ir:Atom:AVar n * _) -> HashSet:member n unk
+                ? Ir:Itm:VUnwrap (Ir:Atom:AVar n) -> HashSet:member n unk
+                ? _ -> Bool:False ;) v in
+            let unk1 : HashSet String = cond derived (hs_add_s x unk) (hs_remove_s x unk) in
+            can_reduce_body rest unk1
+        ? Ir:Itm:ECase (Ir:Atom:AVar s * _), unk -> not (HashSet:member s unk)
+        ? Ir:Itm:ECase (Ir:Atom:ALit _ * _), _ -> Bool:True
+        ? Ir:Itm:ECase (_ * _), _ -> Bool:False
+        ? Ir:Itm:EHalt _, _ -> Bool:True
+        ? _, _ -> Bool:True ;
+;
+
+let can_reduce : Ir:Function -> List Ir:Atom -> Bool
+    = @ fn, args ->
+        let unk = can_reduce_unknown (Ir:function_params fn) args HashSet:empty in
+        cond (HashSet:is_empty unk)
+            Bool:True
+            (can_reduce_body (Ir:function_body fn) unk) ;
+;
+
+let append_case_tail : List Ir:Itm -> Ir:Itm -> Ir:Itm
+    = @ ? arms, Ir:Itm:EHalt a -> Ir:Itm:ECase (a * arms)
+        ? arms, Ir:Itm:ELet (x * t * v * rest) ->
+            Ir:Itm:ELet (x * t * v * append_case_tail arms rest)
+        ? arms, Ir:Itm:ECase (s * ars) ->
+            let ars2 = map (@ arm ->
+                ap (@ ? Ir:Itm:Arm (pat * body) -> Ir:Itm:Arm (pat * append_case_tail arms body)
+                    ? other -> other ;) arm ;) ars in
+            Ir:Itm:ECase (s * ars2)
+        ? _, other -> other ;
+;
+
+# One case-of-case step: `let x = f args; case x of outer` where f is a small
+# non-recursive function ending in a case. The outer arms are moved to the leaves of
+# the inlined body, so the two case dispatches can simplify and merge.
+let coc_try : String -> Types:Ty -> Ir:Itm -> List (String * Types:Ty * Ir:Itm) -> List Ir:Itm -> Ir:Itm -> OptCtx -> String -> (Ir:Itm * Bool)
+    = @ x, ty, v, rest, outer, tail, ctx, owner ->
+        let original = rebuild (List:Cons ((x * ty * v) * rest)) tail in
+        ap (@ ? Ir:Itm:VApp (f * a) ->
+                let pf = pap_of_atom f HashMap:empty in
+                maybe_elim (original * Bool:False)
+                    (@ p ->
+                        let g = fst p in
+                        let args = append (rst p) [a] in
+                        maybe_elim (original * Bool:False)
+                            (@ fn ->
+                                let arity = len (Ir:function_params fn) in
+                                let sz = expr_size (Ir:function_body fn) in
+                                let ok = and (ctx_inline ctx)
+                                    (and (not (HashSet:member g (ctx_recursive ctx)))
+                                    (and (neq g owner)
+                                    (and (ends_in_case (Ir:function_body fn))
+                                    (and (has_known_leaf (Ir:function_body fn))
+                                    (and (eq (len args) arity)
+                                    (and (lse sz 48)
+                                         (can_reduce fn args))))))) in
+                                cond ok
+                                    (let copy = prepare_inline fn args "coc" in
+                                     let (s1 * _) = simplify copy HashMap:empty HashMap:empty ctx in
+                                     let combined = append_case_tail outer s1 in
+                                     let (s2 * _) = simplify combined HashMap:empty HashMap:empty ctx in
+                                     (rebuild rest s2 * Bool:True))
+                                    (original * Bool:False) ;)
+                            (HashMap:get g (ctx_funcs ctx)) ;)
+                    pf
+            ? _ -> (original * Bool:False) ;) v ;
+;
+
+let coc_find : List (String * Types:Ty * Ir:Itm) -> String -> List Ir:Itm -> Ir:Itm -> OptCtx -> String -> (Ir:Itm * Bool)
+    = @ ? [], _, _, tail, _, _ -> (tail * Bool:False)
+        ? List:Cons ((n * ty * v) * rest), x, outer, tail, ctx, owner ->
+            cond (eq n x)
+                (coc_try x ty v rest outer tail ctx owner)
+                (let r = coc_find rest x outer tail ctx owner in
+                 cond (rst r)
+                    (rebuild (List:Cons ((n * ty * v) * [])) (fst r) * Bool:True)
+                    r) ;
+;
+
+let coc_one : Ir:Itm -> OptCtx -> String -> (Ir:Itm * Bool)
+    = @ e, ctx, owner ->
+        let (binds * tail) = flatten e in
+        ap (@ ? Ir:Itm:ECase (Ir:Atom:AVar x * outer) ->
+                coc_find binds x outer tail ctx owner
+            ? _ -> (e * Bool:False) ;) tail ;
+;
+
+# ---- beta/inline partial evaluation ----
+
+let atom_rename : HashMap String String -> Ir:Atom -> Ir:Atom
+    = @ ? m, Ir:Atom:AVar n ->
+            Ir:Atom:AVar (maybe_elim n (@ y -> y ;) (HashMap:get n m))
+        ? m, Ir:Atom:AGlobal (n * t) -> Ir:Atom:AGlobal (n * t)
+        ? _, other -> other ;
+;
+
+let collect_binders : Ir:Itm -> HashSet String -> HashSet String
+    = @ ? Ir:Itm:EHalt _, out -> out
+        ? Ir:Itm:ECase (_ * arms), out ->
+            foldl (@ acc, arm ->
+                ap (@ ? Ir:Itm:Arm (_ * body) -> collect_binders body acc
+                    ? _ -> acc ;) arm ;) out arms
+        ? Ir:Itm:ELet (x * _ * v * rest), out ->
+            let out1 = HashSet:insert x out in
+            let out2 = ap (@ ? Ir:Itm:VLam (p * _ * body) ->
+                    collect_binders body (HashSet:insert p out1)
+                ? _ -> out1 ;) v in
+            collect_binders rest out2
+        ? _, out -> out ;
+;
+
+let rename_term : HashMap String String -> Ir:Itm -> Ir:Itm
+    = @ ? m, Ir:Itm:EHalt a -> Ir:Itm:EHalt (atom_rename m a)
+        ? m, Ir:Itm:ECase (s * arms) ->
+            let arms2 = map (@ arm ->
+                ap (@ ? Ir:Itm:Arm (pat * body) ->
+                        Ir:Itm:Arm (pat * rename_term m body)
+                    ? other -> other ;) arm ;) arms in
+            Ir:Itm:ECase (atom_rename m s * arms2)
+        ? m, Ir:Itm:ELet (x * t * v * rest) ->
+            let x2 = maybe_elim x (@ y -> y ;) (HashMap:get x m) in
+            let v2 = ap (@ ? Ir:Itm:VLam (pr * pt * body) ->
+                    let p2 = maybe_elim pr (@ y -> y ;) (HashMap:get pr m) in
+                    Ir:Itm:VLam (p2 * pt * rename_term m body)
+                ? Ir:Itm:VAtom a -> Ir:Itm:VAtom (atom_rename m a)
+                ? Ir:Itm:VApp (f * a) ->
+                    Ir:Itm:VApp (atom_rename m f * atom_rename m a)
+                ? Ir:Itm:VPair (a * b) ->
+                    Ir:Itm:VPair (atom_rename m a * atom_rename m b)
+                ? Ir:Itm:VCtor (tag * p) ->
+                    Ir:Itm:VCtor (tag * maybe_map (@ a -> atom_rename m a ;) p)
+                ? Ir:Itm:VProj (a * sd) -> Ir:Itm:VProj (atom_rename m a * sd)
+                ? Ir:Itm:VUnwrap a -> Ir:Itm:VUnwrap (atom_rename m a)
+                ? other -> other ;) v in
+            Ir:Itm:ELet (x2 * t * v2 * rename_term m rest)
+        ? _, other -> other ;
+;
+
+let binders_list : Ir:Function -> List String
+    = @ f ->
+        let names = HashSet:to_list (collect_binders (Ir:function_body f) HashSet:empty) in
+        append (map fst (Ir:function_params f)) names ;
+;
+
+let build_rename : String -> List String -> HashMap String String
+    = @ prefix, names ->
+        HashMap:from_list (map (@ n -> (n * concat prefix (concat "~" n)) ;) names) ;
+;
+
+let subst_atom_term : HashMap String Ir:Atom -> Ir:Itm -> Ir:Itm
+    = @ ? m, Ir:Itm:EHalt a -> Ir:Itm:EHalt (atom_subst m a)
+        ? m, Ir:Itm:ECase (s * arms) ->
+            let arms2 = map (@ arm ->
+                ap (@ ? Ir:Itm:Arm (pat * body) ->
+                        Ir:Itm:Arm (pat * subst_atom_term m body)
+                    ? other -> other ;) arm ;) arms in
+            Ir:Itm:ECase (atom_subst m s * arms2)
+        ? m, Ir:Itm:ELet (x * t * v * rest) ->
+            let v2 = ap (@ ? Ir:Itm:VLam (pr * pt * body) ->
+                    Ir:Itm:VLam (pr * pt * subst_atom_term m body)
+                ? Ir:Itm:VAtom a -> Ir:Itm:VAtom (atom_subst m a)
+                ? Ir:Itm:VApp (f * a) ->
+                    Ir:Itm:VApp (atom_subst m f * atom_subst m a)
+                ? Ir:Itm:VPair (a * b) ->
+                    Ir:Itm:VPair (atom_subst m a * atom_subst m b)
+                ? Ir:Itm:VCtor (tag * p) ->
+                    Ir:Itm:VCtor (tag * maybe_map (@ a -> atom_subst m a ;) p)
+                ? Ir:Itm:VProj (a * sd) -> Ir:Itm:VProj (atom_subst m a * sd)
+                ? Ir:Itm:VUnwrap a -> Ir:Itm:VUnwrap (atom_subst m a)
+                ? other -> other ;) v in
+            Ir:Itm:ELet (x * t * v2 * subst_atom_term m rest)
+        ? _, other -> other ;
+;
+
+let atom_subst : HashMap String Ir:Atom -> Ir:Atom -> Ir:Atom
+    = @ ? m, Ir:Atom:AVar n -> maybe_elim (Ir:Atom:AVar n) (@ a -> a ;) (HashMap:get n m)
+        ? _, other -> other ;
+;
+
+let param_subst_add : HashMap String String -> HashMap String Ir:Atom ->
+        List (String * Types:Ty) -> List Ir:Atom -> HashMap String Ir:Atom
+    = @ ? rm, acc, [], _ -> acc
+        ? rm, acc, _, [] -> acc
+        ? rm, acc, List:Cons ((p * _) * prest), List:Cons (a * arest) ->
+            let p2 = maybe_elim p (@ y -> y ;) (HashMap:get p rm) in
+            param_subst_add rm (HashMap:insert p2 a acc) prest arest ;
+;
+
+let prepare_inline : Ir:Function -> List Ir:Atom -> String -> Ir:Itm
+    = @ f, args, call_x ->
+        let names = binders_list f in
+        let rm = build_rename (concat call_x "~inl") names in
+        let body1 = rename_term rm (Ir:function_body f) in
+        let param_subst = param_subst_add rm HashMap:empty
+            (Ir:function_params f) args in
+        subst_atom_term param_subst body1 ;
+;
+
+let pap_inline_of : Ir:Atom -> HashMap String (String * List Ir:Atom) -> Maybe (String * List Ir:Atom)
+    = @ ? Ir:Atom:AGlobal (g * _), _ -> Maybe:Val (g * [])
+        ? Ir:Atom:AVar v, paps -> HashMap:get v paps
+        ? _, _ -> Maybe:Nil ;
+;
+
+let inline_value : (Ir:Itm -> Ir:Itm) -> OptCtx -> String ->
+        HashMap String (String * List Ir:Atom) -> Ir:Itm -> Ir:Itm
+    = @ ? rec, ctx, owner, paps, Ir:Itm:VLam (p * pt * body) ->
+            Ir:Itm:VLam (p * pt * rec body)
+        ? _, _, _, _, other -> other ;
+;
+
+let inline_tail : (Ir:Itm -> Ir:Itm) -> OptCtx -> String ->
+        HashMap String (String * List Ir:Atom) -> Ir:Itm -> Ir:Itm
+    = @ ? rec, ctx, owner, paps, Ir:Itm:ECase (s * arms) ->
+            let arms2 = map (@ arm ->
+                ap (@ ? Ir:Itm:Arm (pat * body) ->
+                        Ir:Itm:Arm (pat * rec body)
+                    ? other -> other ;) arm ;) arms in
+            Ir:Itm:ECase (s * arms2)
+        ? _, _, _, _, other -> other ;
+;
+
+let inline_chain : (Ir:Itm -> Ir:Itm) -> OptCtx -> String ->
+        HashMap String (String * List Ir:Atom) -> Binds -> Ir:Itm ->
+        (Binds * HashMap String (String * List Ir:Atom) * Ir:Itm)
+    = @ rec, ctx, owner, paps, binds, tail ->
+        let stepf = @ acc, bind ->
+            let out = fst acc in
+            let pps = rst acc in
+            let x = fst3 bind in
+            let ty = snd3 bind in
+            let v = thd3 bind in
+            let v1 = inline_value rec ctx owner pps v in
+            ap (@ ? Ir:Itm:VAtom a ->
+                    let pps1 = maybe_elim pps (@ p -> HashMap:insert x p pps ;)
+                        (pap_inline_of a pps) in
+                    (append out [(x * ty * Ir:Itm:VAtom a)] * pps1)
+                ? Ir:Itm:VApp (f * a) ->
+                    let pf = pap_inline_of f pps in
+                    maybe_elim (append out [(x * ty * Ir:Itm:VApp (f * a))] * pps)
+                        (@ p ->
+                            let g = fst p in
+                            let args0 = rst p in
+                            let args = append args0 [a] in
+                            maybe_elim (append out [(x * ty * Ir:Itm:VApp (f * a))] * pps)
+                                (@ fn ->
+                                    let arity = len (Ir:function_params fn) in
+                                    cond (eq (len args) arity)
+                                        (let sz = expr_size (Ir:function_body fn) in
+                                         let ok = and (ctx_inline ctx)
+                                            (and (not (HashSet:member g (ctx_recursive ctx)))
+                                            (and (neq g owner)
+                                            (and (or (HashSet:member g (ctx_single ctx))
+                                                (or (lse sz 24)
+                                                    (and (ends_in_case (Ir:function_body fn))
+                                                        (lse sz 48))))
+                                                 (can_reduce fn args)))) in
+                                         cond ok
+                                            (let copy = prepare_inline fn args x in
+                                             let (s1 * _) = simplify copy HashMap:empty HashMap:empty ctx in
+                                             let (ib * it) = flatten s1 in
+                                             ap (@ ? Ir:Itm:EHalt ra ->
+                                                     (append out (append ib [(x * ty * Ir:Itm:VAtom ra)])) * pps
+                                                 ? _ -> append out [(x * ty * Ir:Itm:VApp (f * a))] * pps ;) it)
+                                            (append out [(x * ty * Ir:Itm:VApp (f * a))] * pps))
+                                        (cond (ls (len args) arity)
+                                            (append out [(x * ty * Ir:Itm:VApp (f * a))] *
+                                                HashMap:insert x (g * args) pps)
+                                            (append out [(x * ty * Ir:Itm:VApp (f * a))] * pps)) ;)
+                                (HashMap:get g (ctx_funcs ctx)) ;)
+                        pf
+                ? _ -> (append out [(x * ty * v1)] * pps) ;) v1 ; in
+        let (out * pps) = foldl stepf ([] * paps) binds in
+        let tail2 = inline_tail rec ctx owner pps tail in
+        (out * pps * tail2) ;
+;
+
+let inline_term : OptCtx -> String -> HashMap String (String * List Ir:Atom) -> Ir:Itm -> Ir:Itm
+    = @ ctx, owner, paps, e ->
+        let (binds * tail) = flatten e in
+        let rec = @ body -> inline_term ctx owner paps body ; in
+        let r = inline_chain rec ctx owner paps binds tail in
+        rebuild (fst3 r) (thd3 r) ;
+;
+
+let inline_program : Ir:IrProgram -> OptCtx -> Ir:IrProgram
+    = @ prog, ctx ->
+        let fs = map (@ f ->
+            let body2 = inline_term ctx (Ir:function_name f) HashMap:empty (Ir:function_body f) in
+            Ir:with_function_body body2 f ;) (Ir:program_functions prog) in
+        Ir:with_program_functions fs prog ;
+;
+
+# ---- lambda lifting (`lift_spec.rs`) ----
+
+let unwrapped_vars : Ir:Itm -> HashSet String
+    = @ ? Ir:Itm:EHalt _ -> HashSet:empty
+        ? Ir:Itm:ECase (_ * arms) ->
+            foldl (@ s, arm ->
+                ap (@ ? Ir:Itm:Arm (_ * body) -> HashSet:union s (unwrapped_vars body)
+                     ? _ -> s ;) arm
+            ;) HashSet:empty arms
+        ? Ir:Itm:ELet (_ * _ * v * rest) ->
+            HashSet:union (unwrapped_vars v) (unwrapped_vars rest)
+        ? Ir:Itm:VUnwrap (Ir:Atom:AVar n) -> HashSet:singleton n
+        ? Ir:Itm:VLam (_ * _ * b) -> unwrapped_vars b
+        ? _ -> HashSet:empty ;
+;
+
+let dummy_body : Ir:Itm
+    = Ir:Itm:EHalt (Ir:Atom:ALit (Ast:Literal:LInt 0)) ;
+
+let dummy_fn : Ir:Function
+    = Ir:Function:Function ("dummy" * [] * Types:Ty:TyUnit * Types:Ty:TyUnit * dummy_body * (0 * 0)) ;
+
+let list_at : [a : Type] -> a -> Int -> List a -> a
+    = @ ? d, 0, List:Cons (x * _) -> x
+        ? d, i, List:Cons (_ * xs) -> list_at d (sub i 1) xs
+        ? d, _, [] -> d ;
+;
+
+let list_set : [a : Type] -> Int -> a -> List a -> List a
+    = @ ? 0, x, List:Cons (_ * xs) -> List:Cons (x * xs)
+        ? i, x, List:Cons (y * ys) -> List:Cons (y * list_set (sub i 1) x ys)
+        ? _, _, xs -> xs ;
+;
+
+let known_lookup_go : List (String * String) -> String -> Maybe String
+    = @ ? [], _ -> Maybe:Nil
+        ? List:Cons ((n * c) * rest), v ->
+            cond (eq n v) (Maybe:Val c) (known_lookup_go rest v) ;
+;
+
+let known_lookup : List (String * String) -> String -> Maybe String
+    = @ known, v -> known_lookup_go (reverse known) v ;
+;
+
+let unique_taken_go : String -> HashSet String -> String
+    = @ name, taken ->
+        cond (HashSet:member name taken) (unique_taken_go (concat name "_") taken) name ;
+;
+
+let unique_taken : String -> HashSet String -> String
+    = @ name, taken -> unique_taken_go name taken ;
+;
+
+let all_just : [a : Type] -> List (Maybe a) -> Bool
+    = @ ? [] -> Bool:True
+        ? List:Cons (Maybe:Val _ * rest) -> all_just rest
+        ? List:Cons (Maybe:Nil * _) -> Bool:False ;
+;
+
+let justs : [a : Type] -> List (Maybe a) -> List a
+    = @ ? [] -> []
+        ? List:Cons (Maybe:Val x * rest) -> List:Cons (x * justs rest)
+        ? List:Cons (Maybe:Nil * _) -> [] ;
+;
+
+let zip_names_tys : List String -> List Types:Ty -> List (String * Types:Ty)
+    = @ ? [], _ -> []
+        ? List:Cons (n * ns), List:Cons (t * ts) -> List:Cons ((n * t) * zip_names_tys ns ts)
+        ? List:Cons (_ * ns), [] -> [] ;
+;
+
+let lookup_tys : List String -> HashMap String Types:Ty -> List (Maybe Types:Ty)
+    = @ ? [], _ -> []
+        ? List:Cons (n * ns), m -> List:Cons (HashMap:get n m * lookup_tys ns m) ;
+;
+
+let collect_wrap : List String -> HashSet String -> List (String * String) -> List (String * String)
+    = @ ? [], _, acc -> reverse acc
+        ? List:Cons (v * rest), uw, acc ->
+            cond (HashSet:member v uw)
+                (ap (@ ? Maybe:Val c -> collect_wrap rest uw (List:Cons ((v * c) * acc))
+                      ? Maybe:Nil -> collect_wrap rest uw acc ;)
+                    (known_lookup acc v))
+                (collect_wrap rest uw acc) ;
+;
+
+let wrap_cases : List (String * String) -> Ir:Itm -> Ir:Itm
+    = @ ? [], body -> body
+        ? List:Cons ((v * c) * rest), body ->
+            wrap_cases rest
+                (Ir:Itm:ECase (Ir:Atom:AVar v *
+                    [Ir:Itm:Arm (Ir:CasePat:PCtor c * body)])) ;
+;
+
+let LiftSt : Type = LiftSt
+& LiftSt : (Int * HashSet String * List Ir:Function * List (String * String)) -> LiftSt
+;
+let ls_ctr : LiftSt -> Int
+    = @ ? LiftSt:LiftSt (c * _ * _ * _) -> c ;
+;
+let ls_taken : LiftSt -> HashSet String
+    = @ ? LiftSt:LiftSt (_ * t * _ * _) -> t ;
+;
+let ls_created : LiftSt -> List Ir:Function
+    = @ ? LiftSt:LiftSt (_ * _ * c * _) -> c ;
+;
+let ls_known : LiftSt -> List (String * String)
+    = @ ? LiftSt:LiftSt (_ * _ * _ * k) -> k ;
+;
+let with_ls_known : List (String * String) -> LiftSt -> LiftSt
+    = @ ? k, LiftSt:LiftSt (c * t * cr * _) -> LiftSt:LiftSt (c * t * cr * k) ;
+;
+
+let known_push_for : Ir:Atom -> Ir:CasePat -> List (String * String) -> List (String * String)
+    = @ ? Ir:Atom:AVar v, Ir:CasePat:PCtor c, known -> append known [(v * c)]
+        ? _, _, known -> known ;
+;
+
+let lift_chain : List String -> Int -> Ir:Atom -> String -> Types:Ty -> Types:Ty -> Int -> Binds -> (Binds * Int)
+    = @ ? [], _, _, _, _, _, ctr, acc -> (acc * ctr)
+        ? List:Cons (fv * rest), k, head, x, full_ty, ty, ctr, acc ->
+            let last = is_empty rest in
+            let (ctr1 * nm) = cond last (ctr * x) (fresh ctr "pap") in
+            let rty = cond last ty (rst (Ir:peel_fn full_ty (add k 1))) in
+            let acc1 = append acc [(nm * rty * Ir:Itm:VApp (head * Ir:Atom:AVar fv))] in
+            lift_chain rest (add k 1) (Ir:Atom:AVar nm) x full_ty ty ctr1 acc1 ;
+;
+
+let lift_expr_go : Ir:Itm -> HashMap String Types:Ty -> String -> Lexer:Span -> LiftSt -> (Ir:Itm * LiftSt)
+    = @ e, a, b, c, st -> (e * st) ;
+;
+
+let lift_one_fn : Ir:Function -> LiftSt -> (Ir:Function * LiftSt)
+    = @ f, st ->
+        let st0 = LiftSt:LiftSt (ls_ctr st * ls_taken st * [] * []) in
+        let tys = collect_fn_tys f in
+        let (body2 * st2) =
+            lift_expr_go (Ir:function_body f) tys (Ir:function_name f) (Ir:function_span f) st0 in
+        (Ir:with_function_body body2 f * st2) ;
+;
+
+let lift_loop : List Ir:Function -> Int -> List Ir:Function -> LiftSt -> Bool ->
+        (List Ir:Function * List Ir:Function * LiftSt * Bool)
+    = @ ? funcs, i, all_new, st, any ->
+            cond (gre i (len funcs))
+                (funcs * all_new * st * any)
+                (let f = list_at dummy_fn i funcs in
+                 let (f2 * st2) = lift_one_fn f st in
+                 let news = ls_created st2 in
+                 let funcs1 = list_set i f2 funcs in
+                 lift_loop (append funcs1 news) (add i 1) (append all_new news) st2
+                    (or any (not (is_empty news)))) ;
+;
+
+export lambda_lift
+let lambda_lift : Ir:IrProgram -> Int -> (Ir:IrProgram * Int * Bool)
+    = @ prog, counter0 ->
+        let taken0 = foldl (@ s, f -> HashSet:insert (Ir:function_name f) s ;)
+            (foldl (@ s, e -> HashSet:insert (Ir:extern_name e) s ;)
+                HashSet:empty (Ir:program_externs prog))
+            (Ir:program_functions prog) in
+        let st0 = LiftSt:LiftSt (counter0 * taken0 * [] * []) in
+        let (fs * all * stf * any) =
+            lift_loop (Ir:program_functions prog) 0 [] st0 Bool:False in
+        (Ir:with_program_functions fs prog * ls_ctr stf * any) ;
+;
+
+# ---- HOF specialization (`lift_spec.rs`) ----
+
+let SpecKey : Type = (String * List (Int * String * Int));
+
+let SpecSt : Type = SpecSt
+& SpecSt : (Int * HashMap String Int * HashMap String Types:Ty * HashMap String (List Types:Ty) * HashMap String (Ir:Function * List Bool) * List (SpecKey * String) * List Ir:Function * Bool) -> SpecSt
+;
+let ss_ctr : SpecSt -> Int
+    = @ ? SpecSt:SpecSt (c * _ * _ * _ * _ * _ * _ * _) -> c ;
+;
+let ss_arity : SpecSt -> HashMap String Int
+    = @ ? SpecSt:SpecSt (_ * m * _ * _ * _ * _ * _ * _) -> m ;
+;
+let ss_fn_tys : SpecSt -> HashMap String Types:Ty
+    = @ ? SpecSt:SpecSt (_ * _ * m * _ * _ * _ * _ * _) -> m ;
+;
+let ss_param_tys : SpecSt -> HashMap String (List Types:Ty)
+    = @ ? SpecSt:SpecSt (_ * _ * _ * m * _ * _ * _ * _) -> m ;
+;
+let ss_cands : SpecSt -> HashMap String (Ir:Function * List Bool)
+    = @ ? SpecSt:SpecSt (_ * _ * _ * _ * m * _ * _ * _) -> m ;
+;
+let ss_table : SpecSt -> List (SpecKey * String)
+    = @ ? SpecSt:SpecSt (_ * _ * _ * _ * _ * m * _ * _) -> m ;
+;
+let ss_new : SpecSt -> List Ir:Function
+    = @ ? SpecSt:SpecSt (_ * _ * _ * _ * _ * _ * m * _) -> m ;
+;
+let ss_changed : SpecSt -> Bool
+    = @ ? SpecSt:SpecSt (_ * _ * _ * _ * _ * _ * _ * m) -> m ;
+;
+let with_ss_ctr : Int -> SpecSt -> SpecSt
+    = @ ? c, SpecSt:SpecSt (_ * m * f * p * ca * t * n * ch) -> SpecSt:SpecSt (c * m * f * p * ca * t * n * ch) ;
+;
+let with_ss_arity : HashMap String Int -> SpecSt -> SpecSt
+    = @ ? a, SpecSt:SpecSt (c * _ * f * p * ca * t * n * ch) -> SpecSt:SpecSt (c * a * f * p * ca * t * n * ch) ;
+;
+let with_ss_fn_tys : HashMap String Types:Ty -> SpecSt -> SpecSt
+    = @ ? f, SpecSt:SpecSt (c * a * _ * p * ca * t * n * ch) -> SpecSt:SpecSt (c * a * f * p * ca * t * n * ch) ;
+;
+let with_ss_param_tys : HashMap String (List Types:Ty) -> SpecSt -> SpecSt
+    = @ ? p, SpecSt:SpecSt (c * a * f * _ * ca * t * n * ch) -> SpecSt:SpecSt (c * a * f * p * ca * t * n * ch) ;
+;
+let with_ss_table : List (SpecKey * String) -> SpecSt -> SpecSt
+    = @ ? t, SpecSt:SpecSt (c * a * f * p * ca * _ * n * ch) -> SpecSt:SpecSt (c * a * f * p * ca * t * n * ch) ;
+;
+let with_ss_new : List Ir:Function -> SpecSt -> SpecSt
+    = @ ? n, SpecSt:SpecSt (c * a * f * p * ca * t * _ * ch) -> SpecSt:SpecSt (c * a * f * p * ca * t * n * ch) ;
+;
+let with_ss_changed : Bool -> SpecSt -> SpecSt
+    = @ ? ch, SpecSt:SpecSt (c * a * f * p * ca * t * n * _) -> SpecSt:SpecSt (c * a * f * p * ca * t * n * ch) ;
+;
+
+let hmap_set_int : String -> Int -> HashMap String Int -> HashMap String Int
+    = @ k, v, m -> HashMap:insert k v m ;
+;
+
+let hmap_set_pap : String -> (String * List Ir:Atom) -> HashMap String (String * List Ir:Atom) -> HashMap String (String * List Ir:Atom)
+    = @ k, v, m -> HashMap:insert k v m ;
+;
+
+let f_related : Ir:Atom -> Ir:Function -> HashMap String Int -> Bool
+    = @ ? Ir:Atom:AGlobal (n * _), f, _ -> eq n (Ir:function_name f)
+        ? Ir:Atom:AVar v, _, paps -> HashMap:member v paps
+        ? _, _, _ -> Bool:False ;
+;
+
+let f_head_level : Ir:Atom -> String -> HashMap String Int -> Int
+    = @ ? Ir:Atom:AGlobal (g * _), fname, _ -> cond (eq g fname) 0 (-1)
+        ? Ir:Atom:AVar hv, _, paps -> maybe_or (-1) (HashMap:get hv paps)
+        ? _, _, _ -> -1 ;
+;
+
+let same_param_atom : Ir:Atom -> List (String * Types:Ty) -> Int -> Bool
+    = @ a, params, n ->
+        cond (lse 0 n)
+            (cond (ls n (len params))
+                (ap (@ ? Ir:Atom:AVar av -> eq av (fst (list_at ("x" * Types:Ty:TyUnit) n params))
+                     ? _ -> Bool:False ;) a)
+                Bool:False)
+            Bool:False ;
+;
+
+let set_bool : Int -> Bool -> List Bool -> List Bool
+    = @ ? 0, b, List:Cons (_ * rest) -> List:Cons (b * rest)
+        ? i, b, List:Cons (x * rest) -> List:Cons (x * set_bool (sub i 1) b rest)
+        ? _, _, xs -> xs ;
+;
+
+let scan_static : Ir:Itm -> Ir:Function -> HashMap String Int -> List Bool -> Bool -> (List Bool * Bool)
+    = @ ? Ir:Itm:EHalt a, f, paps, st, esc ->
+            (st * or esc (f_related a f paps))
+        ? Ir:Itm:ECase (s * arms), f, paps, st, esc ->
+            let esc1 = or esc (f_related s f paps) in
+            let (st2 * esc2) = foldl (@ esc_pair, arm ->
+                let sta = fst esc_pair in
+                let esca = rst esc_pair in
+                let pair : (List Bool * Bool) =
+                    ap (@ ? Ir:Itm:Arm (_ * body) ->
+                            scan_static body f paps sta esca
+                        ? _ -> (sta * esca) ;) arm in
+                pair
+            ;) (st * esc1) arms in
+            (st2 * esc2)
+        ? Ir:Itm:ELet (x * _ * v * rest), f, paps, st, esc ->
+            let (st1 * esc1 * paps1) = ap (@ ? Ir:Itm:VApp (h * a) ->
+                    let n : Int = f_head_level h (Ir:function_name f) paps in
+                    let esc_a = or esc (f_related a f paps) in
+                    let valid = gre n 0 in
+                    let st_a = cond (and valid (and (ls n (len (Ir:function_params f)))
+                                                   (not (same_param_atom a (Ir:function_params f) n))))
+                                    (set_bool n Bool:False st)
+                                    st in
+                    let paps_a : HashMap String Int =
+                        cond (and valid (and (ls n (len (Ir:function_params f)))
+                                             (ls (add n 1) (len (Ir:function_params f)))))
+                            (hmap_set_int x (add n 1) paps)
+                            paps in
+                    (st_a * esc_a * paps_a)
+                ? Ir:Itm:VAtom a ->
+                    (st * or esc (f_related a f paps) * paps)
+                ? Ir:Itm:VProj (a * _) ->
+                    (st * or esc (f_related a f paps) * paps)
+                ? Ir:Itm:VUnwrap a ->
+                    (st * or esc (f_related a f paps) * paps)
+                ? Ir:Itm:VPair (a * b) ->
+                    (st * or esc (or (f_related a f paps) (f_related b f paps)) * paps)
+                ? Ir:Itm:VCtor (_ * Maybe:Val a) ->
+                    (st * or esc (f_related a f paps) * paps)
+                ? Ir:Itm:VLam (_ * _ * body) ->
+                    let (stb * escb) = scan_static body f paps st esc in
+                    (stb * escb * paps)
+                ? _ -> (st * esc * paps) ;) v in
+            scan_static rest f paps1 st1 esc1
+        ? _, f, paps, st, esc ->
+            (st * or esc (f_related (Ir:Atom:AUnit) f paps)) ;
+;
+
+let repeat_true : Int -> List Bool
+    = @ ? n -> cond (lse n 0) [] (List:Cons (Bool:True * repeat_true (sub n 1))) ;
+;
+
+let all_false : List Bool -> List Bool
+    = @ xs -> map (@ x -> Bool:False ;) xs ;
+;
+
+let compute_statics : Ir:Function -> List Bool
+    = @ f ->
+        let st0 = repeat_true (len (Ir:function_params f)) in
+        let (st1 * esc) = scan_static (Ir:function_body f) f HashMap:empty st0 Bool:False in
+        cond esc (all_false st1) st1 ;
+;
+
+let has_fn_static : List (String * Types:Ty) -> List Bool -> Bool
+    = @ ? [], _ -> Bool:False
+        ? List:Cons ((_ * t) * rest), List:Cons (s * ss) ->
+            cond (and s ((@ ? Types:Ty:TyFn (_ * _) -> Bool:True ? _ -> Bool:False ;) t))
+                Bool:True
+                (has_fn_static rest ss)
+        ? _, _ -> Bool:False ;
+;
+
+let build_cands : List Ir:Function -> HashMap String (Ir:Function * List Bool)
+    = @ funcs ->
+        foldl (@ m, f ->
+            let name = Ir:function_name f in
+            cond (and (HashSet:member name (referenced_globals (Ir:function_body f)))
+                      (lse (expr_size (Ir:function_body f)) 200))
+                (let statics = compute_statics f in
+                 cond (has_fn_static (Ir:function_params f) statics)
+                    (HashMap:insert name (f * statics) m)
+                    m)
+                m ;) HashMap:empty funcs ;
+;
+
+let known_fun_base : Ir:Atom -> HashMap String (String * List Ir:Atom) -> Maybe (String * List Ir:Atom)
+    = @ a, paps ->
+        ap (@ ? Ir:Atom:AGlobal (g * _) -> Maybe:Val (g * [])
+              ? Ir:Atom:AVar v -> HashMap:get v paps
+              ? _ -> Maybe:Nil ;) a ;
+;
+
+let known_fun_check : (String * List Ir:Atom) -> SpecSt -> Maybe (String * List Ir:Atom)
+    = @ hc, st ->
+        let h = fst hc in
+        let caps = rst hc in
+        ap (@ ? Maybe:Nil -> Maybe:Nil
+            ? Maybe:Val ar ->
+                cond (and (gre ar 1) (ls (len caps) ar))
+                    (Maybe:Val (h * caps))
+                    Maybe:Nil ;) (HashMap:get h (ss_arity st)) ;
+;
+
+let known_fun : Ir:Atom -> HashMap String (String * List Ir:Atom) -> SpecSt -> Maybe (String * List Ir:Atom)
+    = @ a, paps, st ->
+        ap (@ ? Maybe:Nil -> Maybe:Nil
+            ? Maybe:Val hc -> known_fun_check hc st ;)
+            (known_fun_base a paps) ;
+;
+
+let part_entry_eq : (Int * String * Int) -> (Int * String * Int) -> Bool
+    = @ ? (i1 * h1 * k1), (i2 * h2 * k2) ->
+            and (eq i1 i2) (and (eq h1 h2) (eq k1 k2)) ;
+;
+
+let parts_list_eq : List (Int * String * Int) -> List (Int * String * Int) -> Bool
+    = @ ? [], [] -> Bool:True
+        ? List:Cons (a * as), List:Cons (b * bs) ->
+            cond (part_entry_eq a b) (parts_list_eq as bs) Bool:False
+        ? _, _ -> Bool:False ;
+;
+
+let spec_key_eq : SpecKey -> SpecKey -> Bool
+    = @ ? (g1 * p1), (g2 * p2) -> and (eq g1 g2) (parts_list_eq p1 p2) ;
+;
+
+let spec_table_lookup : SpecKey -> List (SpecKey * String) -> Maybe String
+    = @ ? key, [] -> Maybe:Nil
+        ? key, List:Cons ((k * name) * rest) ->
+            cond (spec_key_eq key k) (Maybe:Val name) (spec_table_lookup key rest) ;
+;
+
+let parts_find : Int -> List (Int * String * Int) -> Maybe (String * Int)
+    = @ ? i, [] -> Maybe:Nil
+        ? i, List:Cons ((pi * h * k) * rest) ->
+            cond (eq pi i) (Maybe:Val (h * k)) (parts_find i rest) ;
+;
+
+let caps_find : Int -> List (Int * List Ir:Atom) -> Maybe (List Ir:Atom)
+    = @ ? i, [] -> Maybe:Nil
+        ? i, List:Cons ((ci * caps) * rest) ->
+            cond (eq ci i) (Maybe:Val caps) (caps_find i rest) ;
+;
+
+let add_caps : Int -> Int -> String -> Types:Ty -> List Types:Ty -> Types:Ty -> Ir:Atom -> Int -> Binds -> List (String * Types:Ty) -> (Int * Binds * List (String * Types:Ty))
+    = @ c, k, pname, pty, cap_tys, h_ty, head, ctr, prefix, params ->
+        cond (gre c k)
+            (ctr * prefix * params)
+            (let (ctr1 * cap) = fresh ctr "cap" in
+             let cap_ty = list_at pty c cap_tys in
+             let params1 = append params [(cap * cap_ty)] in
+             let last = eq (add c 1) k in
+             let (ctr2 * nm) = cond last (ctr1 * pname) (fresh ctr1 "pap") in
+             let ty = cond last pty (rst (Ir:peel_fn h_ty (add c 1))) in
+             let prefix1 = append prefix [(nm * ty * Ir:Itm:VApp (head * Ir:Atom:AVar cap))] in
+             add_caps (add c 1) k pname pty cap_tys h_ty (Ir:Atom:AVar nm) ctr2 prefix1 params1) ;
+;
+
+let spec_params_go : List (String * Types:Ty) -> Int -> List (Int * String * Int) -> HashMap String Types:Ty -> HashMap String (List Types:Ty) -> Int -> Binds -> List (String * Types:Ty) -> (Int * Binds * List (String * Types:Ty))
+    = @ ? [], _, _, _, _, ctr, pre, ps -> (ctr * pre * ps)
+        ? List:Cons ((pname * pty) * rest), i, parts, fn_tys, param_tys, ctr, pre, ps ->
+            ap (@ ? Maybe:Nil ->
+                    spec_params_go rest (add i 1) parts fn_tys param_tys ctr pre (append ps [(pname * pty)])
+                ? Maybe:Val (h * k) ->
+                    ap (@ ? Maybe:Nil ->
+                            spec_params_go rest (add i 1) parts fn_tys param_tys ctr pre (append ps [(pname * pty)])
+                        ? Maybe:Val h_ty ->
+                            let cap_tys = maybe_or [] (HashMap:get h param_tys) in
+                            cond (eq k 0)
+                                (spec_params_go rest (add i 1) parts fn_tys param_tys ctr
+                                    (append pre [(pname * pty * Ir:Itm:VAtom (Ir:Atom:AGlobal (h * h_ty)))])
+                                    (append ps [(pname * pty)]))
+                                (let (ctr1 * pre1 * ps1) =
+                                    add_caps 0 k pname pty cap_tys h_ty
+                                        (Ir:Atom:AGlobal (h * h_ty)) ctr pre ps in
+                                 spec_params_go rest (add i 1) parts fn_tys param_tys ctr1 pre1 ps1) ;)
+                        (HashMap:get h fn_tys) ;)
+                (parts_find i parts) ;
+;
+
+let make_spec : Ir:Function -> List (Int * String * Int) -> SpecKey -> SpecSt -> (SpecSt * Maybe String)
+    = @ func, parts, key, st ->
+        let ctr1 = add (ss_ctr st) 1 in
+        let name = concat (Ir:function_name func) (concat "$s" (show ctr1)) in
+        let (ctr2 * prefix * params) =
+            spec_params_go (Ir:function_params func) 0 parts
+                (ss_fn_tys st) (ss_param_tys st) ctr1 [] [] in
+        let body = rebuild prefix (Ir:function_body func) in
+        let ret = Ir:function_ret func in
+        let ty = Ir:fn_chain params ret in
+        let arity1 = HashMap:insert name (len params) (ss_arity st) in
+        let fn_tys1 = HashMap:insert name ty (ss_fn_tys st) in
+        let param_tys1 = HashMap:insert name (map rst params) (ss_param_tys st) in
+        let table1 = append (ss_table st) [((key * name))] in
+        let nf = Ir:Function:Function (name * params * ret * ty * body * Ir:function_span func) in
+        let st1 = SpecSt:SpecSt (ctr2 * arity1 * fn_tys1 * param_tys1 * ss_cands st * table1 *
+            append (ss_new st) [nf] * ss_changed st) in
+        (st1 * Maybe:Val name) ;
+;
+
+let collect_spec_add : Int -> String ->
+        List (Int * String * Int) -> List (Int * List Ir:Atom) ->
+        Maybe (String * List Ir:Atom) ->
+        (List (Int * String * Int) * List (Int * List Ir:Atom))
+    = @ ? i, g, parts, caps, Maybe:Nil -> (parts * caps)
+        ? i, g, parts, caps, Maybe:Val hc ->
+            let h = fst hc in
+            let cps = rst hc in
+            cond (neq h g)
+                (List:Cons ((i * h * len cps) * parts) * List:Cons ((i * cps) * caps))
+                (parts * caps) ;
+;
+
+let collect_spec_one : Int -> Types:Ty -> List Ir:Atom -> List Bool -> String ->
+        HashMap String (String * List Ir:Atom) -> SpecSt ->
+        List (Int * String * Int) -> List (Int * List Ir:Atom) ->
+        (List (Int * String * Int) * List (Int * List Ir:Atom))
+    = @ i, pty, args, statics, g, paps, st, parts, caps ->
+        let is_static = cond (ls i (len statics)) (list_at Bool:False i statics) Bool:False in
+        let is_fn : Bool = (@ ? Types:Ty:TyFn (_ * _) -> Bool:True ? _ -> Bool:False ;) pty in
+        cond (and is_static is_fn)
+            (let found : Maybe (String * List Ir:Atom) =
+                known_fun (list_at (Ir:Atom:AUnit) i args) paps st in
+             collect_spec_add i g parts caps found)
+            (parts * caps) ;
+;
+
+let collect_spec_parts : List (String * Types:Ty) -> List Ir:Atom -> Int -> List Bool ->
+        String -> HashMap String (String * List Ir:Atom) -> SpecSt ->
+        List (Int * String * Int) -> List (Int * List Ir:Atom) ->
+        (List (Int * String * Int) * List (Int * List Ir:Atom))
+    = @ ? [], _, _, _, _, _, _, parts, caps -> (reverse parts * reverse caps)
+        ? List:Cons ((_ * pty) * prest), args, i, statics, g, paps, st, parts, caps ->
+            let (parts1 * caps1) =
+                collect_spec_one i pty args statics g paps st parts caps in
+            collect_spec_parts prest args (add i 1) statics g paps st parts1 caps1 ;
+;
+
+let spec_subst_args : List Ir:Atom -> Int -> List (Int * List Ir:Atom) -> List Ir:Atom -> List Ir:Atom
+    = @ ? [], _, _, acc -> reverse acc
+        ? List:Cons (a * rest), i, caps_of, acc ->
+            ap (@ ? Maybe:Val cps -> spec_subst_args rest (add i 1) caps_of (append (reverse cps) acc)
+                ? Maybe:Nil -> spec_subst_args rest (add i 1) caps_of (List:Cons (a * acc)) ;)
+                (caps_find i caps_of) ;
+;
+
+let finish_spec : SpecSt -> Maybe String -> List (Int * List Ir:Atom) -> List Ir:Atom -> (SpecSt * Maybe (String * List Ir:Atom))
+    = @ st, mn, caps_of, args ->
+        ap (@ ? Maybe:Nil -> (st * Maybe:Nil)
+            ? Maybe:Val spec_name ->
+                let new_args = spec_subst_args args 0 caps_of [] in
+                (st * Maybe:Val (spec_name * new_args)) ;) mn ;
+;
+
+let spec_result : SpecKey -> Ir:Function -> List (Int * String * Int) ->
+        List (Int * List Ir:Atom) -> List Ir:Atom -> SpecSt -> (SpecSt * Maybe (String * List Ir:Atom))
+    = @ key, func, parts, caps_of, args, st ->
+        ap (@ ? Maybe:Val spec_name -> finish_spec st (Maybe:Val spec_name) caps_of args
+            ? Maybe:Nil ->
+                cond (gre (len (ss_table st)) 64)
+                    (st * Maybe:Nil)
+                    (let (st1 * mn) = make_spec func parts key st in
+                     finish_spec st1 mn caps_of args) ;)
+            (spec_table_lookup key (ss_table st)) ;
+;
+
+let try_specialize : String -> List Ir:Atom -> HashMap String (String * List Ir:Atom) -> SpecSt -> (SpecSt * Maybe (String * List Ir:Atom))
+    = @ g, args, paps, st ->
+        ap (@ ? Maybe:Nil -> (st * Maybe:Nil)
+            ? Maybe:Val (func * statics) ->
+                let (parts * caps_of) =
+                    collect_spec_parts (Ir:function_params func) args 0 statics g paps st [] [] in
+                cond (is_empty parts)
+                    (st * Maybe:Nil)
+                    (spec_result (g * parts) func parts caps_of args st) ;)
+            (HashMap:get g (ss_cands st)) ;
+;
+
+let emit_sp_go : List Ir:Atom -> Int -> Ir:Atom -> String -> Types:Ty -> Types:Ty -> SpecSt -> Binds -> (SpecSt * Binds)
+    = @ ? [], _, _, _, _, _, st, acc -> (st * acc)
+        ? List:Cons (arg * rest), k, head, x, spec_ty, ty, st, acc ->
+            let last = is_empty rest in
+            let (ctr1 * nm) = cond last (ss_ctr st * x) (fresh (ss_ctr st) "sp") in
+            let rty = cond last ty (rst (Ir:peel_fn spec_ty (add k 1))) in
+            let st1 = with_ss_ctr ctr1 st in
+            emit_sp_go rest (add k 1) (Ir:Atom:AVar nm) x spec_ty ty st1
+                (append acc [(nm * rty * Ir:Itm:VApp (head * arg))]) ;
+;
+
+let emit_sp_call : SpecSt -> String -> Types:Ty -> String -> List Ir:Atom -> (SpecSt * Binds)
+    = @ st, spec_name, ty, x, new_args ->
+        let spec_ty = maybe_or Types:Ty:TyUnit (HashMap:get spec_name (ss_fn_tys st)) in
+        cond (is_empty new_args)
+            (st * [(x * ty * Ir:Itm:VAtom (Ir:Atom:AGlobal (spec_name * spec_ty)))])
+            (emit_sp_go new_args 0 (Ir:Atom:AGlobal (spec_name * spec_ty)) x spec_ty ty st []) ;
+;
+
+let pap_head : Ir:Atom -> HashMap String (String * List Ir:Atom) -> SpecSt -> Maybe (String * List Ir:Atom)
+    = @ ? Ir:Atom:AGlobal (g * _), _, st ->
+            cond (HashMap:member g (ss_arity st)) (Maybe:Val (g * [])) Maybe:Nil
+        ? Ir:Atom:AVar v, paps, _ -> HashMap:get v paps
+        ? _, _, _ -> Maybe:Nil ;
+;
+
+let pap_insert_atom : String -> Maybe (String * List Ir:Atom) -> HashMap String (String * List Ir:Atom) -> HashMap String (String * List Ir:Atom)
+    = @ ? x, Maybe:Nil, paps -> paps
+        ? x, Maybe:Val hc, paps -> hmap_set_pap x hc paps ;
+;
+
+let spec_vapp_try : (Ir:Itm -> HashMap String (String * List Ir:Atom) -> SpecSt -> (Ir:Itm * SpecSt)) ->
+        String -> Types:Ty -> Ir:Itm -> Ir:Itm -> HashMap String (String * List Ir:Atom) ->
+        SpecSt -> Maybe (String * List Ir:Atom) -> (Ir:Itm * SpecSt)
+    = @ ? rec, x, ty, v, rest, paps, st_with, Maybe:Nil ->
+            let (rest2 * st2) = rec rest paps st_with in
+            (Ir:Itm:ELet (x * ty * v * rest2) * st2)
+        ? rec, x, ty, v, rest, paps, st_with, Maybe:Val hc ->
+            let sname = fst hc in
+            let new_args = rst hc in
+            let (st1 * out) = emit_sp_call st_with sname ty x new_args in
+            let (rest2 * st2) = rec rest paps st1 in
+            (rebuild out rest2 * st2) ;
+;
+
+let spec_vapp_try_val : (Ir:Itm -> HashMap String (String * List Ir:Atom) -> SpecSt -> (Ir:Itm * SpecSt)) ->
+        String -> Types:Ty -> Ir:Itm -> Ir:Itm -> Ir:Atom -> List Ir:Atom ->
+        HashMap String (String * List Ir:Atom) -> SpecSt -> (String * List Ir:Atom) -> (Ir:Itm * SpecSt)
+    = @ rec, x, ty, v, rest, a, args1, paps, st, hc ->
+        let g = fst hc in
+        let ar = maybe_or 0 (HashMap:get g (ss_arity st)) in
+        cond (ls (len args1) ar)
+            (let paps1 = hmap_set_pap x (g * args1) paps in
+             let (rest2 * st2) = rec rest paps1 st in
+             (Ir:Itm:ELet (x * ty * v * rest2) * st2))
+            (cond (eq (len args1) ar)
+                (let st_with = with_ss_changed Bool:True st in
+                 let (st_tr * tr) = try_specialize g args1 paps st_with in
+                 spec_vapp_try rec x ty v rest paps st_tr tr)
+                (let (rest2 * st2) = rec rest paps st in
+                 (Ir:Itm:ELet (x * ty * v * rest2) * st2))) ;
+;
+
+let spec_vapp_on : (Ir:Itm -> HashMap String (String * List Ir:Atom) -> SpecSt -> (Ir:Itm * SpecSt)) ->
+        String -> Types:Ty -> Ir:Itm -> Ir:Itm -> Ir:Atom -> Ir:Atom ->
+        HashMap String (String * List Ir:Atom) -> SpecSt ->
+        Maybe (String * List Ir:Atom) -> (Ir:Itm * SpecSt)
+    = @ ? rec, x, ty, v, rest, f, a, paps, st, Maybe:Nil ->
+            let (rest2 * st2) = rec rest paps st in
+            (Ir:Itm:ELet (x * ty * v * rest2) * st2)
+        ? rec, x, ty, v, rest, f, a, paps, st, Maybe:Val hc ->
+            let g = fst hc in
+            let args0 = rst hc in
+            let args1 = append args0 [a] in
+            spec_vapp_try_val rec x ty v rest a args1 paps st hc ;
+;
+
+let spec_expr : Ir:Itm -> HashMap String (String * List Ir:Atom) -> SpecSt -> (Ir:Itm * SpecSt)
+    = @ ? Ir:Itm:ELet (x * ty * v * rest), paps, st ->
+            ap (@ ? Ir:Itm:VAtom a ->
+                      let paps1 = pap_insert_atom x (pap_head a paps st) paps in
+                      let (rest2 * st2) = spec_expr rest paps1 st in
+                      (Ir:Itm:ELet (x * ty * v * rest2) * st2)
+                ? Ir:Itm:VApp (f * a) ->
+                      let rec = @ t, pp, ss -> spec_expr t pp ss ; in
+                      spec_vapp_on rec x ty v rest f a paps st (pap_head f paps st)
+                ? Ir:Itm:VLam (p * pt * body) ->
+                      let (body2 * st2) = spec_expr body paps st in
+                      let (rest2 * st3) = spec_expr rest paps st2 in
+                      (Ir:Itm:ELet (x * ty * Ir:Itm:VLam (p * pt * body2) * rest2) * st3)
+                ? _ ->
+                      let (rest2 * st2) = spec_expr rest paps st in
+                      (Ir:Itm:ELet (x * ty * v * rest2) * st2) ;) v
+        ? Ir:Itm:ECase (s * arms), paps, st ->
+            let (res * st2) = foldl (@ acc_pair, arm ->
+                let acc = fst acc_pair in
+                let st_acc = rst acc_pair in
+                ap (@ ? Ir:Itm:Arm (pat * body) ->
+                        let (b2 * st_b) = spec_expr body paps st_acc in
+                        (List:Cons (Ir:Itm:Arm (pat * b2) * acc) * st_b)
+                    ? other -> (List:Cons (other * acc) * st_acc) ;) arm
+            ;) ([] * st) arms in
+            (Ir:Itm:ECase (s * reverse res) * st2)
+        ? other, _, st -> (other * st) ;
+;
+
+let spec_loop : List Ir:Function -> Int -> SpecSt -> (List Ir:Function * SpecSt)
+    = @ funcs, i, st ->
+        cond (gre i (len funcs))
+            (funcs * st)
+            (let f = list_at dummy_fn i funcs in
+             let (body2 * st1) = spec_expr (Ir:function_body f) HashMap:empty st in
+             let f2 = Ir:with_function_body body2 f in
+             let news = ss_new st1 in
+             let st2 = with_ss_new [] st1 in
+             spec_loop (append (list_set i f2 funcs) news) (add i 1) st2) ;
+;
+
+export specialize_hof
+let specialize_hof : Ir:IrProgram -> Int -> (Ir:IrProgram * Int * Bool)
+    = @ prog, counter0 ->
+        let arity0 = foldl (@ m, f -> HashMap:insert (Ir:function_name f) (len (Ir:function_params f)) m ;)
+            (foldl (@ m, e -> HashMap:insert (Ir:extern_name e) (Ir:extern_arity e) m ;)
+                HashMap:empty (Ir:program_externs prog))
+            (Ir:program_functions prog) in
+        let fn_tys0 = foldl (@ m, f -> HashMap:insert (Ir:function_name f) (Ir:function_ty f) m ;)
+            (foldl (@ m, e -> HashMap:insert (Ir:extern_name e) (Ir:extern_ty e) m ;)
+                HashMap:empty (Ir:program_externs prog))
+            (Ir:program_functions prog) in
+        let param_tys0 = foldl (@ m, f -> HashMap:insert (Ir:function_name f) (map rst (Ir:function_params f)) m ;)
+            (foldl (@ m, e -> HashMap:insert (Ir:extern_name e) (fst (Ir:peel_fn (Ir:extern_ty e) (Ir:extern_arity e))) m ;)
+                HashMap:empty (Ir:program_externs prog))
+            (Ir:program_functions prog) in
+        let cands = build_cands (Ir:program_functions prog) in
+        cond (eq (HashMap:size cands) 0)
+            (prog * counter0 * Bool:False)
+            (let st0 = SpecSt:SpecSt (counter0 * arity0 * fn_tys0 * param_tys0 * cands * [] * [] * Bool:False) in
+             let (queue * stf) = spec_loop (Ir:program_functions prog) 0 st0 in
+             (Ir:with_program_functions queue prog * ss_ctr stf * ss_changed stf)) ;
+;
+
+# ---- check_entry / prune_unreachable ----
+
+let is_valid_entry_type : Types:Ty -> Lang:Lang -> Bool
+    = @ ? Types:Ty:TyUnit, _ -> Bool:True
+        ? Types:Ty:TyInt, _ -> Bool:True
+        ? Types:Ty:TyApp (f * a), lang ->
+            ap (@ ? Types:Ty:TyNamed n ->
+                    and (eq n (Lang:item Lang:LangItem:IoType lang))
+                        (ap (@ ? Types:Ty:TyUnit -> Bool:True
+                            ? Types:Ty:TyInt -> Bool:True
+                            ? _ -> Bool:False ;) a)
+                ? _ -> Bool:False ;) f
+        ? _, _ -> Bool:False ;
+;
+
+export check_entry
+let check_entry : Ir:IrProgram -> String -> Lang:Lang -> Either String Unit
+    = @ prog, entry, lang ->
+        ap (@ ? Maybe:Nil ->
+                let known = filter (@ f -> Str:ends_with ":main" (Ir:function_name f) ;)
+                    (Ir:program_functions prog) in
+                let names = Str:join ", " (map (@ f -> Ir:function_name f ;) known) in
+                Either:Left (cond (is_empty names)
+                    (concat "no top-level binding named `" (concat entry "`; define `let main : IO Unit = ... ;` in your entry module, or pass --entry"))
+                    (concat "no top-level binding named `" (concat entry (concat "`; did you mean one of: " (concat names "? (use --entry)")))))
+            ? Maybe:Val f ->
+                cond (not (is_empty (Ir:function_params f)))
+                    (Either:Left (concat "entry point `" (concat entry "` must not take parameters")))
+                    (cond (is_valid_entry_type (Ir:function_ret f) lang)
+                        (Either:Right unit)
+                        (Either:Left (concat "entry point `" (concat entry (concat "` must have type Unit, Int, IO Unit, IO Int, or List String -> IO Unit / IO Int (found " (concat (Ir:display_ty (Ir:function_ret f)) ")")))))) ;)
+           (find_function entry (Ir:program_functions prog)) ;
+;
+
+let find_function : String -> List Ir:Function -> Maybe Ir:Function
+    = @ ? name, [] -> Maybe:Nil
+        ? name, List:Cons (f * rest) ->
+            cond (eq (Ir:function_name f) name) (Maybe:Val f) (find_function name rest) ;
+;
+
+let add_reach : HashMap String Ir:Function -> List String -> HashSet String -> List String -> (List String * HashSet String)
+    = @ ? by, work, reach, [] -> (work * reach)
+        ? by, work, reach, List:Cons (r * rs) ->
+            cond (HashSet:member r reach)
+                (add_reach by work reach rs)
+                (add_reach by (List:Cons (r * work)) (HashSet:insert r reach) rs) ;
+;
+
+let reach_loop : HashMap String Ir:Function -> List String -> HashSet String -> HashSet String
+    = @ ? by, [], reach -> reach
+        ? by, List:Cons (n * rest), reach ->
+            ap (@ ? Maybe:Nil -> reach_loop by rest reach
+                  ? Maybe:Val f ->
+                      let rs = HashSet:to_list (referenced_globals (Ir:function_body f)) in
+                      let (work2 * reach2) = add_reach by rest reach rs in
+                      reach_loop by work2 reach2 ;) (HashMap:get n by) ;
+;
+
+let keep_fn : HashSet String -> Ir:Function -> Bool
+    = @ reach, f -> HashSet:member (Ir:function_name f) reach ;
+;
+
+let keep_ext : HashSet String -> Ir:Extern -> Bool
+    = @ reach, e -> HashSet:member (Ir:extern_name e) reach ;
+;
+
+export prune_unreachable
+let prune_unreachable : Ir:IrProgram -> String -> Ir:IrProgram
+    = @ prog, entry ->
+        let funcs = Ir:program_functions prog in
+        let by = foldl (@ m, f -> HashMap:insert (Ir:function_name f) f m ;) HashMap:empty funcs in
+        let reach = reach_loop by [entry] (HashSet:singleton entry) in
+        Ir:IrProgram:IrProgram (filter (keep_fn reach) funcs * filter (keep_ext reach) (Ir:program_externs prog)) ;
+;
+
+let coc_program_step : List Ir:Function -> List Ir:Function -> Bool -> OptCtx -> (List Ir:Function * Bool)
+    = @ ? [], rev, any, _ -> (reverse rev * any)
+        ? List:Cons (f * rest), rev, any, ctx ->
+            let (body2 * ch) = coc_one (Ir:function_body f) ctx (Ir:function_name f) in
+            coc_program_step rest (List:Cons (Ir:with_function_body body2 f * rev)) (or any ch) ctx ;
+;
+let coc_program_loop : Int -> Ir:IrProgram -> OptCtx -> Ir:IrProgram
+    = @ n, prog, ctx ->
+        cond (lse n 0)
+            prog
+            (let (fs * ch) = coc_program_step (Ir:program_functions prog) [] Bool:False ctx in
+             let prog2 = Ir:with_program_functions fs prog in
+             cond ch (coc_program_loop (sub n 1) prog2 ctx) prog2) ;
+;
+let coc_program : Ir:IrProgram -> OptCtx -> Ir:IrProgram
+    = @ prog, ctx ->
+        cond (ctx_inline ctx) (coc_program_loop 8 prog ctx) prog ;
+;
+
+let mode_is_off : OptimizeMode -> Bool
+    = @ ? OptimizeMode:Off -> Bool:True
+        ? _ -> Bool:False ;
+;
+let mode_is_agg : OptimizeMode -> Bool
+    = @ ? OptimizeMode:Aggressive -> Bool:True
+        ? _ -> Bool:False ;
+;
+
+export optimize
+let optimize : Ir:IrProgram -> OptimizeMode -> Lang:Lang -> Ir:IrProgram
+    = @ prog, mode, lang ->
+        cond (mode_is_off mode)
+            prog
+            (let ctx = make_ctx prog lang (mode_is_agg mode) in
+             let p1 = simplify_functions prog ctx in
+             cond (mode_is_agg mode)
+                (let ext_ar = extern_arity_map (Ir:program_externs p1) HashMap:empty in
+                 let (p1b * ctr0) = raise_arity p1 ext_ar 0 in
+                 let p2 = simplify_functions p1b (make_ctx p1b lang Bool:True) in
+                 let p2a = inline_program p2 (make_ctx p2 lang Bool:True) in
+                 let p2b0 = simplify_functions p2a (make_ctx p2a lang Bool:True) in
+                 let p2b = coc_program p2b0 (make_ctx p2b0 lang Bool:True) in
+                 let p2c = simplify_functions p2b (make_ctx p2b lang Bool:True) in
+                 let p2d = inline_program p2c (make_ctx p2c lang Bool:True) in
+                 let (p3 * ctr * _) = lambda_lift p2d ctr0 in
+                 let (p4 * ctr2 * _) = specialize_hof p3 ctr in
+                 let (p5 * _) = raise_arity p4 ext_ar ctr2 in
+                 simplify_functions p5 (make_ctx p5 lang Bool:True))
+                p1) ;
+;
